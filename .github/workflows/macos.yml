@@ -1,184 +1,47 @@
-name: macOS preview builds
-
+name: Publish existing macOS DMG preview
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Optional existing GitHub Release tag (e.g. v0.1.0) to attach the built macOS .dmg files to'
-        required: false
-        default: ''
-        type: string
-      from_run_id:
-        description: 'Optional completed macOS run ID to attach artifacts from without rebuilding macOS'
-        required: false
-        default: ''
-        type: string
-      arm64_mode:
-        description: 'How to build macOS arm64 (cross on macos-15-intel avoids GitHub arm64 runner queue timeouts)'
-        required: false
-        default: 'cross'
-        type: choice
-        options:
-          - cross
-          - native
-      archs:
-        description: 'Which macOS architectures to build'
-        required: false
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - arm64
-          - x64
 
 permissions:
-  contents: read
+  actions: read
+  contents: write
 
 concurrency:
-  group: macos-preview-${{ github.ref }}
+  group: publish-v0.2.1-macos-preview-1
   cancel-in-progress: false
 
 jobs:
-  build-arm64:
-    if: ${{ inputs.from_run_id == '' && (inputs.archs == 'both' || inputs.archs == 'arm64') }}
-    runs-on: ${{ inputs.arm64_mode == 'native' && 'macos-15' || 'macos-15-intel' }}
-    timeout-minutes: 90
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '13.5'
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.19.0'
-          cache: npm
-      - name: Verify architecture, Rust toolchain, and canonical TMPDIR
-        run: |
-          EXPECTED_HOST="${{ inputs.arm64_mode == 'native' && 'arm64' || 'x64' }}"
-          node -e 'if(process.arch!==process.argv[1])throw Error("Unexpected runner architecture: "+process.arch)' "$EXPECTED_HOST"
-          rustc --version
-          cargo --version
-          if [ "$EXPECTED_HOST" != "arm64" ]; then
-            rustup target add aarch64-apple-darwin
-          fi
-          node -e 'const fs=require("node:fs"),p=require("node:path");const d=p.join(process.env.RUNNER_TEMP,"crossnode-tests");fs.mkdirSync(d,{recursive:true});fs.appendFileSync(process.env.GITHUB_ENV,"TMPDIR="+fs.realpathSync(d)+"\n")'
-      - name: Install locked JavaScript dependencies
-        run: npm ci --ignore-scripts
-      - name: Validate release metadata and TypeScript
-        run: |
-          npm run check
-          npm run validate:release
-      - uses: actions/cache/restore@v4
-        id: cargo-cache
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-arm64-${{ inputs.arm64_mode }}-cargo-${{ hashFiles('native/**/Cargo.lock') }}
-      - name: Build ad-hoc signed macOS preview app (.dmg)
-        run: npm run build:macos -- --arch arm64 --out "$RUNNER_TEMP/crossnode-macos"
-      - uses: actions/cache/save@v4
-        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-arm64-${{ inputs.arm64_mode }}-cargo-${{ hashFiles('native/**/Cargo.lock') }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-preview-arm64
-          path: |
-            ${{ runner.temp }}/crossnode-macos/*.dmg
-            ${{ runner.temp }}/crossnode-macos/build-report.json
-          if-no-files-found: error
-
-  build-x64:
-    if: ${{ inputs.from_run_id == '' && (inputs.archs == 'both' || inputs.archs == 'x64') }}
-    runs-on: macos-15-intel
-    timeout-minutes: 90
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '13.5'
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.19.0'
-          cache: npm
-      - name: Verify architecture, Rust toolchain, and canonical TMPDIR
-        run: |
-          node -e 'if(process.arch!==process.argv[1])throw Error("Unexpected runner architecture: "+process.arch)' 'x64'
-          rustc --version
-          cargo --version
-          node -e 'const fs=require("node:fs"),p=require("node:path");const d=p.join(process.env.RUNNER_TEMP,"crossnode-tests");fs.mkdirSync(d,{recursive:true});fs.appendFileSync(process.env.GITHUB_ENV,"TMPDIR="+fs.realpathSync(d)+"\n")'
-      - name: Install locked JavaScript dependencies
-        run: npm ci --ignore-scripts
-      - name: Validate release metadata and TypeScript
-        run: |
-          npm run check
-          npm run validate:release
-      - uses: actions/cache/restore@v4
-        id: cargo-cache
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-x64-cargo-${{ hashFiles('native/**/Cargo.lock') }}
-      - name: Build ad-hoc signed macOS preview app (.dmg)
-        run: npm run build:macos -- --arch x64 --out "$RUNNER_TEMP/crossnode-macos"
-      - uses: actions/cache/save@v4
-        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-x64-cargo-${{ hashFiles('native/**/Cargo.lock') }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-preview-x64
-          path: |
-            ${{ runner.temp }}/crossnode-macos/*.dmg
-            ${{ runner.temp }}/crossnode-macos/build-report.json
-          if-no-files-found: error
-
-  attach-release:
-    needs: [build-arm64, build-x64]
-    if: ${{ !cancelled() && inputs.release_tag != '' && github.repository == 'ATtacK030130/CrossNode' && ((inputs.from_run_id != '' && needs.build-arm64.result == 'skipped' && needs.build-x64.result == 'skipped') || (inputs.from_run_id == '' && (needs.build-arm64.result == 'success' || needs.build-x64.result == 'success') && needs.build-arm64.result != 'failure' && needs.build-x64.result != 'failure')) }}
+  publish:
+    if: github.repository == 'HarryHello/CrossNode' && github.ref == 'refs/heads/release/macos-dmg-preview'
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: HarryHello/CrossNode
+      SOURCE_RUN: '48304066357'
+      SOURCE_SHA: a7d8408e780593365d25b3bf0a3148e3a398d7cc
+      RELEASE_TAG: v0.2.1-macos-preview.1
     steps:
-      - uses: actions/download-artifact@v4
-        if: ${{ inputs.from_run_id == '' }}
-        with:
-          pattern: macos-preview-*
-          path: macos-assets
-          merge-multiple: true
-      - name: Download artifacts from completed macOS run
-        if: ${{ inputs.from_run_id != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FROM_RUN_ID: ${{ inputs.from_run_id }}
+      - name: Download the two verified build artifacts
         shell: bash
         run: |
           set -euo pipefail
-          gh run download "$FROM_RUN_ID" -R "$GITHUB_REPOSITORY" -p "macos-preview-*" -D macos-assets
-      - name: Attach macOS .dmg packages to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          test "$(gh run view "$SOURCE_RUN" --repo "$REPO" --json headSha,conclusion --jq '.headSha + ":" + .conclusion')" = "$SOURCE_SHA:success"
+          for arch in arm64 x64; do
+            gh run download "$SOURCE_RUN" --repo "$REPO" --name "macos-preview-$arch" --dir "assets/$arch"
+            mapfile -t images < <(find "assets/$arch" -maxdepth 1 -type f -name "Crossnode_*.dmg")
+            test "${#images[@]}" -eq 1
+            test -s "${images[0]}"
+            test "$(tail -c 512 "${images[0]}" | head -c 4)" = koly
+          done
+      - name: Publish only after both DMGs are attached
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t images < <(find macos-assets -type f -name 'Crossnode_*.dmg' | sort)
-          if [ "${#images[@]}" -eq 0 ]; then
-            echo "No macOS .dmg assets found" >&2
-            exit 1
-          fi
-          ls -lh "${images[@]}"
-          gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" "${images[@]}" --clobber
+          assets=(assets/arm64/Crossnode_*.dmg assets/x64/Crossnode_*.dmg)
+          test "${assets[0]##*/}" != "${assets[1]##*/}"
+          notes=$'macOS preview for this fork. Choose arm64 for Apple Silicon or x64 for Intel. These builds use ad-hoc signing and are not notarized by Apple.\n\nBuilt from commit a7d8408 in Actions run 48304066357.'
+          gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$REPO" --target "$SOURCE_SHA" --draft --prerelease --latest=false --title 'CrossNode 0.2.1 macOS Preview' --notes "$notes"
+          test "$(gh release view "$RELEASE_TAG" --repo "$REPO" --json assets --jq '.assets | length')" -eq 2
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --prerelease --latest=false
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json url,assets,isDraft,isPrerelease,tagName
