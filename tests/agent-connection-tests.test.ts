@@ -14,6 +14,8 @@ import { AgentProfiles } from '../packages/coordinator/src/agent-profiles.ts';
 import { AgentConnectionTests } from '../packages/coordinator/src/agent-connection-tests.ts';
 
 const terminal = new Set(['succeeded', 'failed', 'unknown', 'cancelled']);
+const posix = process.platform === 'darwin' || process.platform === 'linux';
+const localInferenceSupported = posix || process.platform === 'win32';
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | Promise<T>, ready: (value: T) => boolean, timeout = 8000) {
   const deadline = Date.now() + timeout;
@@ -36,12 +38,9 @@ async function setup(
   const db = new DatabaseSync(path.join(fixture.state, 'catalogue.sqlite'));
   const nodes = new Nodes(db);
   const profiles = new AgentProfiles(db);
-  const tests = new AgentConnectionTests(
-    db,
-    nodes,
-    path.join(fixture.state, 'agent-tests'),
-    options,
-  );
+  const state = posix ? path.join(directory, 'state alias') : fixture.state;
+  if (posix) await fs.symlink(fixture.state, state);
+  const tests = new AgentConnectionTests(db, nodes, path.join(state, 'agent-tests'), options);
   const versionLog = path.join(directory, 'version-checks.txt');
   const release = path.join(directory, 'release-check.txt');
   const cli = path.join(directory, 'synthetic-cli.mjs');
@@ -254,7 +253,7 @@ test('Recovered unfinished tests become unknown and never launch again for the s
 
 test(
   'A confirmed synthetic inference verifies only the nonce and exposes no raw model output or project access',
-  { skip: process.platform !== 'win32', timeout: 20000 },
+  { skip: !localInferenceSupported, timeout: 20000 },
   async (t) => {
     const f = await setup(t);
     const profile = {
@@ -279,6 +278,7 @@ test(
     assert.equal(result.exit_code, 0);
     assert.equal(result.tool_calls, 0);
     assert.equal(result.cleanup_complete, true);
+    if (posix) assert.equal((await fs.stat(f.tests.directory)).mode & 0o777, 0o700);
     assert.equal(result.project_access, false);
     assert.equal(result.tools_enabled, false);
     assert.equal(result.configuration_saved, false);
@@ -311,6 +311,61 @@ test(
     assert.deepEqual(f.profiles.list(), []);
     assert.equal(f.host.store.operationCount(), 0);
     assert.equal((await f.tests.start(input)).state, 'succeeded');
+  },
+);
+
+test(
+  'POSIX inference reaches the Codex App Server in the private test directory',
+  { skip: !posix, timeout: 15000 },
+  async (t) => {
+    const f = await setup(t);
+    const cli = path.join(f.directory, 'synthetic-codex.mjs');
+    const appServer = new URL('./fixtures/agent-call-test-codex.mjs', import.meta.url);
+    await fs.writeFile(cli, `if (process.argv.includes('--version')) console.log('Synthetic Codex 1.2.3');
+else await import(${JSON.stringify(appServer.href)});
+`);
+    const input = {
+      id: 'codex-inference',
+      profile: {
+        ...f.draft,
+        provider: 'codex' as const,
+        executable_args: [cli],
+      },
+      mode: 'inference' as const,
+      confirm_model_call: true,
+    };
+    await f.tests.start(input);
+    const result = await until(() => f.tests.get(input.id), (r) => terminal.has(r.state));
+    assert.equal(result.cli_check?.version, '1.2.3');
+    assert.equal(result.state, 'succeeded');
+    assert.equal(result.model_call_attempted, true);
+    assert.equal(result.model_response_verified, true);
+    assert.equal(result.cleanup_complete, true);
+  },
+);
+
+test(
+  'POSIX inference rejects a symlink at the private test root',
+  { skip: !posix, timeout: 15000 },
+  async (t) => {
+    const f = await setup(t);
+    await fs.writeFile(f.release, 'release');
+    const target = path.join(f.directory, 'outside-test-root');
+    await fs.mkdir(target);
+    await fs.writeFile(path.join(target, 'keep'), 'keep');
+    await fs.symlink(target, f.tests.directory);
+    const input = {
+      id: 'linked-test-root',
+      profile: f.draft,
+      mode: 'inference' as const,
+      confirm_model_call: true,
+    };
+    await f.tests.start(input);
+    const result = await until(() => f.tests.get(input.id), (r) => terminal.has(r.state));
+    assert.equal(result.state, 'failed');
+    assert.equal(result.reason, 'SCOPE_DENIED');
+    assert.equal(result.model_call_attempted, false);
+    assert.deepEqual(await fs.readdir(target), ['keep']);
   },
 );
 
@@ -426,3 +481,45 @@ test(
     assert.deepEqual(f.profiles.list(), []);
   },
 );
+
+for (const timeoutMs of [null, 3000]) {
+  const cancelled = timeoutMs === null;
+  test(
+    `POSIX inference ${cancelled ? 'cancellation' : 'timeout'} stops the CLI and removes the test directory`,
+    { skip: !posix, timeout: 15000 },
+    async (t) => {
+      const f = await setup(t);
+      const cli = path.join(f.directory, 'hanging-cli.mjs');
+      const pidFile = path.join(f.directory, 'cli.pid');
+      await fs.writeFile(cli, `import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--version')) console.log('Synthetic Claude 1.2.3');
+else {
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  setTimeout(() => process.exit(1), 10000);
+}
+`);
+      const input = {
+        id: 'stopped-inference',
+        profile: { ...f.draft, executable_args: [cli] },
+        mode: 'inference' as const,
+        confirm_model_call: true,
+        timeout_ms: timeoutMs,
+      };
+      await f.tests.start(input);
+      const pid = await until(
+        () => fs.readFile(pidFile, 'utf8').then(Number, () => 0),
+        (value) => Number.isInteger(value) && value > 1,
+      );
+      if (cancelled) assert.equal(f.tests.cancel(input.id).state, 'cancelling');
+      const result = await until(() => f.tests.get(input.id), (r) => terminal.has(r.state));
+      assert.equal(result.state, 'unknown');
+      assert.equal(result.reason, cancelled ? 'TEST_CANCELLED' : 'TEST_TIMEOUT');
+      assert.equal(result.model_call_attempted, true);
+      assert.equal(result.model_response_verified, false);
+      assert.equal(result.cleanup_complete, true);
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      await assert.rejects(fs.access(path.join(f.tests.directory, input.id)), { code: 'ENOENT' });
+      assert.equal((await f.tests.start(input)).updated_at, result.updated_at);
+    },
+  );
+}
