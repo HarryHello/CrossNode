@@ -23,6 +23,27 @@ import {
 import { resolveAgentLocation } from '../../coordinator/src/agent-discovery.ts';
 import { quotaExecutable } from './quota-executable.ts';
 
+interface DshProfileProviders {
+  providers: Record<string, unknown>;
+  defaults: { provider?: string };
+}
+
+/**
+ * Whether an unpinned DSH profile should import `profiles/desktop` instead of `profiles/web`
+ * (callers only ask once `web` has no custom provider). Desktop wins when it selects a custom
+ * route, or when `web` is absent altogether: its optional files read as an empty profile, so
+ * a Desktop-only install would otherwise lose its default model and catalogue.
+ */
+export function preferDshDesktopProfile(
+  web: DshProfileProviders,
+  desktop: DshProfileProviders | undefined,
+): boolean {
+  const desktopDefault = desktop?.defaults.provider;
+  if (!desktop || !desktopDefault || !desktop.providers[desktopDefault]) return false;
+  if (desktopDefault !== 'deepseek-official') return true;
+  return Object.keys(web.providers).length === 0;
+}
+
 export const agentLoadSchema = z
   .object({
     profile: catalogProfileSchema,
@@ -99,6 +120,11 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
       ? await resolveAgentLocation(profile.provider, managedLocation)
       : null) ?? (await resolveAgentLocation(profile.provider, location));
   if (profile.provider === 'minimax') {
+    if (!resolved && process.platform !== 'win32') {
+      const { minimaxPosixShimForRelease } = await import('./minimax-launcher.ts');
+      const recovered = await minimaxPosixShimForRelease(location);
+      if (recovered) resolved = await resolveAgentLocation('minimax', recovered.shim);
+    }
     const candidate = resolved?.executable ?? location;
     if (MINIMAX_CMD_WRAPPER.test(path.basename(candidate))) {
       try {
@@ -109,9 +135,42 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
           resolved?.executable_args ?? [],
         );
         if (unwrapped && unwrapped.executable !== candidate) {
-          resolved =
-            (await resolveAgentLocation('minimax', unwrapped.executable)) ??
-            (path.isAbsolute(unwrapped.executable) ? unwrapped : null);
+          if (unwrapped.executable_args.length > 0) {
+            const scriptResolved = await resolveAgentLocation('minimax', unwrapped.executable_args[0]!);
+            if (scriptResolved) {
+              resolved = {
+                executable: path.isAbsolute(unwrapped.executable)
+                  ? unwrapped.executable
+                  : scriptResolved.executable,
+                executable_args: unwrapped.executable_args,
+              };
+            } else if (path.isAbsolute(unwrapped.executable)) {
+              resolved = unwrapped;
+            }
+          } else {
+            resolved =
+              (await resolveAgentLocation('minimax', unwrapped.executable)) ??
+              (path.isAbsolute(unwrapped.executable) ? unwrapped : null);
+          }
+        }
+      } catch {}
+    }
+  }
+  if (profile.provider === 'zcode') {
+    const candidate = resolved?.executable ?? location;
+    if (/\.(?:cmd|bat|cjs|js|mjs)$/i.test(candidate)) {
+      try {
+        const { resolveZcodeLaunchExecutable } = await import('./zcode-credentials.ts');
+        const launch = await resolveZcodeLaunchExecutable(candidate, resolved?.executable_args ?? []);
+        if (
+          path.isAbsolute(launch.executable) &&
+          launch.executableArgs.length <= 1 &&
+          launch.executableArgs.every((arg) => path.isAbsolute(arg) && /\.(?:js|mjs|cjs)$/i.test(arg))
+        ) {
+          resolved = {
+            executable: launch.executable,
+            executable_args: launch.executableArgs,
+          };
         }
       } catch {}
     }
@@ -140,8 +199,39 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
       ];
     } else {
       const home = previous?.home ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
-      const nativeProfile = previous?.profile ?? 'web';
-      dshProfileData = await readDshNativeProfile(home, nativeProfile, dshOptions);
+      let nativeProfile = previous?.profile ?? 'web';
+      try {
+        dshProfileData = await readDshNativeProfile(home, nativeProfile, dshOptions);
+      } catch (error) {
+        if (
+          !previous?.profile &&
+          (error as { code?: string })?.code === 'NATIVE_CONFIG_UNAVAILABLE'
+        ) {
+          dshProfileData = await readDshNativeProfile(home, 'desktop', dshOptions);
+          nativeProfile = 'desktop';
+        } else {
+          throw error;
+        }
+      }
+      // DeepSeek Harness Desktop stores user-configured custom relay/OpenAI-compatible
+      // providers in `profiles/desktop/cordis.patch.yml` while `profiles/web` often stays
+      // on the unconfigured default. When no profile/provider was explicitly pinned yet
+      // and `web` only exposes the built-in default, prefer `desktop` if it configures an
+      // explicit custom provider route.
+      if (!previous?.profile && !previous?.provider && nativeProfile === 'web') {
+        const webHasCustom = Object.keys(dshProfileData.providers).some(
+          (id) => id !== 'deepseek-official',
+        );
+        if (!webHasCustom) {
+          const desktopData = await readDshNativeProfile(home, 'desktop', dshOptions).catch(
+            () => undefined,
+          );
+          if (preferDshDesktopProfile(dshProfileData, desktopData)) {
+            dshProfileData = desktopData!;
+            nativeProfile = 'desktop';
+          }
+        }
+      }
       const provider = previous?.provider ?? dshProfileData.defaults.provider;
       if (provider && dshProfileData.providers[provider]) {
         const native = nativeConfigSchema.parse({
@@ -213,6 +303,25 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
       profile.native_config?.kind === 'minimax'
         ? { ...profile.native_config }
         : { kind: 'minimax' };
+    profile.web_search = 'disabled';
+  } else if (profile.provider === 'zcode') {
+    profile.native_config =
+      profile.native_config?.kind === 'zcode'
+        ? { ...profile.native_config }
+        : { kind: 'zcode' };
+    profile.web_search = 'disabled';
+  } else if (profile.provider === 'grok') {
+    if (profile.native_config?.kind === 'grok') {
+      profile.native_config = { ...profile.native_config };
+    } else {
+      const { grokHomeDirectory } = await import('./grok-account.ts');
+      const resolvedHome = grokHomeDirectory(null, process.env, profile.executable);
+      const defaultHome = path.join(os.homedir(), '.grok');
+      profile.native_config =
+        path.resolve(resolvedHome) !== path.resolve(defaultHome)
+          ? { kind: 'grok', grok_home: resolvedHome }
+          : { kind: 'grok' };
+    }
     profile.web_search = 'disabled';
   } else if (!profile.native_config) {
     const home = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), '.claude');

@@ -1,11 +1,12 @@
 import { t as tr } from './lib-i18n.ts';
+import { codexTransportNotice } from './lib-codex-transport.ts';
 import { liveLabels } from './lib-chat-i18n.ts';
 import type { Tone } from './lib-labels.ts';
 import { bytes } from './lib-format.ts';
 import { queueShortLabel } from './lib-connections.ts';
 
 /** `short` is the narrow status-strip copy; `label` stays the complete wording for timelines and badges. */
-export type ActivityView = { phase: string; label: string; short?: string; pending: string; tone: Tone; detail?: string; stage?:string; started_at?:string; elapsed_ms?:number };
+export type ActivityView = { phase: string; label: string; short?: string; pending: string; tone: Tone; detail?: string; stage?:string; started_at?:string; elapsed_ms?:number; transport?: 'https' | 'retry'; noticeExpiresAt?: number };
 export type StartupEvent={sequence:number;session_id:string;kind:string;payload:unknown;created_at:string};
 type Turn = {
   status: string;
@@ -204,6 +205,7 @@ export function teamConversationActivity(item: { state: string; activity?: unkno
 }
 
 export type SpinnerActivityLike = {
+  transport?: ActivityView['transport'];
   phase?: string | null;
   label?: string | null;
   stage?: string | null;
@@ -276,6 +278,8 @@ const ZH_DYNAMIC_PREFIX_TO_EN: ReadonlyArray<readonly [string, string]> = [
   ['查看图片', 'View images'],
   ['提取视频帧', 'Extract video frames'],
   ['等待新活动', 'Waiting for activity'],
+  ['Codex 正在重连', 'Codex reconnecting'],
+  ['已切换到 HTTPS，等待回复', 'Switched to HTTPS, waiting for reply'],
   ['等待主管处理', 'Waiting for supervisor'],
   ['主管正在处理', 'Supervisor working'],
 ];
@@ -319,8 +323,10 @@ export function englishPendingLabel(
   return resolveEnglishSpinnerLabel(activity) ?? fallback;
 }
 
+const HTTPS_NOTICE_MS = 5000;
+
 /** Presentation uses recorded activity only. Silence and prose never imply thinking or tests. */
-export function conversationActivity(turn: Turn, queueLabel = tr("等待资源", "Waiting for resources"),events:readonly StartupEvent[]=[]): ActivityView {
+export function conversationActivity(turn: Turn, queueLabel = tr("等待资源", "Waiting for resources"), events: readonly StartupEvent[] = [], now = Date.now()): ActivityView {
   if (turn.status === 'unknown') return { phase: 'unknown', label: turn.timing?.cleanup_pending ? tr("结果未确认 · 收尾中", "Outcome unconfirmed · Finishing up") : tr("结果未确认", "Outcome unconfirmed"), pending: '', tone: 'unknown' };
   if (turn.status === 'failed') return { phase: 'failed', label: turn.timing?.cleanup_pending ? tr("失败 · 收尾中", "Failed · Finishing up") : tr("失败", "Failed"), pending: '', tone: 'bad' };
   if (turn.status === 'cancelling') return { phase: 'cancelling', label: tr("正在停止", "Stopping"), pending: tr("正在停止", "Stopping"), tone: 'wait' };
@@ -342,6 +348,29 @@ export function conversationActivity(turn: Turn, queueLabel = tr("等待资源",
   if(latest&&recordedActivity(latest.payload)&&validTimestamp(latest.created_at)
     &&(!validTimestamp(activity.updated_at)||Date.parse(latest.created_at)>=Date.parse(activity.updated_at as string)))activity=record(latest.payload);
   const observed = recordedActivity(activity) ?? recordedActivity({phase: ['preparing', 'accepted'].includes(turn.status) ? 'starting' : 'waiting_model'})!;
+  if (observed.phase === 'waiting_model' && turn.session?.id) {
+    const notice = events.filter(e => e.session_id === turn.session?.id && e.sequence > (latest?.sequence ?? 0) &&
+      e.kind === 'native.event' && validTimestamp(e.created_at) &&
+      (!validTimestamp(activity.updated_at) || Date.parse(e.created_at) >= Date.parse(activity.updated_at as string)) &&
+      codexTransportNotice(e)).sort((a,b)=>b.sequence-a.sequence)[0];
+    if (notice) {
+      const transport = codexTransportNotice(notice)!;
+      if (transport.kind === 'retry') {
+        const label = tr('Codex 正在重连','Codex reconnecting');
+        return { ...observed, transport: 'retry', label, short: tr('正在重连','Reconnecting'), pending: label };
+      }
+      const label = tr('已切换到 HTTPS，等待回复','Switched to HTTPS, waiting for reply');
+      const detail = transport.sizeLimit
+        ? tr('请求超过 WebSocket 消息大小限制，已改用 HTTPS。若频繁出现，可在本轮结束后用 /compact 压缩上下文。',
+             'The request exceeded the WebSocket message size limit and switched to HTTPS. If this recurs, use /compact after the turn ends.')
+        : label;
+      // Expire only the banner. Replaying this warning must not restart it or expose an older retry.
+      const noticeExpiresAt = Date.parse(notice.created_at) + HTTPS_NOTICE_MS;
+      const waiting: ActivityView = { ...observed, transport: 'https', detail };
+      return now >= noticeExpiresAt ? waiting
+        : { ...waiting, label, short: tr('已切换 HTTPS','Using HTTPS'), pending: label, noticeExpiresAt };
+    }
+  }
   const profile = typeof activity.command_profile === 'string'
     ? activity.command_profile.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 100) : '';
   return preparationActivity({...observed,detail:observed.detail??(profile?`${observed.label} · ${profile}`:undefined)},turn.session?.id,events);

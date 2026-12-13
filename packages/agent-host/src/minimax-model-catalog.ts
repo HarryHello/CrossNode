@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { acpSelectChoices } from './acp-config-options.ts';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { classifyMinimaxRpcError, classifyMinimaxText } from './minimax-diagnost
 import { resolveMinimaxLaunchExecutable } from './minimax-runtime.ts';
 import {
   emptyModelCatalog,
+  sortReasoningEfforts,
   type CatalogModel,
   type ModelCatalog,
 } from './model-catalog.ts';
@@ -140,7 +142,7 @@ function parseEffortsList(raw: unknown): Array<{ id: string; name: string }> {
     seen.add(id);
     out.push({ id, name: cleanLabel(name, capitalizeEffort(id)) });
   }
-  return out;
+  return sortReasoningEfforts(out);
 }
 
 function extractModelMeta(row: ObjectValue): {
@@ -199,7 +201,7 @@ export function minimaxModels(configOptions: unknown, availableModels?: unknown)
     selectConfigOption(configOptions, 'thinkingEffort') ??
     selectConfigOption(configOptions, 'thought_level');
 
-  const sessionEfforts = parseEffortsList(thoughtOption?.options);
+  const sessionEfforts = parseEffortsList(acpSelectChoices(thoughtOption?.options));
   const sessionCurrentEffort =
     typeof thoughtOption?.currentValue === 'string' &&
     sessionEfforts.some((e) => e.id === thoughtOption.currentValue)
@@ -235,7 +237,7 @@ export function minimaxModels(configOptions: unknown, availableModels?: unknown)
 
   const sourceRows: Array<{ id: string; raw: ObjectValue }> = [];
   if (modelOption && Array.isArray(modelOption.options)) {
-    for (const row of modelOption.options.slice(0, 500)) {
+    for (const row of acpSelectChoices(modelOption.options).slice(0, 500)) {
       if (!record(row) || typeof row.value !== 'string' || !modelIdentifier.test(row.value)) {
         continue;
       }
@@ -393,7 +395,7 @@ export async function readMinimaxModelCatalog(
       env.MINIMAX_DATA_DIR = nativeConfig.data_dir.trim();
     }
 
-    const acpArgs = [...launch.executableArgs, 'acp', '--no-ptc'];
+    const acpArgs = [...launch.executableArgs, '--no-ptc', 'acp'];
     if (nativeConfig?.profile?.trim()) {
       acpArgs.push('--profile', nativeConfig.profile.trim());
     }

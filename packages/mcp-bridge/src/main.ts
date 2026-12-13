@@ -51,13 +51,13 @@ const descriptions: Record<string, string> = {
   team_cancel_job:
     'Supervisor only: request cancellation of a job in this team. Pass revision, supervisor_term, and idempotency_key.',
   swarm_status:
-    'Read the current Swarm metadata, Overview card, member roster states, wake budget, and active loop-guard edges.',
+    'Read the current Swarm metadata, Overview card, member roster states (with a sanitized last_error {code, message} per member), wake budget, and active loop-guard edges.',
   swarm_post:
     'Post a message to the Swarm board. Use mentions[] to wake recipients (only Coordinator may use mentions:["all"] or priority:"urgent"; ack/status_update do not wake). Preserve idempotency_key.',
   swarm_read_board:
     'Read Swarm message board history by sequence range or filter (sender, mentions_me) and advance delivered_seq.',
   swarm_inspect_evidence:
-    "Paginated read-only inspection of another Swarm member's recorded operations, diffs, and command output in this Swarm.",
+    "Paginated read-only inspection of another Swarm member's recorded operations, diffs, command output, and sanitized last_error in this Swarm.",
   swarm_models:
     'List available models and reasoning effort options for your own profile, or pass target_name to inspect any managed Swarm member (including cross-vendor workers).',
   swarm_spawn:
@@ -65,7 +65,7 @@ const descriptions: Record<string, string> = {
   swarm_switch_model:
     'Switch a managed Swarm member (including cross-vendor workers or yourself) to another model and/or reasoning effort (at least one required). Applies immediately when idle/waiting/stopped/failed; when working, queues a deferred switch for the next turn (or pass cancel_active_turn:true to interrupt a working worker and apply immediately). Preserve idempotency_key.',
   swarm_cancel_turn:
-    'Interrupt an active turn of a managed Swarm member. Preserve idempotency_key.',
+    'Interrupt an active or queued turn (or clear a failed/rate-limited state) of a managed Swarm member so it stops and does not re-run the cancelled wake. Preserve idempotency_key.',
   swarm_kill:
     'Terminate an idle, stopped, or failed managed member (does not cascade to helpers). Worktrees with unlanded changes require worktree_action: keep_branch or force_discard. Preserve idempotency_key.',
   swarm_overview_update:

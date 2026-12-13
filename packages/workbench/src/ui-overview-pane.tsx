@@ -18,6 +18,7 @@ import {
 } from './ui-git-commit-dialog.tsx';
 import { Icon } from './ui-icons.tsx';
 import { NativeSubagentEmbeddedSection, type OverviewSubagentsState } from './ui-native-subagents.tsx';
+import { OverviewContextSection, type OverviewFocusRequest } from './ui-overview-context.tsx';
 import { SmoothHeight } from './ui-smooth-height.tsx';
 import { DiffStats } from './ui-steps.tsx';
 import type { ChangesPaneRequest } from './ui-task-browser.tsx';
@@ -41,6 +42,13 @@ export type OverviewHostConfig = {
   readOnlyReason?: string | null;
   refreshKey?: string | number;
   onOpenWorktreeDialog?: () => void;
+  /** Native context compaction (the same action as /compact), when the provider supports it. */
+  compact?: { disabled: boolean; run: () => unknown } | null;
+  /**
+   * False for a brand-new conversation before its first message is sent; the Overview then
+   * waits to auto-open until the user actually sends something. Undefined means started.
+   */
+  started?: boolean;
 };
 
 export type OverviewPaneProps = {
@@ -51,6 +59,8 @@ export type OverviewPaneProps = {
   changesRequest?: ChangesPaneRequest | null;
   panelActions?: ReactNode;
   hideHeader?: boolean;
+  /** Scrolls a section into view, e.g. the context section for /context. */
+  focusRequest?: OverviewFocusRequest | null;
   onOpenChanges?: (req: ChangesPaneRequest) => void;
   onOpenFiles?: () => void;
   onOpenFile?: (ref: FileRef) => void;
@@ -60,7 +70,7 @@ export type OverviewPaneProps = {
 type InspectData = Data<'projects.inspect'>;
 type McpStatusData = Data<'conversations.mcp.status'>;
 type ExtensionPreviewData = Data<'extensions.preview'>;
-type ExtensionProvider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax';
+type ExtensionProvider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax' | 'zcode' | 'grok';
 
 const VALID_EXTENSION_PROVIDERS = new Set<ExtensionProvider>([
   'claude',
@@ -68,6 +78,8 @@ const VALID_EXTENSION_PROVIDERS = new Set<ExtensionProvider>([
   'dsh',
   'antigravity',
   'minimax',
+  'zcode',
+  'grok',
 ]);
 
 export const OVERVIEW_CACHE_MAX_ENTRIES = 64;
@@ -369,6 +381,7 @@ export function OverviewPane({
   changesRequest,
   panelActions,
   hideHeader = false,
+  focusRequest,
   onOpenChanges,
   onOpenFiles,
   onOpenFile,
@@ -831,6 +844,27 @@ export function OverviewPane({
     return parts.join(' · ');
   }, [gitStats, hasAnyGitChanges]);
 
+  const extensionIssueText = useMemo(() => {
+    const issues = extPreview?.blocking_issues ?? [];
+    if (extPreview && 'snapshot_bytes' in extPreview && typeof extPreview.snapshot_bytes === 'number' &&
+        issues.some(issue => issue.code === 'EXTENSION_SNAPSHOT_LIMIT')) {
+      const size = extPreview.snapshot_bytes.toLocaleString();
+      return tr(
+        `${extPreview.extension_count} 项扩展的快照共 ${size} 字节，超过 4 MiB`,
+        `Snapshot for ${extPreview.extension_count} extensions exceeds 4 MiB (${size} bytes)`,
+      );
+    }
+    if (extPreview && 'catalog_bytes' in extPreview && typeof extPreview.catalog_bytes === 'number' &&
+        issues.some(issue => issue.code === 'MCP_CATALOG_LIMIT')) {
+      const size = extPreview.catalog_bytes.toLocaleString();
+      return tr(`MCP 工具目录共 ${size} 字节，超过 2 MiB`, `MCP catalog exceeds 2 MiB (${size} bytes)`);
+    }
+    return tr(
+      `有 ${issues.length} 项扩展配置待处理`,
+      `${issues.length} extension issue${issues.length === 1 ? '' : 's'} need attention`,
+    );
+  }, [extPreview, tr]);
+
   // Derived Connectors list (deduplicated)
   const { connectorItems, blockingIssues } = useMemo(() => {
     const items = new Map<string, ConnectorDisplayItem>();
@@ -1207,7 +1241,10 @@ export function OverviewPane({
           </section>
         ) : null}
 
-        {/* Section 3: Connectors */}
+        {/* Section 3: Context window (moved here from the status bar) */}
+        <OverviewContextSection host={host} projectId={effectiveProjectId} focusRequest={focusRequest} />
+
+        {/* Section 4: Connectors */}
         <section className="overview-section" aria-label={tr('连接器', 'Connectors')}>
           <div className="overview-section-head">
             <button
@@ -1309,10 +1346,7 @@ export function OverviewPane({
                   >
                     <Icon name="alert" size={14} />
                     <span>
-                      {tr(
-                        `有 ${blockingIssues.length} 项扩展配置待处理`,
-                        `${blockingIssues.length} extension issue${blockingIssues.length === 1 ? '' : 's'} need attention`,
-                      )}
+                      {extensionIssueText}
                     </span>
                   </div>
                 ) : null}

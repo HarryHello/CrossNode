@@ -33,6 +33,10 @@
   --minimax-mid: #f4425b;
   --minimax-end: #fb5a45;
   --minimax-tint: rgb(235 44 107 / 0.14);
+  /* Grok singularity: obsidian with a space-silver orbit; silver-white by night. */
+  --grok: #0a0a0a;
+  --grok-silver: #8b9099;
+  --grok-tint: rgb(10 10 10 / 0.08);
   font-variant-numeric: lining-nums tabular-nums;
   letter-spacing: normal;
 }
@@ -208,6 +212,19 @@
   align-items: center;
   gap: 5px;
 }
+.dashboard-context-percent[data-level='high'] {
+  color: var(--saffron-ink);
+}
+.dashboard-context-percent[data-level='full'] {
+  color: var(--brick);
+}
+/* A previous turn's reading stays in place, only lighter, so the bar never blinks. */
+.dashboard-compact-context[data-stale='true'] .dashboard-context-percent {
+  color: var(--ink-3);
+}
+.dashboard-compact-context[data-stale='true'] .dashboard-ring-value {
+  opacity: 0.45;
+}
 .dashboard-usage-quota {
   display: inline-flex;
   align-items: baseline;
@@ -229,6 +246,30 @@
 }
 .dashboard-usage-quota[data-level='full'] {
   color: var(--brick);
+}
+.dashboard-cache-calls {
+  font: 500 11px/1.3 var(--mono);
+  color: var(--ink-3);
+}
+.dashboard-cache-tokens {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: -2px;
+  margin-bottom: 4px;
+  padding-left: 2px;
+  font: 400 11px/1.35 var(--mono);
+  color: var(--ink-3);
+}
+.dashboard-cache-tokens:last-child {
+  margin-bottom: 0;
+}
+.dashboard-usage-row-value[data-cache-level='good'] {
+  color: var(--moss-ink, var(--moss));
+}
+.dashboard-usage-row-value[data-cache-level='low'] {
+  color: var(--saffron-ink);
 }
 .dashboard-usage-speed {
   display: inline-flex;
@@ -315,18 +356,12 @@
   stroke: var(--ink-2);
   stroke-linecap: round;
 }
-.dashboard-ring[data-level='high'] .dashboard-ring-value {
+/* Context ring: a fuller arc means less room left. Neutral, then saffron, then brick. */
+.dashboard-context-ring[data-level='high'] .dashboard-ring-value {
   stroke: var(--saffron);
 }
-.dashboard-ring[data-level='full'] .dashboard-ring-value {
+.dashboard-context-ring[data-level='full'] .dashboard-ring-value {
   stroke: var(--brick);
-}
-.dashboard-ring[data-level='unknown'] {
-  color: var(--ink-2);
-}
-/* Keep the warning hue when data is old; only reduce its weight. */
-.dashboard-ring[data-stale='true'] .dashboard-ring-value {
-  opacity: 0.5;
 }
 
 .dashboard-member {
@@ -343,9 +378,10 @@
   z-index: 1300;
   width: max-content;
   min-width: 180px;
-  max-width: min(340px, calc(100vw - 16px));
-  max-height: min(420px, calc(100vh - 16px));
-  overflow: auto;
+  max-width: min(356px, calc(100vw - 16px));
+  max-height: min(440px, calc(100vh - 16px));
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -357,8 +393,10 @@
 }
 .dashboard-usage-popover {
   box-sizing: border-box;
-  width: 330px;
-  max-height: min(600px, calc(100vh - 24px));
+  width: min(344px, calc(100vw - 16px));
+  max-height: min(640px, calc(100vh - 24px));
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .dashboard-panel-actions {
   display: flex;
@@ -416,23 +454,26 @@
   display: grid;
   grid-template-columns: max-content minmax(40px, 1fr) max-content max-content;
   column-gap: 10px;
+  min-width: 0;
 }
 .dashboard-panel-body > .dashboard-section {
   display: grid;
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
   align-items: center;
+  min-width: 0;
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
 }
 .dashboard-panel-body > .dashboard-section:first-child {
-  margin-top: 8px;
+  margin-top: 4px;
   padding-top: 0;
   border-top: 0;
 }
 .dashboard-panel-body > .dashboard-section > * {
   grid-column: 1 / -1;
+  min-width: 0;
 }
 .dashboard-panel-body > .dashboard-section > .dashboard-quota-rows,
 .dashboard-panel-body > .dashboard-section > .dashboard-quota-rows > .smooth-height-content {
@@ -535,6 +576,12 @@
 }
 .dashboard-track[data-level='full'] i {
   background: var(--brick);
+}
+.dashboard-track[data-cache-level='good'] i {
+  background: var(--moss);
+}
+.dashboard-track[data-cache-level='low'] i {
+  background: var(--saffron);
 }
 .dashboard-track[data-stale='true'] i {
   opacity: 0.5;
@@ -714,6 +761,20 @@
 .dashboard-speed-trail[data-mascot='minimax'] {
   --speed-ink: var(--minimax);
   --speed-tint: var(--minimax-tint);
+}
+.dashboard-speed-trail[data-mascot='grok'] {
+  --speed-ink: var(--grok);
+  --speed-tint: var(--grok-tint);
+}
+:root[data-theme='dark'] :is(.session-dashboard, .dashboard-popover) {
+  --grok: #eceef1;
+  --grok-tint: rgb(236 238 241 / 0.1);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='auto'] :is(.session-dashboard, .dashboard-popover) {
+    --grok: #eceef1;
+    --grok-tint: rgb(236 238 241 / 0.1);
+  }
 }
 /* The dragon's canvas reaches past its 32 x 20 box for raised wings, z's and speed lines. */
 .dashboard-dragon {
@@ -1215,6 +1276,48 @@
   }
 }
 
+/* Grok speed singularity (idle / run / dash / sleep). Only the spark moves, via stroke-dashoffset. */
+.dashboard-grok-orb {
+  fill: var(--grok, #0a0a0a);
+}
+.dashboard-grok-ring {
+  fill: none;
+  stroke: var(--grok-silver, #8b9099);
+  stroke-linecap: round;
+}
+.dashboard-grok-ring-back {
+  opacity: 0.55;
+}
+.dashboard-grok-spark {
+  fill: none;
+  stroke: var(--grok, #0a0a0a);
+  stroke-linecap: round;
+  stroke-dasharray: 22 78;
+  animation: dashboard-grok-orbit calc(var(--clawd-stride, 0.36s) * 3) linear infinite;
+}
+.dashboard-grok[data-mood='dash'] .dashboard-grok-spark {
+  stroke-dasharray: 14 36;
+  animation-duration: calc(var(--clawd-stride, 0.36s) * 2);
+}
+.dashboard-grok[data-mood='dash'] .dashboard-clawd-streaks line {
+  stroke: var(--grok-silver, #8b9099);
+}
+.dashboard-grok[data-mood='sleep'] :is(.dashboard-grok-orb, .dashboard-grok-ring) {
+  opacity: 0.5;
+}
+.dashboard-grok-dot {
+  fill: var(--grok-silver, #8b9099);
+  animation: dashboard-clawd-z 2.6s ease-in-out infinite;
+}
+@keyframes dashboard-grok-orbit {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dashboard-icon-button[aria-busy='true'] svg,
   .dashboard-usage[data-expanding='spring'],
@@ -1223,7 +1326,8 @@
   .dashboard-clawd *,
   .dashboard-whale *,
   .dashboard-cat *,
-  .dashboard-minimax * {
+  .dashboard-minimax *,
+  .dashboard-grok * {
     animation: none !important;
   }
   .dashboard-cat .dashboard-cat-frame:is([data-first], [data-pose='upright']) {

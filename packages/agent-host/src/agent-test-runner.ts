@@ -11,6 +11,10 @@ import { runtimeSettings } from './runtime-settings.ts';
 import { nativeAgentEnvironment } from './native-config.ts';
 import { dshNativeResolutionOptions } from './dsh-native.ts';
 import { claudeLaunchSpec } from './claude.ts';
+import {
+  claudeArgsDisableUserSettings,
+  mergeClaudeSettingsSafeEnvFromDisk,
+} from './claude-settings-env.ts';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import { runCodex, normalizeCodexEvent } from './codex.ts';
 import { runDsh, normalizeDshEvent } from './dsh.ts';
@@ -18,6 +22,8 @@ import type { BridgeClient } from '../../mcp-bridge/src/client.ts';
 import { agentTestTimeoutSchema } from './agent-test-timeout.ts';
 import { startSessionDeadline } from './session-time-limit.ts';
 import { canonicalAgentTestResponse } from './agent-test-diagnostics.ts';
+import { classifyZcodeRpcError, classifyZcodeText } from './zcode-diagnostics.ts';
+import { classifyGrokRpcError, classifyGrokText } from './grok-diagnostics.ts';
 
 const markerName = 'agent-test-tools.log';
 const record = (v: unknown): v is Record<string, any> =>
@@ -101,6 +107,20 @@ type TestInput = z.infer<typeof inputSchema>;
 
 /** Untrusted CLI errors are classified locally; no source fragment is returned. */
 function errorCategory(hints: string, provider?: string): string | null {
+  if (provider === 'zcode') {
+    const zcode = classifyZcodeText(hints);
+    if (zcode === 'ZCODE_RATE_LIMITED') return 'RATE_LIMITED';
+    if (zcode === 'AUTHENTICATION_REQUIRED') return 'AUTHENTICATION_REQUIRED';
+    if (zcode === 'NETWORK_UNREACHABLE') return 'NETWORK_UNAVAILABLE';
+    if (zcode === 'CONFIGURATION_ERROR') return 'INVALID_CONFIG';
+  }
+  if (provider === 'grok') {
+    const grok = classifyGrokText(hints);
+    if (grok === 'GROK_RATE_LIMITED') return 'RATE_LIMITED';
+    if (grok === 'AUTHENTICATION_REQUIRED') return 'AUTHENTICATION_REQUIRED';
+    if (grok === 'NETWORK_UNREACHABLE') return 'NETWORK_UNAVAILABLE';
+    if (grok === 'CONFIGURATION_ERROR') return 'INVALID_CONFIG';
+  }
   if (
     provider === 'codex' &&
     /(?:\bconfig\.toml\b|\bservice_tier\b|error loading configuration|failed to (?:load|parse|read) (?:codex )?config(?:uration)?|invalid config(?:uration)?)/i.test(
@@ -269,12 +289,19 @@ async function testAgent(input: TestInput) {
         const resolvedExecutable = await resolveAgentExecutableUpdate({ provider: 'claude',
           executable: input.profile.executable!, executable_args: input.profile.executable_args });
         abort.signal.throwIfAborted();
+        const launchArgs = [...input.profile.executable_args, ...spec.args];
+        const claudeEnvironment = claudeArgsDisableUserSettings(launchArgs)
+          ? await mergeClaudeSettingsSafeEnvFromDisk(environment, {
+              nativeConfig: input.profile.native_config,
+            })
+          : environment;
+        abort.signal.throwIfAborted();
         const child = spawn(
           resolvedExecutable.executable,
-          [...input.profile.executable_args, ...spec.args],
+          launchArgs,
           {
             cwd: directory,
-            env: environment,
+            env: claudeEnvironment,
             windowsHide: true,
             shell: false,
             detached: process.platform !== 'win32',
@@ -406,6 +433,7 @@ async function testAgent(input: TestInput) {
           nativeConfig: input.profile.native_config?.kind === 'antigravity' ? input.profile.native_config : undefined,
           model: input.profile.model,
           reasoningEffort: input.profile.reasoning_effort,
+          webSearch: 'disabled',
           signal: abort.signal,
           stderr: (chunk) => hint(chunk.toString('utf8')),
         });
@@ -468,6 +496,89 @@ async function testAgent(input: TestInput) {
         } finally {
           await runtime.close().catch(() => {});
         }
+      } else if (input.profile.provider === 'zcode') {
+        const { createZcodeRuntime } = await import('./zcode-runtime.ts');
+        const runtime = await createZcodeRuntime({
+          executable: input.profile.executable,
+          executableArgs: input.profile.executable_args,
+          cwd: directory,
+          env: environment,
+          nativeConfig: input.profile.native_config?.kind === 'zcode' ? input.profile.native_config : undefined,
+          nativeControls: { provider: 'zcode', permission_mode: 'read_only' },
+          disableTools: true,
+          model: input.profile.model,
+          reasoningEffort: input.profile.reasoning_effort,
+          nativeApproval: async () => {
+            toolAttempt();
+            return { behavior: 'deny', message: 'Connection tests cannot use tools.' };
+          },
+          signal: abort.signal,
+          stderr: (chunk) => hint(chunk.toString('utf8')),
+        });
+        try {
+          const result = await runtime.prompt({
+            prompt,
+            nativeControls: { provider: 'zcode', permission_mode: 'read_only' },
+            nativeApproval: async () => {
+              toolAttempt();
+              return { behavior: 'deny', message: 'Connection tests cannot use tools.' };
+            },
+            signal: abort.signal,
+            onSubmissionStarted: calling,
+            emit: (event) => {
+              if (event.method !== 'session/update' || !record(event.params) || !record(event.params.update)) return;
+              const update = event.params.update;
+              if (update.sessionUpdate === 'agent_message_chunk' && record(update.content) && update.content.type === 'text')
+                addText(update.content.text);
+              if (update.sessionUpdate === 'tool_call') toolAttempt();
+            },
+          });
+          normalFinish = result.status === 'completed';
+          exitCode = normalFinish ? 0 : 1;
+        } finally {
+          await runtime.close().catch(() => {});
+        }
+      } else if (input.profile.provider === 'grok') {
+        const { createGrokRuntime } = await import('./grok-runtime.ts');
+        const runtime = await createGrokRuntime({
+          executable: input.profile.executable,
+          executableArgs: input.profile.executable_args,
+          cwd: directory,
+          env: environment,
+          nativeConfig: input.profile.native_config?.kind === 'grok' ? input.profile.native_config : undefined,
+          nativeControls: { provider: 'grok', permission_mode: 'read_only' },
+          model: input.profile.model,
+          reasoningEffort: input.profile.reasoning_effort,
+          nativeApproval: async () => {
+            toolAttempt();
+            return { behavior: 'deny', message: 'Connection tests cannot use tools.' };
+          },
+          signal: abort.signal,
+          stderr: (chunk) => hint(chunk.toString('utf8')),
+        });
+        try {
+          const result = await runtime.prompt({
+            prompt,
+            nativeControls: { provider: 'grok', permission_mode: 'read_only' },
+            nativeApproval: async () => {
+              toolAttempt();
+              return { behavior: 'deny', message: 'Connection tests cannot use tools.' };
+            },
+            signal: abort.signal,
+            onSubmissionStarted: calling,
+            emit: (event) => {
+              if (event.method !== 'session/update' || !record(event.params) || !record(event.params.update)) return;
+              const update = event.params.update;
+              if (update.sessionUpdate === 'agent_message_chunk' && record(update.content) && update.content.type === 'text')
+                addText(update.content.text);
+              if (update.sessionUpdate === 'tool_call') toolAttempt();
+            },
+          });
+          normalFinish = result.status === 'completed';
+          exitCode = normalFinish ? 0 : 1;
+        } finally {
+          await runtime.close().catch(() => {});
+        }
       } else {
         if (!input.profile.dsh) throw new Error('INVALID_CONFIG');
         const result = await runDsh({
@@ -506,6 +617,8 @@ async function testAgent(input: TestInput) {
       hint(error.message);
     }
     const code = record(error) ? error.code : undefined;
+    const zcodeRpc = input.profile.provider === 'zcode' ? classifyZcodeRpcError(error) : null;
+    const grokRpc = input.profile.provider === 'grok' ? classifyGrokRpcError(error) : null;
     failure =
       typeof code === 'string' &&
       new Set([
@@ -521,13 +634,30 @@ async function testAgent(input: TestInput) {
         'SCOPE_DENIED',
         'AUTHENTICATION_REQUIRED',
         'SESSION_CONTROL_UNSUPPORTED',
-        'ANTIGRAVITY_VERSION_UNVERIFIED',
+        'ANTIGRAVITY_VERSION_TOO_OLD',
+        'ANTIGRAVITY_AGENT_MISMATCH',
+        'ANTIGRAVITY_TOOL_POLICY_BYPASSED',
+        'ACP_PROTOCOL_UNSUPPORTED',
         'ANTIGRAVITY_POLICY_CONFLICT',
-        'MINIMAX_VERSION_UNVERIFIED',
         'MINIMAX_MODELS_UNAVAILABLE',
+        'ZCODE_RATE_LIMITED',
+        'GROK_RATE_LIMITED',
+        'CONFIGURATION_ERROR',
       ]).has(code)
-        ? code
-        : (errorCategory(errorHints, input.profile.provider) ?? 'AGENT_TEST_FAILED');
+        ? code === 'ZCODE_RATE_LIMITED' || code === 'GROK_RATE_LIMITED'
+          ? 'RATE_LIMITED'
+          : code === 'CONFIGURATION_ERROR'
+            ? 'INVALID_CONFIG'
+            : code
+        : zcodeRpc === 'ZCODE_RATE_LIMITED' || grokRpc === 'GROK_RATE_LIMITED'
+          ? 'RATE_LIMITED'
+          : zcodeRpc === 'AUTHENTICATION_REQUIRED' || grokRpc === 'AUTHENTICATION_REQUIRED'
+            ? 'AUTHENTICATION_REQUIRED'
+            : zcodeRpc === 'NETWORK_UNREACHABLE' || grokRpc === 'NETWORK_UNREACHABLE'
+              ? 'NETWORK_UNAVAILABLE'
+              : zcodeRpc === 'CONFIGURATION_ERROR' || grokRpc === 'CONFIGURATION_ERROR'
+                ? 'INVALID_CONFIG'
+                : (errorCategory(errorHints, input.profile.provider) ?? 'AGENT_TEST_FAILED');
   } finally {
     disposeDeadline();
     closed = true;

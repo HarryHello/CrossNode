@@ -25,6 +25,7 @@ import { obfuscateJs } from '../scripts/protected-obfuscate.ts';
 import { compileProtectedEntryBytecode } from '../scripts/protected-bytecode.ts';
 import { generateProtectedBootLoaderSource } from '../scripts/cn-boot-template.ts';
 import {
+  collectProtectedRemoteEntries,
   formatPackKeyFile,
   sourceRoot,
   writeRuntimeManifest,
@@ -38,6 +39,38 @@ import { BetaActivationGate } from '../packages/workbench/beta-activation-gate.t
 import { createActivationServer } from '../services/beta-activation-server/server.mjs';
 
 const execFileAsync = promisify(execFile);
+
+test('DSH desktop reader is available to protected runners and the workbench host', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-dsh-pack-'));
+  const archives: ProtectedArchive[] = [];
+  t.after(async () => {
+    await Promise.all(archives.map((archive) => archive.close()));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const remote = path.join(root, 'remote');
+  await fs.mkdir(remote);
+  const reader = 'crossnode-dsh-desktop.mjs';
+  await fs.writeFile(path.join(remote, reader), 'desktop reader');
+  await fs.writeFile(path.join(remote, 'crossnode-dsh-session.mjs'), 'host bundle');
+  const pack = path.join(root, 'app.cnpack');
+  const { keys } = await buildProtectedPack(pack, {
+    masterKey: randomBytes(32),
+    salt: randomBytes(32),
+    version: '0.2.1',
+    nodeVersion: process.versions.node,
+    platform: 'darwin-arm64',
+    buildId: 'dsh-desktop-test',
+    entries: await collectProtectedRemoteEntries(remote),
+  });
+  const runner = await ProtectedArchive.open(pack, { index: keys.index, runners: keys.runners });
+  archives.push(runner);
+  assert.equal(await runner.readText('remote/' + reader), 'desktop reader');
+  await assert.rejects(runner.readText('remote/crossnode-dsh-session.mjs'), /domain|host/i);
+  const host = await ProtectedArchive.open(pack, keys);
+  archives.push(host);
+  assert.equal(await host.readText('remote/' + reader), 'desktop reader');
+  assert.equal(await host.readText('remote/crossnode-dsh-session.mjs'), 'host bundle');
+});
 
 test('CNPK v1 archive hides filenames & contents, enforces domain isolation, streams ranges, and detects tampering', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-cnpk-'));
@@ -666,6 +699,13 @@ test('Online one-time activation burns code permanently, binds hardware, unlocks
     const lockedHtml = await lockedHome.text();
     assert.match(lockedHtml, /激活此设备/);
     assert.equal(lockedHtml.includes('WORKBENCH_UNLOCKED_BODY'), false);
+    server.backend.preferences.set('zh-TW');
+    const twHome = await fetch(launch.endpoint + '/', { headers: { Cookie: cookie } });
+    assert.match(await twHome.text(), /啟用此裝置/);
+    const twScript = await fetch(launch.endpoint + '/__beta_gate.js', { headers: { Cookie: cookie } });
+    assert.match(await twScript.text(), /請輸入內測啟用碼/);
+    assert.equal(gate.isUnlocked(), false);
+    server.backend.preferences.set('zh-CN');
 
     const lockedAsset = await fetch(`${launch.endpoint}/assets/clip-EFGH5678.mp4`, {
       headers: { Cookie: cookie },

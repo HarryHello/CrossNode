@@ -10,6 +10,7 @@ export function loadSsh2(): Promise<Ssh2Namespace> {
 }
 import { createConnection, createServer as createTcpServer, type Socket } from 'node:net';
 import * as fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -52,6 +53,8 @@ const nodeBaseSchema = z
     remote_codex: remotePath.optional(),
     remote_dsh: remotePath.optional(),
     remote_minimax: remotePath.optional(),
+    remote_zcode: remotePath.optional(),
+    remote_grok: remotePath.optional(),
   })
   .strict();
 const validateNodePlatform = (config: z.infer<typeof nodeBaseSchema>, ctx: z.RefinementCtx) => {
@@ -63,7 +66,7 @@ const validateNodePlatform = (config: z.infer<typeof nodeBaseSchema>, ctx: z.Ref
   }
   if (windows && config.execution_user && config.execution_user !== config.username)
     ctx.addIssue({ code: 'custom', path: ['execution_user'], message: 'Windows nodes use the SSH login account as execution user.' });
-  for (const field of ['remote_root', 'remote_node', 'remote_claude', 'remote_codex', 'remote_dsh', 'remote_minimax'] as const) {
+  for (const field of ['remote_root', 'remote_node', 'remote_claude', 'remote_codex', 'remote_dsh', 'remote_minimax', 'remote_zcode', 'remote_grok'] as const) {
     if (config[field] !== undefined && !(windows ? windowsPath(config[field]!) : posixPath(config[field]!)))
       ctx.addIssue({ code: 'custom', path: [field], message: windows ? 'Expected an absolute Windows path.' : 'Expected an absolute POSIX path.' });
   }
@@ -94,9 +97,11 @@ export const nodeIdentityFields = [
   'host_key_sha256',
   'execution_user',
 ] as const;
+const definedEntries = <T extends Record<string, unknown>>(value: T) =>
+  Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined));
 export function nodeRuntimeHash(config: NodeConfig) {
   const { id, name, private_key_file, ...runtime } = config;
-  return hash(canonical(runtime));
+  return hash(canonical(definedEntries(runtime)));
 }
 /** Per-client CNS control-service binding (`sha256:<64-hex>`). Isolates each
  * Coordinator installation onto its own remote CNS daemon/socket while leaving
@@ -125,11 +130,11 @@ export function sameNodeRuntimeIgnoringHostKey(
 ) {
   const runtime = (config: NodeConfig) => {
     const { id, name, private_key_file, host_key_sha256: _hostKey, ...value } = config;
-    if (provider && ['codex', 'claude', 'dsh', 'antigravity', 'minimax'].includes(provider)) {
-      for (const candidate of ['codex', 'claude', 'dsh', 'minimax'])
-        if (candidate !== provider) delete value[('remote_' + candidate) as 'remote_codex' | 'remote_claude' | 'remote_dsh' | 'remote_minimax'];
+    if (provider && ['codex', 'claude', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok'].includes(provider)) {
+      for (const candidate of ['codex', 'claude', 'dsh', 'minimax', 'zcode', 'grok'])
+        if (candidate !== provider) delete value[('remote_' + candidate) as 'remote_codex' | 'remote_claude' | 'remote_dsh' | 'remote_minimax' | 'remote_zcode' | 'remote_grok'];
     }
-    return value;
+    return definedEntries(value);
   };
   return previous.id === current.id && canonical(runtime(previous)) === canonical(runtime(current));
 }
@@ -142,16 +147,16 @@ export function sameNodeRuntimeForProvider(
   options?: { allowHostKeyRotation?: boolean },
 ) {
   if (options?.allowHostKeyRotation) {
-    return ['codex', 'claude', 'dsh', 'antigravity', 'minimax'].includes(provider) &&
+    return ['codex', 'claude', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok'].includes(provider) &&
       sameNodeRuntimeIgnoringHostKey(previous, current, provider);
   }
   const runtime = (config: NodeConfig) => {
     const { id, name, private_key_file, ...value } = config;
-    for (const candidate of ['codex', 'claude', 'dsh', 'minimax'])
-      if (candidate !== provider) delete value[('remote_' + candidate) as 'remote_codex' | 'remote_claude' | 'remote_dsh' | 'remote_minimax'];
-    return value;
+    for (const candidate of ['codex', 'claude', 'dsh', 'minimax', 'zcode', 'grok'])
+      if (candidate !== provider) delete value[('remote_' + candidate) as 'remote_codex' | 'remote_claude' | 'remote_dsh' | 'remote_minimax' | 'remote_zcode' | 'remote_grok'];
+    return definedEntries(value);
   };
-  return ['codex', 'claude', 'dsh', 'antigravity', 'minimax'].includes(provider) &&
+  return ['codex', 'claude', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok'].includes(provider) &&
     previous.id === current.id && canonical(runtime(previous)) === canonical(runtime(current));
 }
 
@@ -209,6 +214,42 @@ export const credentialSchema = z
     passphrase: z.string().min(1).max(1000).optional(),
   })
   .strict();
+export function resolvePrivateKeyFilePath(filePath: string, homeDir = os.homedir()): string {
+  let trimmed = filePath.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+export async function readPrivateKeyFile(filePath: string, homeDir = os.homedir()): Promise<Buffer> {
+  const resolved = resolvePrivateKeyFilePath(filePath, homeDir);
+  if (!resolved) {
+    throw new CrossnodeError('SSH_PRIVATE_KEY_NOT_FOUND', 'SSH private key file was not found on this computer.');
+  }
+  try {
+    return await fs.readFile(resolved);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new CrossnodeError(
+        'SSH_PRIVATE_KEY_NOT_FOUND',
+        'SSH private key file was not found on this computer.',
+      );
+    }
+    throw new CrossnodeError(
+      'SSH_PRIVATE_KEY_UNREADABLE',
+      'SSH private key file could not be read on this computer.',
+    );
+  }
+}
 export function nodeCredentialBinding(config: NodeConfig): CredentialBinding {
   return {
     host: config.host,
@@ -216,7 +257,9 @@ export function nodeCredentialBinding(config: NodeConfig): CredentialBinding {
     username: config.username,
     host_key_sha256: config.host_key_sha256,
     ...(config.execution_user ? { execution_user: config.execution_user } : {}),
-    ...(config.private_key_file ? { private_key_file: path.resolve(config.private_key_file) } : {}),
+    ...(config.private_key_file
+      ? { private_key_file: path.resolve(resolvePrivateKeyFilePath(config.private_key_file)) }
+      : {}),
   };
 }
 export function nodeTransportIdentity(config:NodeConfig){const binding=nodeCredentialBinding(config);return canonical({...binding,host:binding.host.toLowerCase()});}
@@ -341,6 +384,7 @@ export type NodeTransportEvent = {
     | 'transport_error'
     | 'unexpected_disconnect'
     | 'reconnect_scheduled'
+    | 'runtime_connected'
     | 'reconnect_succeeded'
     | 'reconnect_stopped';
   phase?: string;
@@ -558,7 +602,7 @@ export class Nodes {
           runtimeChanged &&
           this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_sessions'").get()
         ) {
-          const unaffected = ['codex', 'claude', 'dsh', 'antigravity', 'minimax'].filter(provider =>
+          const unaffected = ['codex', 'claude', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok'].filter(provider =>
             sameNodeRuntimeForProvider(previous, next, provider));
           this.db.prepare(
             'INSERT OR IGNORE INTO node_grant_revocations SELECT project_id,grant_id FROM agent_sessions WHERE node_id=?' +
@@ -739,7 +783,7 @@ export class Nodes {
       }
       signal?.throwIfAborted();
       attempt.signal.throwIfAborted();
-      privateKey = config.private_key_file ? await fs.readFile(config.private_key_file) : undefined;
+      privateKey = config.private_key_file ? await readPrivateKeyFile(config.private_key_file) : undefined;
       if (!privateKey && !credentials.password)
         fail(
           'AUTH_REQUIRED',
@@ -1178,7 +1222,7 @@ export class Nodes {
     const abort=()=>client.destroy();
     try{
       signal.throwIfAborted();
-      key=config.private_key_file?await fs.readFile(config.private_key_file):undefined;
+      key=config.private_key_file?await readPrivateKeyFile(config.private_key_file):undefined;
       socket=await openConfiguredSshTunnel(config.host,config.port,signal);
       let mismatch=false;
       await new Promise<void>((resolve,reject)=>{

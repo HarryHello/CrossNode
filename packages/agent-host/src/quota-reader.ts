@@ -1,8 +1,10 @@
 import { catalogProfileSchema, type CatalogProfile } from './model-catalog.ts';
 import { runtimeSettingsSchema } from './runtime-settings.ts';
+import { readMiniMaxQuota } from './quota-minimax.ts';
 import { readNativeQuota } from './quota-native.ts';
 import { readDshQuota } from './quota-dsh.ts';
 import { readAntigravityQuota } from './quota-antigravity.ts';
+import { readGrokQuota } from './quota-grok.ts';
 import {
   quotaReaderResultSchema,
   unavailableQuota,
@@ -28,7 +30,21 @@ export async function readQuotaProfile(
   try {
     signal?.throwIfAborted();
     if (profile.provider === 'minimax') {
-      return unavailableQuota('minimax', 'unsupported_provider');
+      return await readMiniMaxQuota(signal);
+    }
+    if (profile.provider === 'zcode') {
+      return unavailableQuota('zcode', 'unsupported_provider');
+    }
+    if (profile.provider === 'grok') {
+      return await readGrokQuota(
+        {
+          executable: (await quotaExecutable(profile)) ?? 'grok',
+          executable_args: profile.executable_args,
+          runtime,
+          timeout_ms: 35000,
+        },
+        signal,
+      );
     }
     if (profile.provider === 'antigravity') {
       return await readAntigravityQuota(

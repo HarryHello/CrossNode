@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
+import {verifiedRuntimeCgroup, type RuntimeCgroupBinding} from './runtime-cgroup.ts';
 import path from 'node:path';
 import {createHash,randomBytes} from 'node:crypto';
-import { readAntigravityPromptAnchor,readClaudePromptAnchor,readCodexPromptAnchor,readMinimaxPromptAnchor, runtimeContextReceiptSchema,type RuntimeContextReceipt } from './runtime-context-receipt.ts';
+import { readAntigravityPromptAnchor,readClaudePromptAnchor,readCodexPromptAnchor,readGrokPromptAnchor,readMinimaxPromptAnchor,readZcodePromptAnchor, runtimeContextReceiptSchema,type RuntimeContextReceipt } from './runtime-context-receipt.ts';
 import { promptSha256 } from './native-fork.ts';
 import { atomicRenameSync, samePlatformPath, windowsCurrentProcessIdentity } from './windows-control-platform.ts';
 
@@ -132,7 +133,7 @@ export class DurableRuntimeJournal {
   private offset=0;
   private closed=false;
   private owner:Record<string,unknown>;
-  private currentCommand?: {id:string;provider:'claude'|'codex'|'antigravity'|'minimax';prompt_sha256:string;native_session_id?:string;goal_id?:string};
+  private currentCommand?: {id:string;provider:'claude'|'codex'|'antigravity'|'minimax'|'zcode'|'grok';prompt_sha256:string;native_session_id?:string;goal_id?:string};
   private directory:string;
   private readonly groupCommitMaxWaitMs:number;
   private readonly groupCommitMaxBytes:number;
@@ -161,15 +162,17 @@ export class DurableRuntimeJournal {
        (process.getuid&&stat.uid!==process.getuid()))throw new Error('Invalid durable runtime directory.');
     this.fd=fs.openSync(path.join(directory,durableJournalFilename(this.digest)),'wx',0o600);
     let start_ticks:string|undefined,boot_id:string|undefined,user_sid:string|undefined;
+    let cgroup:RuntimeCgroupBinding|undefined;
     if(process.platform==='linux'){
       const value=fs.readFileSync('/proc/self/stat','utf8');
       start_ticks=value.slice(value.lastIndexOf(')')+2).trim().split(/\s+/)[19];
       boot_id=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
+      cgroup=verifiedRuntimeCgroup(this.digest,process.getuid!());
     }else if(process.platform==='win32'){
       const winId=windowsCurrentProcessIdentity();
       start_ticks=winId.start_ticks;user_sid=winId.user_sid;
     }
-    this.owner={version:1,lease_sha256:this.digest,pid:process.pid,start_ticks,boot_id,...(user_sid?{user_sid}:{}),state:'running',created_at:new Date().toISOString()};
+    this.owner={version:1,lease_sha256:this.digest,pid:process.pid,start_ticks,boot_id,...(cgroup?{cgroup}:{}),...(user_sid?{user_sid}:{}),state:'running',created_at:new Date().toISOString()};
     privateRecord(directory,durableOwnerFilename,this.owner);
   }
   private encodeFrame(seq:number,frame:Record<string,unknown>):{bytes:Buffer;offset:number}{
@@ -241,7 +244,7 @@ export class DurableRuntimeJournal {
       // Host cursor. The matching native anchor has already reached stable disk.
       const current = this.currentCommand;
       if (current && frame.type === 'crossnode.runtime.event' && frame.id === current.id) {
-        const anchor = current.provider==='codex'?readCodexPromptAnchor(frame.event):current.provider==='antigravity'?readAntigravityPromptAnchor(frame.event):current.provider==='minimax'?readMinimaxPromptAnchor(frame.event):readClaudePromptAnchor(frame.event);
+        const anchor = current.provider==='codex'?readCodexPromptAnchor(frame.event):current.provider==='antigravity'?readAntigravityPromptAnchor(frame.event):current.provider==='minimax'?readMinimaxPromptAnchor(frame.event):current.provider==='zcode'?readZcodePromptAnchor(frame.event):current.provider==='grok'?readGrokPromptAnchor(frame.event):readClaudePromptAnchor(frame.event);
         const existing=this.owner.context as RuntimeContextReceipt|undefined;
         const ownedGoal=current.provider==='codex'&&current.goal_id&&
           (frame.event as {params?:{goal_id?:unknown}})?.params?.goal_id===current.goal_id;
@@ -250,7 +253,7 @@ export class DurableRuntimeJournal {
             (!current.native_session_id || anchor.native_session_id === current.native_session_id)&&
             (!existing||ownedGoal&&anchor.native_session_id===existing.native_session_id)) {
           const context = runtimeContextReceiptSchema.parse({version:1,lease_sha256:this.digest,
-            command_id:current.id,...anchor,anchor_seq:this.seq,...(current.provider==='codex'||current.provider==='antigravity'||current.provider==='minimax'?{provider:current.provider}:{})});
+            command_id:current.id,...anchor,anchor_seq:this.seq,...(current.provider==='codex'||current.provider==='antigravity'||current.provider==='minimax'||current.provider==='zcode'||current.provider==='grok'?{provider:current.provider}:{})});
           this.owner = {...this.owner,context};
           privateRecord(this.directory,durableOwnerFilename,this.owner);
         }
@@ -290,7 +293,7 @@ export class DurableRuntimeJournal {
     const command = input && typeof input === 'object' ? (input as {input?:unknown}).input : undefined;
     if (command && typeof command === 'object') {
       const value = command as {provider?:unknown;prompt?:unknown;resume?:unknown;native_goal?:unknown;native_goal_id?:unknown;control?:unknown};
-      if ((value.provider === 'claude'||value.provider==='codex'||value.provider==='antigravity'||value.provider==='minimax') && !value.control && typeof value.prompt === 'string')
+      if ((value.provider === 'claude'||value.provider==='codex'||value.provider==='antigravity'||value.provider==='minimax'||value.provider==='zcode'||value.provider==='grok') && !value.control && typeof value.prompt === 'string')
         this.currentCommand = {id:commandId,provider:value.provider,prompt_sha256:promptSha256(typeof value.native_goal === 'string' ? '/goal ' + value.native_goal : value.prompt),
           ...(value.provider==='codex'&&typeof value.native_goal==='string'&&typeof value.native_goal_id==='string'?{goal_id:value.native_goal_id}:{}),
           ...(typeof value.resume === 'string' ? {native_session_id:value.resume} : {})};

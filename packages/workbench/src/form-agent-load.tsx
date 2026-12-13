@@ -1,3 +1,4 @@
+import { MinimaxPlanHelp } from './ui-minimax-plan.tsx';
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -77,7 +78,10 @@ export function AgentLoaderEditor({
   onClose: () => void;
   /** `created` is set only when a brand-new profile was registered (not on edits or reuse). */
   onDone: (id: string, created?: Profile) => void;
-  renderAdvanced: (animation: AgentAnimationDraft) => ReactNode;
+  renderAdvanced: (
+    animation: AgentAnimationDraft,
+    initial: Params<"agent_profiles.load">["profile"] | null,
+  ) => ReactNode;
   knownProfiles?: readonly Profile[];
 }) {
   useLocale();
@@ -122,7 +126,11 @@ export function AgentLoaderEditor({
           ? node?.remote_dsh
           : provider === "minimax"
             ? node?.remote_minimax
-            : undefined;
+            : provider === "zcode"
+              ? node?.remote_zcode
+              : provider === "grok"
+                ? node?.remote_grok
+                : undefined;
   // Only execution inputs may reload the Agent; the display name is independent.
   const identity = JSON.stringify({
     provider,
@@ -300,7 +308,16 @@ export function AgentLoaderEditor({
       )
       .then((result) => { if (result) { window.dispatchEvent(new Event('crossnode:animations-changed')); onDone(result.id, profile ? undefined : result); } });
   };
-  if (advanced) return <>{renderAdvanced(animation)}</>;
+  if (advanced) {
+    const initial = !profile && provider === "dsh"
+      ? {
+          ...(loaded?.profile ?? connectionProfile(null, provider, nodeId)),
+          id: agentId,
+          name: name.trim() || providerLabel[provider],
+        }
+      : null;
+    return <>{renderAdvanced(animation, initial)}</>;
+  }
   const testProfile = loaded
     ? {
         ...loaded.profile,
@@ -309,10 +326,13 @@ export function AgentLoaderEditor({
         ...(testEffort ? { reasoning_effort: testEffort } : {}),
       }
     : null;
+  const effectiveCatalog = loaded?.catalog.reason === 'MODEL_CATALOG_DEFERRED'
+    ? (backgroundCatalog ?? loaded.catalog)
+    : loaded?.catalog;
   const modelProblem =
     loaded?.profile.provider === "dsh" &&
     !testModel &&
-    !loaded.catalog.current_model
+    !effectiveCatalog?.current_model
       ? agentT("请选择本次测试使用的模型", "Choose a model for this test")
       : null;
   return (
@@ -484,10 +504,11 @@ export function AgentLoaderEditor({
           onClick={() => setAdvanced(true)}
         >{agentT("高级设置", "Advanced settings")}</Button>
       </div>
+      {provider === 'minimax' && <MinimaxPlanHelp />}
       {loading && <Notice tone="muted" title={agentT("正在加载 Agent…", "Loading Agent…")}
         action={<Button small onClick={stopLoading}>{agentT("停止加载", "Stop loading")}</Button>} />}
       {loadStopped && !loading && <Notice tone="muted" title={agentT("已停止加载，可重新加载或选择其他位置。", "Loading stopped. Reload or choose another location.")} />}
-      {loaded && (
+      {loaded && effectiveCatalog && (
         <section
           className="panel"
           style={{ padding: 16 }}
@@ -510,10 +531,6 @@ export function AgentLoaderEditor({
             </Pill>
           </div>
           {(() => {
-            const effectiveCatalog =
-              loaded.catalog.reason === 'MODEL_CATALOG_DEFERRED'
-                ? (backgroundCatalog ?? loaded.catalog)
-                : loaded.catalog;
             const catalogReason = effectiveCatalog.reason ?? effectiveCatalog.cache?.refresh_error;
             const configIssue =
               catalogReason === 'CODEX_CONFIG_UNREADABLE' ||
@@ -590,7 +607,7 @@ export function AgentLoaderEditor({
             profile={testProfile}
             provider={provider}
             node={node}
-            problem={modelProblem}
+            inferenceProblem={modelProblem}
             onResult={report}
             onActivityChange={setTesting}
             friendly

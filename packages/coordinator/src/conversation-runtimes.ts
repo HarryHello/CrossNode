@@ -9,9 +9,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import type { SFTPWrapper, ClientChannel } from 'ssh2';
 import { CrossnodeError, fail, publicError } from '../../contracts/src/index.ts';
+import { readRuntimeStopDiagnostic, type RuntimeStopDiagnostic, type RuntimeStopResult } from '../../contracts/src/runtime-stop-diagnostic.ts';
+import { RuntimeStopVerificationError } from './remote-runtime-stop-verification.ts';
 import { hash, canonical } from '../../p0-host/src/hash.ts';
 import type { Host } from '../../p0-host/src/host.ts';
 import { localAgentExecution, localAgentSupervisorPath, observeMacRuntime } from './local-agent-execution.ts';
+import { hasWindowsSysHelper, sysHelperProcessIdentity } from '../../platform/src/windows-syshelper.ts';
 import {
   isProtectedRuntime,
   protectedLauncherPath,
@@ -25,7 +28,7 @@ import { releaseDshLease } from '../../agent-host/src/dsh.ts';
 import { runtimeBootIdentity } from '../../agent-host/src/runtime-lease.ts';
 import type { RuntimeBootIdentity } from '../../agent-host/src/runtime-lease.ts';
 import type { AgentRuntimeSnapshot } from './agent-runtime.ts';
-import { antigravityLiveRuntimeHash, claudeLiveRuntimeHash, codexLiveRuntimeHash, minimaxLiveRuntimeHash } from './agent-runtime.ts';
+import { antigravityLiveRuntimeHash, claudeLiveRuntimeHash, codexLiveRuntimeHash, minimaxLiveRuntimeHash, zcodeLiveRuntimeHash, grokLiveRuntimeHash } from './agent-runtime.ts';
 import type { SessionInput } from './sessions.ts';
 import { Nodes, durableNodeRuntimeMatches, nodeControlBinding, nodeRuntimeHash, remoteCommand, sameRemoteExecutionUser, shellQuote, windowsFramedNodeStdinCommand } from './nodes.ts';
 import { isClientInstanceId } from './client-instance.ts';
@@ -51,11 +54,11 @@ import {nativeMcpStatusResultSchema,nativeMcpReconnectResultSchema,nativeMcpRelo
 import {nativeMcpOAuthResultSchema,type NativeMcpOAuthResult} from '../../contracts/src/native-mcp-oauth.ts';
 import {codexNativeGoalStateSchema,codexNativeGoalResultSchema,type CodexNativeGoalState,type CodexNativeGoalResult} from '../../contracts/src/codex-native-goal.ts';
 import type { RuntimeFailurePhase } from '../../agent-host/src/runtime-failure.ts';
-import type { RuntimePrewarm } from '../../agent-host/src/runtime-prewarm.ts';
+import type { PrewarmProvider, RuntimePrewarm } from '../../agent-host/src/runtime-prewarm.ts';
 import type { NativeControls } from '../../agent-host/src/native-controls.ts';
 import { z } from 'zod';
 import { dashboardContextSchema, type DashboardContext } from '../../contracts/src/dashboard.ts';
-import {readAntigravityPromptAnchor,readClaudePromptAnchor,readCodexPromptAnchor,readMinimaxPromptAnchor,runtimeContextReceiptSchema,type ClaudePromptAnchor,type RuntimeContextReceipt} from '../../agent-host/src/runtime-context-receipt.ts';
+import {readAntigravityPromptAnchor,readClaudePromptAnchor,readCodexPromptAnchor,readMinimaxPromptAnchor,readZcodePromptAnchor,readGrokPromptAnchor,runtimeContextReceiptSchema,type ClaudePromptAnchor,type RuntimeContextReceipt} from '../../agent-host/src/runtime-context-receipt.ts';
 import { runtimeTransportLoss } from './runtime-transport-loss.ts';
 import type { RuntimeTransportClose } from './runtime-transport-loss.ts';
 import { writeRemoteRuntimeFile, writeRemoteRuntimeBatch, RemoteRuntimeFileError } from './remote-runtime-files.ts';
@@ -63,6 +66,8 @@ import { windowsSessionDirectoryCommands } from './windows-session-directory.ts'
 import { buildWindowsAclCommand } from './windows-acl.ts';
 import { RemoteCompactJobs } from './remote-compact-jobs.ts';
 import type { RemoteCompactJobRecord } from './remote-compact-jobs.ts';
+import { packTurnImages, readImageManifest, type ImageManifest } from '../../agent-host/src/turn-image-cache.ts';
+import type { AgentImageInput } from '../../agent-host/src/image-input.ts';
 import { openRemoteDurableRuntime, retireRemoteDurableRuntime } from './remote-durable-runtime.ts';
 import type { RemoteDurableRuntimeRecord } from './remote-durable-runtime.ts';
 import {closeRemoteControlClients,listRemoteControlClients,remoteControlClientFor,remoteControlClientKey,remoteControlIdentity,retireUnusedRemoteControlClients,supportsRemoteControl,verifyAvailableRemoteBundle,type RemoteControlClientSnapshot,type RetiredControlClientSummary} from './remote-controlled-runtime.ts';
@@ -91,17 +96,17 @@ const ownerFilename = 'runtime-owner.json';
 /** Model choices do not identify the catalogue; all launch/configuration references do. */
 function residentCatalogKey(input: unknown): string | undefined {
   const parsed = catalogProfileSchema.safeParse(input);
-  if (!parsed.success || !['claude', 'codex', 'antigravity', 'minimax'].includes(parsed.data.provider)) return undefined;
+  if (!parsed.success || !['claude', 'codex', 'antigravity', 'minimax', 'zcode', 'grok'].includes(parsed.data.provider)) return undefined;
   const { id: _id, name: _name, model: _model, reasoning_effort: _effort, subagent_policy: _subagentPolicy, ...profile } = parsed.data;
   return hash(canonical({ ...profile, environment_keys: [...profile.environment_keys].sort() }));
 }
 /** Billing-source binding for resident quota reuse; mirrors DashboardQuotas key rules. */
 function residentQuotaKey(
   input: unknown,
-  node?: { remote_codex?: string; remote_claude?: string; remote_dsh?: string; remote_minimax?: string } | null,
+  node?: { remote_codex?: string; remote_claude?: string; remote_dsh?: string; remote_minimax?: string; remote_zcode?: string; remote_grok?: string } | null,
 ): string | undefined {
   const parsed = catalogProfileSchema.safeParse(input);
-  if (!parsed.success || !['claude', 'codex', 'antigravity', 'minimax'].includes(parsed.data.provider)) return undefined;
+  if (!parsed.success || !['claude', 'codex', 'antigravity', 'minimax', 'zcode', 'grok'].includes(parsed.data.provider)) return undefined;
   const {
     id: _id,
     name: _name,
@@ -122,7 +127,11 @@ function residentQuotaKey(
           ? node?.remote_dsh
           : parsed.data.provider === 'minimax'
             ? node?.remote_minimax
-            : undefined);
+            : parsed.data.provider === 'zcode'
+              ? node?.remote_zcode
+              : parsed.data.provider === 'grok'
+                ? node?.remote_grok
+                : undefined);
   return hash(
     canonical({
       ...source,
@@ -132,7 +141,7 @@ function residentQuotaKey(
     }),
   );
 }
-type LocalRecoveryInput = { node_id: string; provider: string; runtime_directory: string; dsh_home?: string };
+type LocalRecoveryInput = { expected_lease_sha256?: string; node_id: string; provider: string; runtime_directory: string; dsh_home?: string };
 type ProcessIdentity = { pid: number; created_at: string; executable: string };
 type ProcessObservation = { supervisor: ProcessIdentity | null; matching_workers: number };
 type LocalRuntimeOwner = { version: 1; directory: string; provider: string; lease: string;
@@ -194,6 +203,19 @@ export async function recoverLocalDshHome(input: LocalRecoveryInput, directories
   } catch{return denied;}
 }
 
+/** Only startup knows the exact child. Recovery still needs the full matching-worker scan. */
+async function startedSupervisor(input: LocalRecoveryInput, pid: number): Promise<ProcessIdentity | null> {
+  if (hasWindowsSysHelper()) {
+    const info = await sysHelperProcessIdentity(pid).catch(() => null);
+    if (info?.alive && info.pid === pid && info.executable && info.created_at && Number.isFinite(Date.parse(info.created_at))) {
+      // Win32_Process.CreationDate used by recovery truncates FILETIME to microseconds.
+      const created_at = info.created_at.replace(/(?<=\.\d{6})\dZ$/, '0Z');
+      return { pid, created_at, executable: info.executable };
+    }
+  }
+  return (await observeLocalRuntime(input, pid)).supervisor;
+}
+
 async function observeLocalRuntime(input: LocalRecoveryInput, pid?: number): Promise<ProcessObservation> {
   if (process.platform === 'darwin') return observeMacRuntime(input, pid);
   if (process.platform !== 'win32') throw new Error('Local runtime process evidence is unavailable.');
@@ -201,7 +223,7 @@ async function observeLocalRuntime(input: LocalRecoveryInput, pid?: number): Pro
   // in a private child environment, not interpolated PowerShell source.
   const { stdout } = await execute('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-    "$ErrorActionPreference='Stop'; $q=$env:CROSSNODE_RUNTIME_RECOVERY_QUERY|ConvertFrom-Json; $all=@(Get-CimInstance Win32_Process -ErrorAction Stop); $owner=@($all|Where-Object {$_.ProcessId -eq $q.pid}); $identity=$null; if($owner.Count -eq 1){$p=$owner[0]; $identity=@{pid=[int]$p.ProcessId;created_at=$p.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture);executable=$p.ExecutablePath}}; $needles=@($q.bootstrap,$q.home)|Where-Object {$_}; $matches=@($all|Where-Object {$line=$_.CommandLine; if(!$line){return $false}; $line=$line.Replace('/','\\'); foreach($needle in $needles){if($line.IndexOf($needle.Replace('/','\\'),[StringComparison]::OrdinalIgnoreCase) -ge 0){return $true}}; return $false}); @{supervisor=$identity;matching_workers=$matches.Count}|ConvertTo-Json -Depth 4 -Compress",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; $ErrorActionPreference='Stop'; $q=$env:CROSSNODE_RUNTIME_RECOVERY_QUERY|ConvertFrom-Json; $all=@(Get-CimInstance Win32_Process -ErrorAction Stop); $owner=@($all|Where-Object {$_.ProcessId -eq $q.pid}); $identity=$null; if($owner.Count -eq 1){$p=$owner[0]; $identity=@{pid=[int]$p.ProcessId;created_at=$p.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture);executable=$p.ExecutablePath}}; $needles=@($q.bootstrap,$q.home)|Where-Object {$_}; $matches=@($all|Where-Object {$line=$_.CommandLine; if(!$line){return $false}; $line=$line.Replace('/','\\'); foreach($needle in $needles){if($line.IndexOf($needle.Replace('/','\\'),[StringComparison]::OrdinalIgnoreCase) -ge 0){return $true}}; return $false}); @{supervisor=$identity;matching_workers=$matches.Count}|ConvertTo-Json -Depth 4 -Compress",
   ], { windowsHide: true, timeout: 5000, maxBuffer: 4096, encoding: 'utf8',
     env: { ...process.env, CROSSNODE_RUNTIME_RECOVERY_QUERY: JSON.stringify({ pid: pid ?? -1,
       bootstrap: path.join(input.runtime_directory, 'runtime-bootstrap.json'), home: input.dsh_home }) } });
@@ -249,7 +271,7 @@ export async function verifyLocalRuntimeStopped(input: LocalRecoveryInput, deps:
         return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
       const command = await recoveryJson(path.join(input.runtime_directory, 'runtime-command-' + lease + '.json'), 64 * 1024 * 1024);
       if (command?.input?.provider !== 'dsh' || command.input.dsh_lease_id !== lease ||
-          !samePath(command.input.runtime?.dsh?.home, input.dsh_home))
+          !samePath(command.input.runtime?.swarm?.ephemeral_dsh_home ?? command.input.runtime?.dsh?.home, input.dsh_home))
         return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
       if ((await (deps.observe ?? observeLocalRuntime)(input)).matching_workers)
         return { stopped: false, reason: 'RUNTIME_STILL_RUNNING' };
@@ -267,18 +289,22 @@ export async function verifyLocalRuntimeStopped(input: LocalRecoveryInput, deps:
 
 /** Explicit continuation only. The helper runs as the node's configured
  * execution user and returns process-absence evidence, never raw /proc data. */
-export async function verifyRemoteRuntimeStopped(nodes: Nodes, input: LocalRecoveryInput): Promise<{
-  stopped: boolean; reason: string; lease_released?: boolean;
-}> {
+export async function verifyRemoteRuntimeStopped(nodes: Nodes, input: LocalRecoveryInput, externalSignal?: AbortSignal): Promise<
+  RuntimeStopResult & {reason:string}
+> {
   if(input.node_id==='local')return verifyLocalRuntimeStopped(input);
   const denied={stopped:false,reason:'REMOTE_RUNTIME_UNCONFIRMED'};
   const abort=new AbortController();
+  const signal=externalSignal ? AbortSignal.any([abort.signal,externalSignal]) : abort.signal;
   const timeout=setTimeout(()=>abort.abort(),15000);
   try {
     const config=nodes.config(input.node_id);
-    if(!nodes.live?.has(input.node_id))await nodes.ensureConnected(input.node_id,abort.signal);
+    signal.throwIfAborted();
+    if(!nodes.live?.has(input.node_id))await nodes.ensureConnected(input.node_id,signal);
+    signal.throwIfAborted();
     const source=await readRemoteBundleText('crossnode-runtime-recovery.mjs',path.join(root,'dist/remote/crossnode-runtime-recovery.mjs'));
     const request={provider:input.provider,runtime_directory:input.runtime_directory,
+      ...(input.expected_lease_sha256 ? {expected_lease_sha256:input.expected_lease_sha256} : {}),
       ...(input.dsh_home?{dsh_home:input.dsh_home}:{}),execution_user:config.execution_user??config.username};
     const payload='globalThis.__crossnodeRuntimeRecoveryInput='+JSON.stringify(request)+';\n'+source;
     const framed=config.remote_platform==='windows'
@@ -286,14 +312,14 @@ export async function verifyRemoteRuntimeStopped(nodes: Nodes, input: LocalRecov
       :{command:remoteCommand(config,['--input-type=module','-']),payload};
     return await new Promise(resolve=>{
       const chunks:Buffer[]=[]; let channel:ClientChannel|undefined,settled=false,total=0;
-      const finish=(value:typeof denied & {lease_released?:boolean})=>{
-        if(settled)return;settled=true;abort.signal.removeEventListener('abort',cancel);
+      const finish=(value:RuntimeStopResult & {reason:string})=>{
+        if(settled)return;settled=true;signal.removeEventListener('abort',cancel);
         try{channel?.close();}catch{}resolve(value);
       };
       const cancel=()=>finish(denied);
-      abort.signal.addEventListener('abort',cancel,{once:true});
-      if(abort.signal.aborted){cancel();return;}
-      void nodes.exec(input.node_id,framed.command,{signal:abort.signal}).then(stream=>{
+      signal.addEventListener('abort',cancel,{once:true});
+      if(signal.aborted){cancel();return;}
+      void nodes.exec(input.node_id,framed.command,{signal}).then(stream=>{
         channel=stream;if(settled){stream.close();return;}
         stream.on('data',(bytes:Buffer)=>{total+=bytes.length;if(total>8192)finish(denied);else chunks.push(Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes));});
         stream.stderr.resume();
@@ -304,8 +330,11 @@ export async function verifyRemoteRuntimeStopped(nodes: Nodes, input: LocalRecov
             const reasons=new Set(['OWNED_RUNTIME_STOPPED','RUNTIME_STILL_RUNNING','RUNTIME_HOME_IN_USE',
               'REMOTE_PLATFORM_UNSUPPORTED','REMOTE_RUNTIME_UNCONFIRMED']);
             if(code!==0||!sameRemoteExecutionUser(result.execution_user,request.execution_user,config.remote_platform)||typeof result.stopped!=='boolean'||
-              !reasons.has(result.reason)||(result.stopped&&result.reason!=='OWNED_RUNTIME_STOPPED'))return finish(denied);
-            finish({stopped:result.stopped,reason:result.reason,
+              !reasons.has(result.reason)||result.stopped!==(result.reason==='OWNED_RUNTIME_STOPPED'))return finish(denied);
+            if (result.stopped && input.expected_lease_sha256 && result.verified_lease !== input.expected_lease_sha256)
+              return finish(denied);
+            const diagnostic=readRuntimeStopDiagnostic(result.diagnostic);
+            finish({stopped:result.stopped,reason:result.reason,...(diagnostic?{diagnostic}:{}),
               ...(typeof result.lease_released==='boolean'?{lease_released:result.lease_released}:{})});
           }catch{finish(denied);}
         });
@@ -335,21 +364,32 @@ export interface RetainedDurableRuntime {
   cursor: DurableCursor;
   provider: string;
 }
+export interface CheckoutIdentity {
+  id: string;
+  generation: number;
+  code_root: string;
+  root_fs_id: string;
+}
+interface TurnTransfer {
+  image_refs: number;
+  image_bytes_saved: number;
+  stage_ms?: number;
+  commit_ms?: number;
+  publish_turn_ms?: number;
+  queue_ms?: number;
+  server_ms?: number;
+}
 interface ConversationRun {
   conversationId: string;
   retainOnDisconnect?: boolean;
   args: SessionInput;
   host: Host;
-  checkout?: {
-    id: string;
-    generation: number;
-    code_root: string;
-    root_fs_id: string;
-  };
+  checkout?: CheckoutIdentity;
   profile: AgentRuntimeSnapshot;
   directory: string;
   prompt: string;
-  images: unknown[];
+  images: AgentImageInput[];
+  catalogHint?: () => {scope: unknown; key: string} | undefined;
   resume?: string;
   fork?: NativeForkSpec;
   knownSubagents?: SeededSubagent[];
@@ -357,7 +397,8 @@ interface ConversationRun {
   confirmedStop: () => boolean;
   collect: Collect;
   onDispatch: (reused: boolean) => void;
-  onPreparation?: (stage: string, elapsedMs: number, progress?: RuntimeBundleProgress) => void;
+  onPreparation?: (stage: string, elapsedMs: number, progress?: RuntimeBundleProgress, transfer?: TurnTransfer,
+    breakdown?: {environment_ms:number; bundle_ms:number}) => void;
   validateInterjection?: () => void;
 }
 
@@ -403,11 +444,24 @@ async function runtimeCommandJson(
   add('control', args.control);
   add('compact_instructions', args.compact_instructions);
   const images: string[] = [];
-  for (let index = 0; index < options.images.length; index++) {
-    images.push(JSON.stringify(options.images[index]));
+  let source: readonly unknown[] = options.images;
+  if (current.imageRefsSupported && current.active && current.durable && args.node_id!=='local') {
+    const previous = options.resume && !options.fork && current.imageManifest?.session===options.resume
+      ? current.imageManifest.keys : undefined;
+    const packed=packTurnImages(options.images,previous);
+    current.active.sentImageKeys=packed.keys;
+    current.active.imageTransfer={saved:packed.saved,references:packed.references};
+    source=packed.wire;
+    if (packed.enabled) add('image_refs',true);
+  }
+  for (let index = 0; index < source.length; index++) {
+    images.push(JSON.stringify(source[index]));
     if ((index + 1) % 2 === 0) await yieldToEventLoop();
   }
   fields.push(JSON.stringify('images') + ':[' + images.join(',') + ']');
+  // Derive display scope after the potentially yielding attachment work.
+  if (current.catalogHintSupported && args.provider !== 'codex' && !args.control)
+    add('catalog_hint', options.catalogHint?.());
   add('model', args.model);
   add('resume', options.resume);
   add('fork', options.fork);
@@ -417,6 +471,10 @@ async function runtimeCommandJson(
   return '{"id":' + JSON.stringify(args.id) + ',"input":{' + fields.join(',') + '}}';
 }
 interface ActiveTurn {
+  sentImageKeys?: string[];
+  imageTransfer?: {saved: number; references: number};
+  publishedAt?: number;
+  codexFallbackThread?: string;
   expectedPromptHash?: string;
   expectedNativeId?: string;
   expectedGoalId?:string;
@@ -443,13 +501,15 @@ interface ActiveTurn {
   forkReuse?: { binding: string; source: string; nativeId?: string; completed: boolean; conflicting: boolean };
 }
 interface Transport {
+  localProcessAlive?: () => boolean;
+  wakeObserver?(): boolean;
   closeIfIdle?: (expected: {session_id:string|null;native_session_id:string|null}) => Promise<boolean>;
   durable?: { record: RemoteDurableRuntimeRecord; cursor: () => DurableCursor };
   endpointFile?: string;
   /** This transport verifies owned-process absence, rather than only IPC closure. */
   verifiesStop?: boolean;
   readCompactReceipt?: (sessionId: string) => Promise<Buffer | string>;
-  prepareTurn?: (files:Array<{name:string;bytes:string|Buffer}>,command:{name:string;bytes:string|Buffer},onPrepared:()=>void,beforePublish:()=>void)=>Promise<void>;
+  prepareTurn?: (files:Array<{name:string;bytes:string|Buffer}>,command:{name:string;bytes:string|Buffer},onPrepared:()=>void,beforePublish:()=>void,allowSingle?:boolean)=>Promise<void>;
   write: (
     name: string,
     bytes: string | Buffer,
@@ -467,6 +527,12 @@ interface Entry {
   idleRetirement?: Promise<boolean>;
   observerConnected?: boolean;
   idleRetirementSupported?: boolean;
+  idleTouchSupported?: boolean;
+  catalogHintSupported?: boolean;
+  imageRefsSupported?: boolean;
+  imageManifest?: ImageManifest;
+  pendingTransfer?: TurnTransfer;
+  lastIdleTouch?: number;
   initialContext?: {context:DashboardContext;observed_at:string;model?:string;native_session_id:string};
   initialContextUnavailable?: boolean;
   initialContextConnected?: boolean;
@@ -521,6 +587,12 @@ interface Entry {
   stopConfirmed?: boolean;
   preparing: boolean;
   idleAt: number;
+  codexProfileId?: string;
+  codexRoute?: string;
+  codexFallbackAt?: number;
+  codexRevision?: number;
+  selectedAt?: number;
+  recentSelections?: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   closing?: Promise<void>;
   intentionalStop: boolean;
@@ -544,8 +616,26 @@ interface Entry {
   controlSequence?: number;
 }
 
+// Durable startup has its own transport deadline. A local spare uses the same
+// handshake as a cold worker, even if a send has cancelled its idle expiry.
+async function waitForWorkerReady(entry: Entry) {
+  if (entry.durable) return entry.ready;
+  const timer = setTimeout(() => entry.readyReject(new CrossnodeError(
+    'RUNTIME_READY_TIMEOUT', 'The resident worker did not complete its startup handshake.',
+  )), 15000);
+  try { await entry.ready; } finally { clearTimeout(timer); }
+}
+
+type ClaudeHistoryTarget = {source:string; native:string; directory:string};
 interface FreshPreparation {
+  reservedBy?: string;
+  codexThread?: 'new' | ClaudeHistoryTarget;
+  codexRevision?: number;
+  history?: ClaudeHistoryTarget;
+  codexProfileId?: string;
+  codexRoute?: string;
   node: string;
+  mode: 'fresh' | 'resume';
   directory: string;
   profile: string;
   controls: string;
@@ -587,7 +677,11 @@ export function defaultResidentCapacity(totalMemoryBytes = os.totalmem()): numbe
 
 /** Owns resident conversation processes; grants and scheduler slots remain per turn. */
 export class ConversationRuntimes {
-  canHibernateRuntime?: (input:{conversationId:string;sessionId?:string}) => {allowed:boolean;reason:string};
+  /** Only a system route has a key. This lookup never starts or awaits network work. */
+  codexRoute?: (profile: AgentRuntimeSnapshot) => string | undefined;
+  onCodexFallback?: (profileId: string,node:string,binding:string|null|undefined,revision?:number) => boolean;
+  private lastSelected?: string;
+  canHibernateRuntime?: (input:{conversationId:string;sessionId?:string;unclaimedResumePrewarm?:true}) => {allowed:boolean;reason:string};
   onCnsManifestDiagnostic?: (event:{node_id:string;conversation_id:string;error:ReturnType<typeof publicError>}) => void;
   onCnsLeaseWarning?: (event:{node_id:string;error:ReturnType<typeof publicError>}) => void;
   /** A verified initialization snapshot is display metadata, never execution authority. */
@@ -636,6 +730,9 @@ export class ConversationRuntimes {
   /** Shared capacity reservations between concurrent runtime launches and idle trimming. */
   private capacityReservations = new Set<string>();
   private trimmingEntries = new Map<Entry, Promise<void>>();
+  private failedEvictionBackoff = new WeakMap<Entry, { until: number; failures: number }>();
+  private failedEvictionBaseCooldownMs = 60_000;
+  private failedEvictionMaxCooldownMs = 5 * 60_000;
   private freshPreparationRetries = new WeakMap<FreshPreparation, number>();
   private bundles = new RuntimeBundleVersion(path.join(root, 'dist/remote'));
   private remoteBundles = new RemoteRuntimeBundles();
@@ -659,22 +756,45 @@ export class ConversationRuntimes {
   private capacity: number;
   private configuredLocalIdleTimeoutMs: number | null;
   private compactJobs:RemoteCompactJobs;
-  private verifyRemoteStop(input: LocalRecoveryInput) { return verifyRemoteRuntimeStopped(this.nodes, input); }
+  private verifyRemoteStop(input: LocalRecoveryInput, signal?: AbortSignal) { return verifyRemoteRuntimeStopped(this.nodes, input, signal); }
   private retireDurableOwner(candidate: RetainedDurableRuntime, signal: AbortSignal, onStopPublished?:()=>void) {
+    const started = performance.now();
     return retireRemoteDurableRuntime({ nodes: this.nodes, record: candidate.record,
       provider:candidate.provider,nativeSessionId:candidate.nativeSessionId,
       sessionId: candidate.record.session_id, cursor: candidate.cursor, signal,
-      verifyStopped: () => this.verifyDurableTurnStopped(candidate.record, candidate.provider), onStopPublished });
+      verifyStopped: probeSignal => this.verifyDurableTurnStopped(candidate.record, candidate.provider, probeSignal), onStopPublished
+    }).catch(error => {
+      if (error instanceof RuntimeStopVerificationError) this.recordControlDiagnostic({
+        recorded_at: new Date().toISOString(), node_id: candidate.record.node_id,
+        conversation_id: candidate.record.conversation_id, session_id: candidate.record.session_id,
+        method: 'retire_saved_runtime', phase: 'verify_stopped', code: error.reason,
+        outcome: 'rejected', elapsed_ms: performance.now() - started, diagnostic: error.diagnostic,
+      });
+      throw error;
+    });
   }
+  // A background sweep can start before the selection or foreground send.
+  // Only one exact directory owner may be retired at a time.
+  private readonly retiringOwners = new Map<string, {record: DurableTurnRecord; done: Promise<void>}>();
   /** Safely retire an orphaned settled durable runtime (e.g. left behind after a Host restart)
    * without touching any live or admitted conversation runtime. */
   async retireSettledCandidate(candidate: RetainedDurableRuntime, signal: AbortSignal): Promise<boolean> {
     if (this.closed || candidate.record.node_id === 'local') return false;
     const convId = candidate.record.conversation_id;
-    if (this.entries.has(convId) || this.admissions.has(convId) || this.capacityReservations.has(convId)) return false;
-    await this.retireDurableOwner(candidate, signal);
-    this.onDurableRuntimeRetired?.(candidate.record);
-    return true;
+    if (this.entries.has(convId) || this.admissions.has(convId) || this.capacityReservations.has(convId) ||
+        this.historyChecks.has(convId) || this.retiringOwners.has(convId)) return false;
+    const {record} = candidate;
+    // The list of sweep candidates may have been captured before a later turn.
+    if (this.retainedDurableRuntime) {
+      const current = this.retainedDurableRuntime(convId,record.node_id,record.runtime_directory);
+      if (!current || canonical(current.record) !== canonical(record)) return false;
+    }
+    const done = this.retireDurableOwner(candidate, signal).then(() => {
+      this.onDurableRuntimeRetired?.(record);
+    });
+    this.retiringOwners.set(convId,{record,done});
+    try { await done; return true; }
+    finally { this.retiringOwners.delete(convId); }
   }
   nodeResidentCapacity(nodeId: string): number {
     if (nodeId === 'local') return this.capacity;
@@ -699,6 +819,44 @@ export class ConversationRuntimes {
     }
     return this.configuredLocalIdleTimeoutMs;
   }
+  // Selection is never authority to close a remote session. Only a positive
+  // absence proof for the exact persisted owner can clear its stale marker.
+  private readonly historyChecks = new Map<string,{
+    record: DurableTurnRecord; controller: AbortController; done: Promise<boolean>;
+  }>();
+
+  async inspectHistoryOwner(candidate: RetainedDurableRuntime, markStopped: () => boolean): Promise<boolean> {
+    const {record,provider} = candidate;
+    const key = record.conversation_id;
+    if (this.closed || provider === 'dsh' || this.admissions.has(key) || this.capacityReservations.has(key)) return false;
+    if (this.retiringOwners.has(key)) return false;
+    const prior = this.historyChecks.get(key);
+    if (prior) return canonical(prior.record) === canonical(record) ? prior.done : false;
+    const entry = this.entries.get(key);
+    if (entry && (entry.alive || !entry.transportLost || entry.active || entry.closing || entry.preparing ||
+        entry.idleRetirement || entry.mcpMaintenance || entry.lastSessionId !== record.session_id ||
+        entry.directory !== record.runtime_directory || entry.node !== record.node_id ||
+        createHash('sha256').update(entry.lease).digest('hex') !== record.lease_sha256)) return false;
+    const controller = new AbortController();
+    const done = (async()=>{
+      const proof = await this.verifyRemoteStop({node_id:record.node_id,provider,
+        runtime_directory:record.runtime_directory,expected_lease_sha256:record.lease_sha256},controller.signal);
+      if (!proof.stopped || this.closed || controller.signal.aborted || this.admissions.has(key) ||
+          this.entries.get(key) !== entry || entry?.active || entry?.closing || entry?.alive ||
+          this.capacityReservations.has(key) || !markStopped()) return false;
+      if (entry) {
+        // onTerminal already detached the observer and closed its tunnel.
+        this.clearLocalIdleTimer(entry);
+        entry.host.shutdownHooks.delete(entry.shutdown);
+        this.entries.delete(key);
+        this.retireSupersededControlClients(entry.node);
+      }
+      return true;
+    })().catch(()=>false).finally(()=>{this.historyChecks.delete(key);});
+    this.historyChecks.set(key,{record,controller,done});
+    return done;
+  }
+
   private async retireSavedRuntime(options: ConversationRun) {
     if (options.args.node_id === 'local') return;
     const candidate = this.retainedDurableRuntime?.(options.conversationId, options.args.node_id, options.directory);
@@ -708,6 +866,15 @@ export class ConversationRuntimes {
     options.signal.throwIfAborted();
     const started = performance.now();
     options.onPreparation?.('checking_previous_runtime', 0);
+    const retiring = this.retiringOwners.get(options.conversationId);
+    if (retiring && canonical(retiring.record) === canonical(candidate.record)) {
+      // This is a stop already in progress. Starting a second one would race
+      // the same owner. A failed stop must still block directory reuse.
+      await retiring.done;
+      options.signal.throwIfAborted();
+      options.onPreparation?.('previous_runtime_checked', performance.now() - started);
+      return;
+    }
     let stopStarted:number|undefined;
     await this.retireDurableOwner(candidate, options.signal,()=>{
       options.onPreparation?.('previous_runtime_checked', performance.now() - started);
@@ -827,19 +994,20 @@ export class ConversationRuntimes {
         ...diagnostic,
         node_id: record.node_id,
         conversation_id: record.conversation_id,
+        session_id: record.session_id,
       }),
       onClientReleased: () => { void this.retireSupersededControlClients(record.node_id); },
-      verifyStopped: () => this.verifyRemoteStop({ node_id: record.node_id,
-        provider, runtime_directory: record.runtime_directory }),
+      verifyStopped: probeSignal => this.verifyRemoteStop({ node_id: record.node_id,
+        provider, runtime_directory: record.runtime_directory }, probeSignal),
     });
     try { return await transport.close(); } finally { observer.abort(); this.retireSupersededControlClients(record.node_id); }
   }
 
-  verifyDurableTurnStopped(record: DurableTurnRecord, provider: string) {
+  verifyDurableTurnStopped(record: DurableTurnRecord, provider: string, signal?: AbortSignal) {
     if (!durableNodeRuntimeMatches(this.nodes, record.node_id, record.node_runtime_hash))
       fail('NODE_CONFIG_CHANGED', 'The original runtime node changed.');
     return this.verifyRemoteStop({ node_id: record.node_id, provider,
-      runtime_directory: record.runtime_directory });
+      runtime_directory: record.runtime_directory }, signal);
   }
   readCompactJobReceipt(record:RemoteCompactJobRecord,signal?:AbortSignal){return this.compactJobs.readReceipt(record,signal);}
 
@@ -1126,6 +1294,7 @@ export class ConversationRuntimes {
     }
   }
   onNodeDisconnected(nodeId: string): void {
+    for (const check of this.historyChecks.values()) if (check.record.node_id === nodeId) check.controller.abort();
     this.stopClientLeaseHeartbeat(nodeId);
     const cleanupTimer = this.bundleCleanupTimers.get(nodeId);
     if (cleanupTimer) {
@@ -1306,11 +1475,19 @@ export class ConversationRuntimes {
   }
   async prewarmNode(nodeId:string):Promise<void>{if(this.closed||nodeId==='local')return;await this.prepareCns(nodeId);}
 
+  private retirementInput(entry: Entry) {
+    const spare = this.freshPreparations.get(entry.key);
+    const unused = !entry.lastSessionId && entry.prewarm && spare?.mode === 'resume' &&
+      spare.directory === entry.directory && !spare.claimed && !this.admissions.has(entry.key);
+    return { conversationId: entry.key, sessionId: entry.lastSessionId,
+      ...(unused ? { unclaimedResumePrewarm: true as const } : {}) };
+  }
   private idleRetirementEligible(entry:Entry) {
     return !this.closed&&this.entries.get(entry.key)===entry&&providerCapabilitiesFor(entry.provider)?.idle_retirement===true&&entry.durable&&
       entry.alive&&!entry.closing&&!entry.preparing&&!entry.active&&!entry.transportLost&&
       entry.observerConnected!==false&&this.nodes.live.has(entry.node)&&!this.admissions.has(entry.key)&&
-      !this.capacityReservations.has(entry.key)&&
+      !this.capacityReservations.has(entry.key)&&!this.freshPreparations.get(entry.key)?.claimed&&
+      !entry.mcpOAuthPending?.size&&!entry.accountRequests?.size&&!this.hasPendingControl(entry)&&
       !entry.mcpMaintenance&&!entry.mcpRequests?.size&&!entry.metadataRequests?.size&&!entry.catalogRequests?.size&&!entry.quotaRequests?.size&&
       entry.idleRetirementSupported===true&&!!entry.transport?.closeIfIdle&&
       (!entry.lastSessionId||!!entry.completedNativeId);
@@ -1321,7 +1498,7 @@ export class ConversationRuntimes {
       // Yield so the reservation is visible to competing input before checking.
       await Promise.resolve();
       if(!this.idleRetirementEligible(entry))return false;
-      const permitted=this.canHibernateRuntime?.({conversationId:entry.key,sessionId:entry.lastSessionId});
+      const permitted=this.canHibernateRuntime?.(this.retirementInput(entry));
       if(!permitted?.allowed||!this.idleRetirementEligible(entry))return false;
       const record=entry.durableTurn,sessionId=entry.lastSessionId;
       const stopped=await entry.transport!.closeIfIdle!({session_id:sessionId??null,
@@ -1369,6 +1546,7 @@ export class ConversationRuntimes {
       !entry.transportLost &&
       !this.admissions.has(entry.key) &&
       !this.capacityReservations.has(entry.key) &&
+      !this.freshPreparations.get(entry.key)?.claimed &&
       !entry.mcpMaintenance &&
       !entry.mcpRequests?.size &&
       !entry.mcpOAuthPending?.size &&
@@ -1386,7 +1564,7 @@ export class ConversationRuntimes {
       // Yield so the reservation is visible to competing input before checking.
       await Promise.resolve();
       if (!this.localIdleRetirementEligible(entry)) return false;
-      const permitted = this.canHibernateRuntime?.({ conversationId: entry.key, sessionId: entry.lastSessionId });
+      const permitted = this.canHibernateRuntime?.(this.retirementInput(entry));
       if (!permitted?.allowed || !this.localIdleRetirementEligible(entry)) return false;
       this.clearLocalIdleTimer(entry);
       await this.drop(entry, true);
@@ -1460,6 +1638,19 @@ export class ConversationRuntimes {
     for(const entry of this.entries.values())if(entry.node===nodeId)count++;
     return count;
   }
+  // Break ties within the existing swarm/sidecar tiers. A confirmed native context is
+  // reusable evidence, not a claim that its transport is still connected.
+  private retention(entry: Entry, now: number) {
+    if (entry.prewarm && !entry.lastSessionId) return -1;
+    // A live Codex process which has already negotiated HTTPS avoids the
+    // observed WS retry cost. Foreground interest and capacity limits win.
+    const adapted=entry.node!=='local' && entry.provider==='codex' && entry.codexFallbackAt &&
+      now-entry.codexFallbackAt<600_000;
+    const reusable = entry.completedNativeId && !entry.mcpUncertain && !entry.transportLost &&
+      entry.observerConnected !== false ? (adapted ? 1.5 : 1) : 0;
+    if (!entry.selectedAt || now - entry.selectedAt > 300_000) return reusable;
+    return reusable + (this.lastSelected === entry.key ? 8 : 0) + (entry.recentSelections ?? 1);
+  }
   private evictionScore(conversationId: string): number {
     const sidecarPenalty = this.isSidecarConversation?.(conversationId) === true ? -1 : 0;
     if (!this.warmPoolEvictionScore) return sidecarPenalty;
@@ -1473,6 +1664,18 @@ export class ConversationRuntimes {
     }
     return sidecarPenalty;
   }
+  private isEvictionBackedOff(entry: Entry, now = Date.now()): boolean {
+    const backoff = this.failedEvictionBackoff.get(entry);
+    return backoff !== undefined && backoff.until > now;
+  }
+  private recordFailedEviction(entry: Entry, now = Date.now()): void {
+    const failures = (this.failedEvictionBackoff.get(entry)?.failures ?? 0) + 1;
+    const cooldownMs = Math.min(
+      this.failedEvictionMaxCooldownMs,
+      this.failedEvictionBaseCooldownMs * 2 ** Math.min(failures - 1, 4),
+    );
+    this.failedEvictionBackoff.set(entry, { until: now + cooldownMs, failures });
+  }
   /** Retire idle runtimes with bounded parallelism (up to 3) while respecting
    * active capacity reservations so concurrent starts neither over-trim nor
    * collide on the same idle victim. Failed retirements retain recoverable state. */
@@ -1480,6 +1683,7 @@ export class ConversationRuntimes {
     const TRIM_CONCURRENCY=3;
     const attempted=new WeakSet<Entry>();
     while(!this.closed){
+      const now=Date.now();
       let inFlight=0;
       const inFlightPromises:Promise<void>[]=[];
       for(const [entry,pending] of this.trimmingEntries){
@@ -1493,18 +1697,19 @@ export class ConversationRuntimes {
       const remainingExcess=rawExcess-inFlight;
       if(remainingExcess<=0){
         if(!inFlightPromises.length)break;
-        await Promise.race(inFlightPromises);
+        await Promise.race(inFlightPromises).catch(()=>{});
         continue;
       }
       const batch:Entry[]=[];
       const candidates=[...this.entries.values()]
         .filter(entry=>nodeId===undefined||entry.node===nodeId)
-        .map(entry=>({entry,score:this.evictionScore(entry.key)}))
-        .sort((a,b)=>a.score!==b.score?a.score-b.score:a.entry.idleAt-b.entry.idleAt)
+        .map(entry=>({entry,score:this.evictionScore(entry.key),keep:this.retention(entry,now)}))
+        .sort((a,b)=>a.score-b.score || a.keep-b.keep || a.entry.idleAt-b.entry.idleAt)
         .map(item=>item.entry);
       for(const entry of candidates){
         if(batch.length>=Math.min(remainingExcess,TRIM_CONCURRENCY))break;
-        if(attempted.has(entry)||this.trimmingEntries.has(entry)||
+        if(attempted.has(entry)||this.trimmingEntries.has(entry)||this.isEvictionBackedOff(entry,now)||
+            this.freshPreparations.get(entry.key)?.claimed ||
             entry.active||entry.preparing||entry.closing||entry.mcpMaintenance||
             entry.idleRetirement||this.admissions.has(entry.key)||this.capacityReservations.has(entry.key))continue;
         attempted.add(entry);
@@ -1512,21 +1717,25 @@ export class ConversationRuntimes {
       }
       if(!batch.length){
         if(inFlightPromises.length){
-          await Promise.race(inFlightPromises);
+          await Promise.race(inFlightPromises).catch(()=>{});
           continue;
         }
         break;
       }
       const tasks=batch.map(entry=>{
-        const task=(async()=>{
+        let settled=false;
+        let task!:Promise<void>;
+        task=(async()=>{
           try{
-            if(entry.durable&&entry.provider==='claude'&&providerCapabilitiesFor(entry.provider)?.idle_retirement===true){
+            if (entry.durable && ((entry.prewarm && !entry.lastSessionId) ||
+                ((entry.idleRetirementSupported === true || entry.provider === 'claude') &&
+                  providerCapabilitiesFor(entry.provider)?.idle_retirement === true))) {
               await this.retireIdle(entry);
             }else if(this.canHibernateRuntime){
               if(entry.node==='local'&&!entry.durable&&providerCapabilitiesFor(entry.provider)?.idle_retirement===true){
                 await this.retireLocalIdle(entry);
               }else{
-                const permitted=this.canHibernateRuntime({conversationId:entry.key,sessionId:entry.lastSessionId});
+                const permitted=this.canHibernateRuntime(this.retirementInput(entry));
                 if(permitted.allowed&&this.entries.get(entry.key)===entry&&!entry.active&&!entry.preparing&&!entry.closing&&
                     !entry.mcpMaintenance&&!this.admissions.has(entry.key)&&!this.capacityReservations.has(entry.key)){
                   await this.drop(entry);
@@ -1535,11 +1744,26 @@ export class ConversationRuntimes {
             }else{
               await this.drop(entry);
             }
+            if(this.entries.get(entry.key)!==entry){
+              this.failedEvictionBackoff.delete(entry);
+            }
+          }catch{
+            // Failed eviction retains recoverable ownership and must never abort
+            // either the initiating launch or concurrent trim waiters; cool down
+            // this entry so subsequent launches do not repeatedly stall on it.
+            if(this.entries.get(entry.key)===entry&&!entry.active&&!entry.preparing){
+              this.recordFailedEviction(entry);
+            }
           }finally{
-            this.trimmingEntries.delete(entry);
+            settled=true;
+            if(this.trimmingEntries.get(entry)===task){
+              this.trimmingEntries.delete(entry);
+            }
           }
         })();
-        this.trimmingEntries.set(entry,task);
+        if(!settled){
+          this.trimmingEntries.set(entry,task);
+        }
         return task;
       });
       await Promise.allSettled(tasks);
@@ -1548,7 +1772,7 @@ export class ConversationRuntimes {
   private async expireFreshPreparation(conversationId:string,candidate:FreshPreparation){
     if(this.closed||this.freshPreparations.get(conversationId)!==candidate||candidate.claimed||this.admissions.has(conversationId))return;
     const entry=this.entries.get(conversationId);
-    if(entry&&await this.retireIdle(entry))return;
+    if(entry&&(entry.durable?await this.retireIdle(entry):await this.retireLocalIdle(entry)))return;
     if(this.closed||this.freshPreparations.get(conversationId)!==candidate||this.admissions.has(conversationId))return;
     // Expiry does not authorize killing a SessionStart hook or native child.
     // Keep the original candidate with staged backoff until its worker acknowledges idle exit.
@@ -1560,20 +1784,70 @@ export class ConversationRuntimes {
     candidate.timer.unref?.();
   }
 
+  clearCodexRetention(profileId:string) {
+    for (const entry of this.entries.values())
+      if(entry.codexProfileId===profileId)entry.codexFallbackAt=undefined;
+  }
+  unclaimedCodexPreparation(profileId: string) {
+    for (const [key, candidate] of this.freshPreparations) {
+      if (candidate.codexProfileId === profileId && !candidate.claimed && !this.admissions.has(key)) return key;
+    }
+  }
+
+  hasAliveResident(conversationId: string): boolean {
+    const entry = this.entries.get(conversationId);
+    return !!(
+      entry &&
+      entry.alive &&
+      !entry.closing &&
+      !entry.preparing &&
+      (!entry.prewarm || !!entry.lastSessionId) &&
+      !entry.transportLost
+    );
+  }
+
+  /** User activity refreshes local LRU and idle time. The existing timer rechecks idleAt.
+   * Remote workers own their own idle deadline, and spares keep their original expiry. */
+  noteResidentSelection(conversationId: string): void {
+    const entry = this.entries.get(conversationId);
+    const changed = this.lastSelected !== conversationId;
+    this.lastSelected = conversationId;
+    if (!entry?.lastSessionId || entry.active || entry.idleRetirement || !this.hasAliveResident(conversationId)) return;
+    const now = Date.now();
+    const recent = entry.selectedAt && now - entry.selectedAt < 300_000 ? entry.recentSelections ?? 0 : 0;
+    entry.recentSelections = Math.min(4, Math.max(1, recent + Number(changed)));
+    entry.selectedAt = now;
+    if (entry.node === 'local') { entry.idleAt = now; return; }
+    if (entry.transport?.wakeObserver && this.nodes.live?.has(entry.node)) entry.transport.wakeObserver();
+    // Tell the same idle worker about real foreground interest. Do not acquire
+    // a new transport or prolong an unclaimed spare or background sidecar.
+    if (!entry.idleTouchSupported || !entry.transport || !entry.completedNativeId ||
+        this.isSidecarConversation?.(entry.key) || !this.idleRetirementEligible(entry) ||
+        now - (entry.lastIdleTouch ?? entry.idleAt) < 60_000) return;
+    const id = 'focus-' + randomBytes(12).toString('hex');
+    const filename = controlFilename(entry.lease,id);
+    entry.lastIdleTouch = now;
+    void entry.transport.write(filename,JSON.stringify({
+      lease:entry.lease, session_id:entry.lastSessionId, expected_native_session_id:entry.completedNativeId,
+      id, action:'idle_touch', text:'', sequence:1, expires_at:now+15_000,
+    }),true).catch(()=>{});
+  }
+
   /** Local projection only: reading the dashboard never prepares or claims a process. */
   initialConversationContext(conversationId:string):InitialConversationContext|undefined {
     const candidate=this.freshPreparations.get(conversationId);
-    if(!candidate||candidate.claimed||this.admissions.has(conversationId))return;
+    if(!candidate||candidate.claimed||(candidate.mode??'fresh')!=='fresh'||this.admissions.has(conversationId))return;
     const entry=this.entries.get(conversationId);
+    if(entry&&entry.provider!=='claude')return;
     const identity=hash(canonical({directory:candidate.directory,profile:candidate.profile,controls:candidate.controls,
       lease:entry?.lease??null,native:entry?.initialContext?.native_session_id??null}));
     try {
       if(this.closed||candidate.abort.signal.aborted||candidate.expiresAt<=Date.now()||!candidate.valid()||
-          !this.nodes.live.has(candidate.node)||entry&&(!entry.alive||entry.closing||entry.transportLost||
+          (candidate.node!=='local'&&!this.nodes.live.has(candidate.node))||entry&&(!entry.alive||entry.closing||entry.transportLost||
           // Before the first sample, a not-yet-synchronized observer is normal
           // startup. After a sample exists it must never remain visible offline.
           entry.initialContextConnected===false&&entry.initialContext!==undefined||
-          entry.nodeBinding!==nodeRuntimeHash(this.nodes.config(candidate.node))))
+          (candidate.node!=='local'&&entry.nodeBinding!==nodeRuntimeHash(this.nodes.config(candidate.node)))))
         return {phase:'unavailable',identity:hash(identity+':unavailable')};
     }catch{return {phase:'unavailable',identity:hash(identity+':unavailable')};}
     if(entry?.lastSessionId||entry?.active)return;
@@ -1587,31 +1861,117 @@ export class ConversationRuntimes {
       : {phase:'initializing',identity};
   }
 
-  /** Prepare one explicitly selected empty conversation. No session row, model
+  /** Prepare one explicitly selected conversation (fresh or idle resume). No session row, model
    * input or project capability is created by this path. */
-  async prepareFreshConversation(options: { conversationId: string; host: Host;
-    profile: AgentRuntimeSnapshot; nativeControls: NativeControls; valid: () => boolean }): Promise<void> {
+  async prepareFreshConversation(options: {
+    conversationId: string;
+    host: Host;
+    profile: AgentRuntimeSnapshot;
+    nativeControls?: NativeControls;
+    mode?: 'fresh' | 'resume';
+    history?: ClaudeHistoryTarget;
+    codexThread?: 'new' | ClaudeHistoryTarget;
+    nativeCwd?: string;
+    checkout?: CheckoutIdentity;
+    valid: () => boolean;
+  }): Promise<void> {
     const { conversationId, profile, host } = options;
+    const mode = options.mode ?? 'fresh';
     const observe = (reason: string) => this.prewarmDiagnostic(conversationId, profile.node_id, 'prepare', reason);
-    if (this.closed || profile.provider !== 'claude' || profile.node_id === 'local' ||
-        options.nativeControls.provider !== 'claude' || options.nativeControls.permission_mode === 'crossnode_read_only' ||
-        !this.onDurableTurnRegistered || !this.onDurableFrame || !options.valid()) {
-      observe('ineligible'); return;
+    const caps = providerCapabilitiesFor(profile.provider);
+    if (
+      this.closed ||
+      !(mode === 'resume' ? caps?.resume_prewarm : caps?.fresh_prewarm) ||
+      !options.valid()
+    ) {
+      observe('ineligible');
+      return;
     }
-    const config = this.nodes.config(profile.node_id);
-    if (config.remote_platform === 'windows' || !path.posix.isAbsolute(config.remote_root) ||
-        path.posix.normalize(config.remote_root) !== config.remote_root) { observe('unsupported_platform'); return; }
+    if (profile.provider === 'claude') {
+      if (mode==='resume'
+        ? !options.history || profile.node_id==='local' || !options.history.source || !options.history.native ||
+          (!!options.nativeControls && options.nativeControls.provider!=='claude')
+        : !!options.history || options.nativeControls?.provider !== 'claude' ||
+          options.nativeControls.permission_mode === 'crossnode_read_only') {
+        observe('ineligible');
+        return;
+      }
+    } else if (options.nativeControls && options.nativeControls.provider !== profile.provider) {
+      observe('ineligible');
+      return;
+    }
+    if (this.hasAliveResident(conversationId) || this.entries.get(conversationId)?.active) {
+      observe('existing_runtime');
+      return;
+    }
+    const isLocal = profile.node_id === 'local';
+    let remoteConfig: ReturnType<Nodes['config']> | null = null;
+    if (isLocal) {
+      if (!host.config?.state_dir) {
+        observe('ineligible');
+        return;
+      }
+    } else {
+      if (!this.onDurableTurnRegistered || !this.onDurableFrame || !this.nodes.live.has(profile.node_id)) {
+        observe('ineligible');
+        return;
+      }
+      remoteConfig = this.nodes.config(profile.node_id);
+      if (remoteConfig.remote_platform === 'windows') {
+        if (
+          !supportsRemoteControl(
+            remoteConfig.remote_root,
+            remoteConfig.remote_root + '/session-prewarm',
+            Buffer.alloc(1),
+            remoteConfig.remote_platform,
+          )
+        ) {
+          observe('unsupported_platform');
+          return;
+        }
+      } else if (
+        !path.posix.isAbsolute(remoteConfig.remote_root) ||
+        path.posix.normalize(remoteConfig.remote_root) !== remoteConfig.remote_root
+      ) {
+        observe('unsupported_platform');
+        return;
+      }
+    }
     const existing = this.freshPreparations.get(conversationId);
-    const controls = canonical(options.nativeControls);
-    if (existing && existing.profile === profile.runtime_hash && existing.controls === controls &&
-        !existing.abort.signal.aborted && existing.expiresAt > Date.now() && existing.valid()) { observe('already_prepared'); return existing.done; }
+    const controls = canonical(options.nativeControls ?? null);
+    const spare = this.entries.get(conversationId);
+    const codexRoute = this.codexRoute?.(profile);
+    const codexThread = profile.provider==='codex' && !profile.runtime?.swarm &&
+      (mode==='fresh' ? options.codexThread==='new' : options.codexThread!=='new' && (!isLocal || !!options.nativeControls))
+        ? options.codexThread : undefined;
+    const existingMode = existing?.mode ?? 'fresh';
+    const existingModeMatches =
+      mode === 'resume' ? existingMode === 'resume' || existingMode === 'fresh' : existingMode === 'fresh';
+    if (
+      existing &&
+      existing.node === profile.node_id &&
+      existing.profile === profile.runtime_hash && existing.codexRoute === codexRoute &&
+      existing.controls === controls && canonical(existing.history)===canonical(options.history) &&
+      canonical(existing.codexThread)===canonical(codexThread) &&
+      (!codexThread || (existing.codexRevision===profile.profile_revision && existing.codexProfileId===profile.profile_id)) &&
+      existingModeMatches &&
+      spare?.prewarmState !== 'failed' && spare?.prewarmState !== 'discarded' && !spare?.transportLost &&
+      !existing.abort.signal.aborted &&
+      existing.expiresAt > Date.now() &&
+      existing.valid()
+    ) {
+      observe('already_prepared');
+      return existing.done;
+    }
     if (existing?.claimed || this.admissions.has(conversationId)) { observe('input_admitted'); return; }
     const selection=(this.freshSelectionSequence.get(profile.node_id)??0)+1;
     this.freshSelectionSequence.set(profile.node_id,selection);
     if (existing) await this.discardFreshPreparation(conversationId);
+    // A → B → A can reselect A after its slot was removed but before close completed.
+    else if (spare?.prewarm && !spare.lastSessionId && spare.closing) await spare.closing;
     if(this.freshSelectionSequence.get(profile.node_id)!==selection){observe('selection_changed');return;}
     if (this.entries.has(conversationId)) { observe('existing_runtime'); return; }
-    // Only explicit create/select may replace an idle empty chat. Dashboard
+    // Only explicit create/select may replace an idle chat. Dashboard
     // polling never enters this path, and a reserved/admitted turn owns its slot.
     for (const [key, other] of this.freshPreparations) {
       if (other.node !== profile.node_id) continue;
@@ -1622,9 +1982,22 @@ export class ConversationRuntimes {
     }
     if (this.closed || this.admissions.has(conversationId) || !options.valid()||
         this.freshSelectionSequence.get(profile.node_id)!==selection) { observe('selection_changed'); return; }
-    const directory = executionRuntimeRoot(config.remote_root, config.execution_user ?? config.username) +
-      '/session-prewarm-' + randomBytes(18).toString('hex');
-    const candidate: FreshPreparation = { node: profile.node_id, directory, profile: profile.runtime_hash,
+    const history=profile.provider==='claude' ? options.history : undefined;
+    const original = history ?? (!isLocal && codexThread!=='new' ? codexThread : undefined);
+    if (original && (!remoteConfig || !original.directory.startsWith(remoteConfig.remote_root+'/') ||
+        original.directory.split('/').includes('..') || original.directory.includes('\\') ||
+        this.retainedDurableRuntime?.(conversationId,profile.node_id,original.directory))) {
+      observe('history_not_confirmed'); return;
+    }
+    const directory = original ? original.directory : isLocal
+      ? path.join(host.config.state_dir, 'agent-runs', 'prewarm-' + randomBytes(12).toString('hex'))
+      : remoteConfig!.remote_platform === 'windows'
+        ? remoteConfig!.remote_root + '/session-prewarm-' + randomBytes(18).toString('hex')
+        : executionRuntimeRoot(remoteConfig!.remote_root, remoteConfig!.execution_user ?? remoteConfig!.username) +
+            '/session-prewarm-' + randomBytes(18).toString('hex');
+    const candidate: FreshPreparation = { codexRoute, history, codexThread, codexRevision:profile.profile_revision,
+      codexProfileId: profile.provider === 'codex' ? profile.profile_id : undefined,
+      node: profile.node_id, mode, directory, profile: profile.runtime_hash,
       controls, claimed: false, expiresAt: Date.now() + 300_000, abort: new AbortController(), done: Promise.resolve(),valid:options.valid };
     this.freshPreparations.set(conversationId, candidate);
     observe('started');
@@ -1637,33 +2010,91 @@ export class ConversationRuntimes {
       let entry: Entry | undefined;
       try {
         const bundleVersion = await this.bundles.identity();
+        const environment = isLocal
+          ? await nativeAgentEnvironment(profile.provider, profile.runtime, process.env)
+          : undefined;
         candidate.abort.signal.throwIfAborted();
         if (this.closed || !options.valid() || this.entries.has(conversationId)) return;
-        const nodeBinding = nodeRuntimeHash(this.nodes.config(profile.node_id));
-        const binding = hash(canonical({ directory, runtime: profile.runtime_hash, nodeBinding,
-          environment: undefined, bundleVersion }));
+        const currentRemoteConfig = isLocal ? null : this.nodes.config(profile.node_id);
+        const nodeBinding = currentRemoteConfig ? nodeRuntimeHash(currentRemoteConfig) : null;
+        if (codexThread && (profile.node_runtime_hash??null)!==nodeBinding) return;
+        if (original && ((profile.node_runtime_hash && profile.node_runtime_hash!==nodeBinding) ||
+            this.retainedDurableRuntime?.(conversationId,profile.node_id,directory) ||
+            this.admissions.has(conversationId) && !candidate.claimed)) return;
+        const checkoutBinding =
+          options.checkout && (options.checkout.id !== 'primary' || options.checkout.generation > 1)
+            ? {
+                checkout_id: options.checkout.id,
+                checkout_generation: options.checkout.generation,
+                checkout_root_fs_id: options.checkout.root_fs_id,
+                ...(isLocal ? { native_cwd: options.checkout.code_root } : {}),
+              }
+            : {};
+        const binding = hash(canonical({
+          directory,
+          runtime: profile.runtime_hash,
+          ...(codexRoute ? {codexRoute} : {}),
+          nodeBinding,
+          environment,
+          bundleVersion,
+          ...checkoutBinding,
+        }));
+        const nativeCwd = original ? original.directory : isLocal
+          ? (options.nativeCwd ?? options.checkout?.code_root ?? host.files?.root ?? host.config?.workspace?.root)
+          : (options.nativeCwd ?? directory);
+        const mcpConfig = profile.provider === 'claude'
+          ? (isLocal ? path.join(directory, 'runtime-prewarm-mcp.json') : directory + '/runtime-prewarm-mcp.json')
+          : undefined;
         let readyResolve!: () => void, readyReject!: (error: Error) => void;
         const ready = new Promise<void>((yes, no) => { readyResolve = yes; readyReject = no; });
         void ready.catch(() => {});
-        entry = { key: conversationId, node: profile.node_id, provider: 'claude', host, directory,
-          binding, nodeBinding, lease: randomBytes(24).toString('hex'), ready, readyResolve, readyReject,
-          alive: true, preparing: true, idleAt: Date.now(), intentionalStop: false, durable: true,
-          shutdown: async () => {}, prewarm: { expires_at: candidate.expiresAt, input: {
-            provider: 'claude', executable: profile.executable, executable_args: profile.executable_args,
-            mcp_config: directory + '/runtime-prewarm-mcp.json', native_controls: options.nativeControls,
-            native_cwd: directory, ...(profile.model ? {model: profile.model} : {}), runtime: profile.runtime,
-          } } };
+        entry = {
+          key: conversationId,
+          codexRoute, codexProfileId: candidate.codexProfileId,codexRevision:profile.profile_revision,
+          node: profile.node_id,
+          provider: profile.provider,
+          host,
+          directory,
+          binding,
+          nodeBinding,
+          lease: randomBytes(24).toString('hex'),
+          ready,
+          readyResolve,
+          readyReject,
+          alive: true,
+          preparing: true,
+          idleAt: Date.now(),
+          intentionalStop: false,
+          durable: !isLocal,
+          shutdown: async () => {},
+          prewarm: {
+            expires_at: candidate.expiresAt,
+            input: {
+              provider: profile.provider as PrewarmProvider,
+              ...(history ? {history_native_id:history.native} : {}),
+              ...(codexThread ? {codex_thread:codexThread==='new'?{kind:'fresh' as const}:
+                {kind:'resume' as const,thread_id:codexThread.native}} : {}),
+              executable: profile.executable,
+              executable_args: profile.executable_args,
+              ...(mcpConfig ? { mcp_config: mcpConfig } : {}),
+              ...(options.nativeControls ? { native_controls: options.nativeControls } : {}),
+              ...(nativeCwd ? { native_cwd: nativeCwd } : {}),
+              ...(profile.model ? { model: profile.model } : {}),
+              runtime: profile.runtime,
+            },
+          },
+        };
         const owned = entry;
         entry.shutdown = () => this.drop(owned);
         this.entries.set(conversationId, entry);
         host.shutdownHooks.add(entry.shutdown);
-        const transport = await this.start(entry, undefined, candidate.abort.signal);
+        const transport = await this.start(entry, environment, candidate.abort.signal);
         entry.transport = transport;
         if (!entry.alive || candidate.abort.signal.aborted) {
           await transport.close();
           throw new Error('Unclaimed preparation was cancelled.');
         }
-        await entry.ready;
+        await waitForWorkerReady(entry);
         entry.preparing = false;
       } catch (error) {
         if (entry) await this.drop(entry).catch(() => {});
@@ -1680,27 +2111,58 @@ export class ConversationRuntimes {
     return candidate.done;
   }
 
-  /** Called before recording the first real session's directory. History and
-   * fork/resume callers never use this method. */
-  freshConversationDirectory(conversationId: string, profile: AgentRuntimeSnapshot, controls?: NativeControls): string | undefined {
-    if (profile.provider !== 'claude') return;
+  /** Called before recording a session's directory for fresh or idle-resume prewarm adoption. */
+  freshConversationDirectory(
+    conversationId: string,
+    profile: AgentRuntimeSnapshot,
+    controls?: NativeControls,
+    mode: 'fresh' | 'resume' = 'fresh',
+    history?: ClaudeHistoryTarget,
+    turnId?:string,
+  ): string | undefined {
+    const caps = providerCapabilitiesFor(profile.provider);
+    if (!(mode === 'resume' ? caps?.resume_prewarm : caps?.fresh_prewarm)) return;
     const candidate = this.freshPreparations.get(conversationId);
+    const candidateMode = candidate?.mode ?? 'fresh';
+    const modeMatches =
+      mode === 'resume' ? candidateMode === 'resume' || candidateMode === 'fresh' : candidateMode === 'fresh';
     const reason = !candidate ? 'not_prepared' : candidate.abort.signal.aborted ? 'cancelled' :
+      candidate.reservedBy && candidate.reservedBy!==turnId ? 'already_reserved' :
       candidate.expiresAt <= Date.now() ? 'expired' : candidate.node !== profile.node_id ? 'node_changed' :
-      candidate.profile !== profile.runtime_hash ? 'profile_changed' : candidate.controls !== canonical(controls) ? 'controls_changed' :
+      candidate.profile !== profile.runtime_hash ? 'profile_changed' : candidate.controls !== canonical(controls ?? null) ? 'controls_changed' :
+      candidate.codexRoute !== this.codexRoute?.(profile) ? 'route_changed' :
+      !modeMatches ? 'mode_changed' :
+      candidate.codexThread && (candidate.codexProfileId!==profile.profile_id || candidate.codexRevision!==profile.profile_revision ||
+        (candidate.codexThread==='new' ? mode!=='fresh' : mode!=='resume'||canonical(candidate.codexThread)!==canonical(history)))
+        ? 'context_changed' :
+      profile.provider==='claude' && mode==='resume' && (!candidate.history ||
+        canonical(candidate.history)!==canonical(history)) ? 'context_changed' :
       this.admissions.has(conversationId) ? 'input_admitted' : undefined;
     if (reason || !candidate) { this.prewarmDiagnostic(conversationId, profile.node_id, 'reserve', reason ?? 'not_prepared'); return; }
     const entry = this.entries.get(conversationId);
-    this.prewarmDiagnostic(conversationId, profile.node_id, 'reserve', entry?.prewarmState === 'ready' ? 'ready' : 'preparing');
+    // Even a failed CLI can leave a usable worker for the admitted cold start.
+    this.prewarmDiagnostic(conversationId, profile.node_id, 'reserve', entry?.prewarmState ?? 'preparing');
     candidate.claimed = true;
+    candidate.reservedBy = turnId;
     return candidate.directory;
+  }
+
+  /** A cancelled queue entry may never reach runOwned to consume its spare. */
+  async releaseUnconsumedReservation(conversationId:string,turnId:string) {
+    const candidate=this.freshPreparations.get(conversationId);
+    if(!candidate?.claimed || candidate.reservedBy!==turnId || this.admissions.has(conversationId))return;
+    await this.closeSpare(conversationId,candidate);
   }
 
   async discardFreshPreparation(conversationId: string): Promise<void> {
     const candidate = this.freshPreparations.get(conversationId);
     if (!candidate || this.admissions.has(conversationId)) return;
+    await this.closeSpare(conversationId, candidate);
+  }
+
+  private async closeSpare(conversationId: string, candidate: FreshPreparation): Promise<void> {
     const entry = this.entries.get(conversationId);
-    if (entry?.active) return;
+    if (entry?.active || (entry && entry.directory !== candidate.directory)) return;
     this.freshPreparations.delete(conversationId);
     clearTimeout(candidate.timer);
     candidate.abort.abort();
@@ -1775,7 +2237,7 @@ export class ConversationRuntimes {
 
   async readNativeMetadata(conversationId:string,sessionId:string,nativeId:string,title=false,signal=AbortSignal.timeout(5000)):Promise<NativeMetadata|null>{
     const entry=this.nativeMcpEntry(conversationId,sessionId,nativeId);
-    if(!entry?.transport||!entry.metadataSupported||entry.active||entry.mcpMaintenance||entry.completedNativeId!==nativeId||(!title&&(entry.provider==='codex'||entry.provider==='minimax')))return null;
+    if(!entry?.transport||!entry.metadataSupported||entry.active||entry.mcpMaintenance||entry.completedNativeId!==nativeId||(!title&&(entry.provider==='codex'||entry.provider==='minimax'||entry.provider==='zcode'||entry.provider==='grok')))return null;
     const transport=entry.transport;
     const id = 'catalog-' + randomBytes(16).toString('hex');
     const filename = controlFilename(entry.lease, id), expires = Date.now() + 5000;
@@ -2203,7 +2665,7 @@ export class ConversationRuntimes {
   }
 
   canInterruptSession(sessionId: string): boolean {
-    return [...this.entries.values()].some(entry => ['claude','codex','antigravity','minimax'].includes(entry.provider) && entry.alive &&
+    return [...this.entries.values()].some(entry => ['claude','codex','antigravity','minimax','zcode','grok'].includes(entry.provider) && entry.alive &&
       !entry.closing && !entry.preparing && entry.interruptSupported && entry.controlVersion === 3 &&
       entry.active?.id === sessionId && !entry.active.controlAction && !!entry.active.nativeInputId &&
       !entry.active.signal?.aborted && !!entry.transport);
@@ -2242,6 +2704,11 @@ export class ConversationRuntimes {
     return promise;
   }
 
+  localProcessAliveForSession(sessionId: string): boolean | null {
+    const entry = [...this.entries.values()].find(entry => entry.active?.id === sessionId);
+    return entry?.transport?.localProcessAlive?.() ?? null;
+  }
+
   interjectionCapabilityForSession(sessionId: string): NativeInterjectionCapability {
     const entry = [...this.entries.values()].find(entry => entry.active?.id === sessionId);
     return entry ? this.interjectionCapability(entry.key, sessionId) : {supported:false,reason:'NO_ACTIVE_TURN'};
@@ -2275,8 +2742,15 @@ export class ConversationRuntimes {
       fail('BUSY', 'This conversation runtime is still executing.');
     this.admissions.add(options.conversationId);
     try {
+      // A foreground send takes precedence. A completed proof has already cleared
+      // the exact marker. Never queue the mandatory ownership check behind a
+      // speculative SSH read, including when its channel ignores cancellation.
+      this.historyChecks.get(options.conversationId)?.controller.abort();
       const existing = this.entries.get(options.conversationId);
       if (existing) this.clearLocalIdleTimer(existing);
+      if (existing?.node === options.args.node_id && existing.node !== 'local' &&
+          existing.alive && !existing.closing && existing.transport?.wakeObserver && this.nodes.live?.has(existing.node))
+        existing.transport.wakeObserver();
       await existing?.idleRetirement;
       options.signal.throwIfAborted();
       if(options.args.provider==='claude'&&options.args.control==='compact'&&options.args.node_id!=='local'&&
@@ -2303,7 +2777,21 @@ export class ConversationRuntimes {
   private async runOwned(options: ConversationRun) {
     if (this.closed || options.signal.aborted) fail('CANCELLED', 'Runtime launch was cancelled.');
     const preparation = this.freshPreparations.get(options.conversationId);
-    if (preparation) {
+    const codexThread = preparation?.codexThread;
+    const wrongThread = codexThread && (!preparation.claimed ||
+      (preparation.reservedBy && preparation.reservedBy!==options.args.id) || options.fork || options.args.control ||
+      options.args.native_goal || options.args.native_goal_action || options.args.work_mode==='plan' ||
+      preparation.codexProfileId!==options.profile.profile_id || preparation.codexRevision!==options.profile.profile_revision ||
+      (codexThread==='new' ? !!options.resume : codexThread.native!==options.resume || codexThread.source!==options.args.resume_from));
+    if (preparation && (wrongThread || preparation.directory !== options.directory || (preparation.history &&
+        (!preparation.claimed || preparation.history.native!==options.resume || options.fork || options.args.control)))) {
+      // The send owns a different directory. Stop the unused spare without waiting for its
+      // ready frame. A saved durable owner is still independently checked below.
+      const started = performance.now();
+      await this.closeSpare(options.conversationId, preparation);
+      options.onPreparation?.('unused_prewarm_stopped', performance.now() - started);
+    } else if (preparation) {
+      const started = performance.now();
       // Finish only the worker-start handoff; its readiness does not wait for
       // speculative CLI initialization. Failed preparation still uses cold start.
       clearTimeout(preparation.timer);
@@ -2320,6 +2808,8 @@ export class ConversationRuntimes {
       if (this.freshPreparations.get(options.conversationId) === preparation)
         this.freshPreparations.delete(options.conversationId);
       if (this.closed || options.signal.aborted) fail('CANCELLED', 'Runtime preparation was cancelled.');
+      const elapsed = performance.now() - started;
+      if (elapsed >= 1) options.onPreparation?.('prewarm_wait', elapsed);
     }
     const { args, host, profile } = options;
     const identityStarted = performance.now();
@@ -2329,17 +2819,22 @@ export class ConversationRuntimes {
     if (args.node_id !== 'local') void this.refreshClientLease(args.node_id);
     const nodeConfig = args.node_id === 'local' ? null : this.nodes.config(args.node_id);
     const nodeBinding = nodeConfig ? nodeRuntimeHash(nodeConfig) : null;
-    const environment =
-      args.node_id === 'local'
-        ? await nativeAgentEnvironment(
+    // These independent reads use the same time origin. Do not add their
+    // durations together or move either past the runtime identity comparison.
+    let bundleMs=0, environmentMs=0;
+    const [environment,bundleVersion] = await Promise.all([
+      (args.node_id === 'local'
+        ? nativeAgentEnvironment(
             profile.provider,
             profile.runtime,
             process.env,
             profile.provider === 'dsh' ? dshNativeResolutionOptions(profile) : undefined,
           )
-        : undefined;
-    const bundleVersion = await this.bundles.identity();
-    options.onPreparation?.('runtime_identity_ready', performance.now() - identityStarted);
+        : Promise.resolve(undefined)).then(value=>{environmentMs=performance.now()-identityStarted;return value;}),
+      this.bundles.identity().then(value=>{bundleMs=performance.now()-identityStarted;return value;}),
+    ]);
+    options.onPreparation?.('runtime_identity_ready', performance.now() - identityStarted,undefined,undefined,
+      {environment_ms:Math.round(environmentMs),bundle_ms:Math.round(bundleMs)});
     if (this.closed || options.signal.aborted) fail('CANCELLED', 'Runtime launch was cancelled.');
     // Hash secret-bearing environment values without persisting or emitting them.
     const checkoutBinding =
@@ -2352,7 +2847,9 @@ export class ConversationRuntimes {
             ...(args.node_id === 'local' ? { native_cwd: options.checkout.code_root } : {}),
           }
         : {};
+    const codexRoute = this.codexRoute?.(profile);
     const runtimeBinding = {
+        ...(codexRoute ? {codexRoute} : {}),
         directory: options.directory,
         runtime: profile.runtime_hash,
         nodeBinding,
@@ -2361,7 +2858,7 @@ export class ConversationRuntimes {
         ...checkoutBinding,
     };
     const binding = hash(canonical({ ...runtimeBinding, ...(options.fork ? { fork: options.fork } : {}) }));
-    const inferenceIndependent = claudeLiveRuntimeHash(profile) ?? codexLiveRuntimeHash(profile) ?? antigravityLiveRuntimeHash(profile) ?? minimaxLiveRuntimeHash(profile);
+    const inferenceIndependent = claudeLiveRuntimeHash(profile) ?? codexLiveRuntimeHash(profile) ?? antigravityLiveRuntimeHash(profile) ?? minimaxLiveRuntimeHash(profile) ?? zcodeLiveRuntimeHash(profile) ?? grokLiveRuntimeHash(profile);
     const liveSettingsBinding = inferenceIndependent
       ? hash(canonical({ ...runtimeBinding, runtime: inferenceIndependent })) : undefined;
     const effectiveDshHome =
@@ -2369,9 +2866,14 @@ export class ConversationRuntimes {
     const exclusive =
       args.provider === 'dsh' && effectiveDshHome ? args.node_id + '/' + effectiveDshHome : undefined;
     let entry = this.entries.get(options.conversationId);
-    if(entry?.mcpMaintenance){await entry.mcpMaintenance;entry=this.entries.get(options.conversationId);}
+    if (entry?.mcpMaintenance) {
+      const started = performance.now();
+      await entry.mcpMaintenance;
+      options.onPreparation?.('mcp_maintenance_done', performance.now() - started);
+      entry = this.entries.get(options.conversationId);
+    }
     if(this.closed||options.signal.aborted)fail('CANCELLED','Runtime launch was cancelled.');
-    let retiredOwnedEntry = false;
+    let targetRuntimeStopped = false;
     // Version changes may replace only an idle runtime, never interrupt a live turn.
     if (entry?.active || entry?.preparing)
       fail('BUSY', 'This conversation runtime is still executing.');
@@ -2390,7 +2892,9 @@ export class ConversationRuntimes {
         options.onPreparation?.('replacing_runtime', 0);
       }
       await this.drop(entry);
-      retiredOwnedEntry = entry.stopConfirmed === true;
+      // Closing a prewarm spare in another directory says nothing about the saved owner.
+      targetRuntimeStopped = entry.node === args.node_id && entry.directory === options.directory &&
+        entry.transport?.verifiesStop === true && entry.stopConfirmed === true;
       options.onPreparation?.(closingLive?'previous_runtime_stopped':'previous_runtime_checked', performance.now() - closeStarted);
       entry = undefined;
     }
@@ -2398,7 +2902,7 @@ export class ConversationRuntimes {
     if (!entry) {
       this.capacityReservations.add(options.conversationId);
       try {
-        if (!retiredOwnedEntry) await this.retireSavedRuntime(options);
+        if (!targetRuntimeStopped) await this.retireSavedRuntime(options);
         for (const other of this.entries.values()) {
           if (exclusive && other.exclusive === exclusive) {
             if (other.active || other.preparing)
@@ -2419,6 +2923,7 @@ export class ConversationRuntimes {
         void ready.catch(() => {});
         entry = {
           key: options.conversationId,
+          codexRoute, codexRevision:profile.profile_revision, codexProfileId: args.provider === 'codex' ? profile.profile_id : undefined,
           binding,
           nodeBinding,
           node: args.node_id,
@@ -2427,10 +2932,7 @@ export class ConversationRuntimes {
           exclusive,
           directory: options.directory,
           lease: randomBytes(24).toString('hex'),
-          dshHome:
-            args.provider === 'dsh' && args.node_id === 'local'
-              ? effectiveDshHome
-              : undefined,
+          dshHome: args.provider === 'dsh' ? effectiveDshHome : undefined,
           ready,
           readyResolve,
           readyReject,
@@ -2461,22 +2963,8 @@ export class ConversationRuntimes {
         }
         const readyStarted = performance.now();
         options.onPreparation?.('waiting_worker_ready', 0);
-        const timer = entry.durable ? undefined : setTimeout(
-          () =>
-            entry!.readyReject(
-              new CrossnodeError(
-                'RUNTIME_READY_TIMEOUT',
-                'The resident worker did not complete its startup handshake.',
-              ),
-            ),
-          15000,
-        );
-        try {
-          await entry.ready;
-          options.onPreparation?.('worker_ready', performance.now() - readyStarted);
-        } finally {
-          clearTimeout(timer);
-        }
+        await waitForWorkerReady(entry);
+        options.onPreparation?.('worker_ready', performance.now() - readyStarted);
         entry.preparing = false;
       } catch (error) {
         try {
@@ -2523,7 +3011,7 @@ export class ConversationRuntimes {
     current.lastRuntimePhase = 'preparing_bridge';
     current.lastFrameAt = undefined;
     current.active = {
-      ...(['claude','codex','antigravity','minimax'].includes(args.provider) ? {
+      ...(['claude','codex','antigravity','minimax','zcode','grok'].includes(args.provider) ? {
         ...(!args.control ? { expectedPromptHash: hash(args.native_goal === undefined ? options.prompt : '/goal ' + args.native_goal) } : {}),
         ...(options.resume ? {expectedNativeId:options.resume} : {})} : {}),
       id: args.id,
@@ -2534,14 +3022,14 @@ export class ConversationRuntimes {
       signal: options.signal,
       validateInterjection: options.validateInterjection,
       controlAction: args.control,
-      ...(['claude','codex','antigravity','minimax'].includes(args.provider) ? { nativeIdentity: {
+      ...(['claude','codex','antigravity','minimax','zcode','grok'].includes(args.provider) ? { nativeIdentity: {
         ...(!options.resume&&!options.fork&&current.initialContext
           ? {id:current.initialContext.native_session_id} : {}),
         conflict: false, completed: false } } : {}),
       ...(liveSettingsBinding ? { liveSettingsBinding: {
         exact: hash(canonical(runtimeBinding)), reusable: liveSettingsBinding,
       } } : {}),
-      ...(['claude','codex','antigravity','minimax'].includes(args.provider) && options.fork ? { forkReuse: {
+      ...(['claude','codex','antigravity','minimax','zcode','grok'].includes(args.provider) && options.fork ? { forkReuse: {
         binding: hash(canonical(runtimeBinding)), source: options.fork.source_native_session_id,
         completed: false, conflicting: false,
       } } : {}),
@@ -2585,11 +3073,22 @@ export class ConversationRuntimes {
         const prepared=()=>{
           if(options.signal.aborted||!current.alive)fail('CANCELLED','Runtime dispatch was cancelled.');
         };
-        // The uncertain boundary remains the final inbox rename, never staging.
+        // The final publication request can reach the worker before its ACK.
+        // Keep maintenance and fork commands on the existing two-step barrier.
         let possiblyPublished = false;
-        const publish=()=>{ possiblyPublished = true; options.onDispatch(reused); };
+        const publish=()=>{
+          options.onDispatch(reused);
+          possiblyPublished = true;
+          activeTurn.publishedAt = performance.now();
+        };
+        const transfer = transport.durable ? {
+          image_refs: activeTurn.imageTransfer?.references ?? 0,
+          image_bytes_saved: activeTurn.imageTransfer?.saved ?? 0,
+        } : undefined;
+        current.pendingTransfer = transfer;
         try {
-          if(transport.prepareTurn)await transport.prepareTurn(files,command,prepared,publish);
+          if(transport.prepareTurn)await transport.prepareTurn(files,command,prepared,publish,
+            !options.fork && !args.materialized_fork && !args.control && !args.native_goal && !args.native_goal_action);
           else {
             const writes=await Promise.allSettled(files.map(file=>transport.write(file.name,file.bytes)));
             const failed=writes.find(result=>result.status==='rejected');
@@ -2603,10 +3102,14 @@ export class ConversationRuntimes {
           // A lost rename acknowledgement does not mean the user message was
           // rejected. Keep observing the original worker, without stopping it
           // or publishing this command again. Its journal owns the outcome.
+          options.onPreparation?.('turn_publication_unconfirmed',performance.now()-permissionsStarted,undefined,transfer);
           this.onDurableConnection?.(args.id, false);
           await done;
+          return;
+        } finally {
+          if (current.pendingTransfer===transfer) current.pendingTransfer=undefined;
         }
-        options.onPreparation?.('turn_files_ready',performance.now()-permissionsStarted);
+        options.onPreparation?.('turn_files_ready',performance.now()-permissionsStarted,undefined,transfer);
       } finally { token.fill(0); }
       await done;
     } catch (error) {
@@ -2710,12 +3213,17 @@ export class ConversationRuntimes {
             (entry.provider==='claude' ? frame.claude_live_settings===true
               : entry.provider==='codex' ? frame.codex_live_settings===true
               : entry.provider==='antigravity' ? frame.antigravity_live_settings===true
-              : entry.provider==='minimax' && frame.minimax_live_settings===true);
+              : entry.provider==='minimax' ? frame.minimax_live_settings===true
+              : entry.provider==='zcode' ? frame.zcode_live_settings===true
+              : entry.provider==='grok' && frame.grok_live_settings===true);
           entry.interruptSupported = entry.controlVersion === 3 && frame.native_interrupt === true;
           entry.nativeMcpSupported = entry.controlVersion === 3 && frame.native_mcp === true;
           entry.metadataSupported=entry.controlVersion===3&&frame.native_metadata===true;
           entry.initialContextSupported=entry.controlVersion===3&&frame.claude_initial_context===true;
           entry.idleRetirementSupported=entry.controlVersion===3&&frame.idle_retirement===true;
+          entry.idleTouchSupported=entry.controlVersion===3&&frame.idle_touch===true;
+          entry.catalogHintSupported=entry.controlVersion===3&&frame.catalog_hint===true;
+          entry.imageRefsSupported=entry.controlVersion===3 && !!entry.durable && frame.image_refs===true;
           entry.readyResolve();
           continue;
         }
@@ -2737,7 +3245,7 @@ export class ConversationRuntimes {
           if(!candidate||candidate.claimed||this.admissions.has(entry.key)||entry.lastSessionId||entry.active||
               this.entries.get(entry.key)!==entry||!entry.initialContextSupported||!parsed?.success||parsed.data.lease!==entry.lease||
               !entry.alive||entry.closing||entry.transportLost||candidate.abort.signal.aborted||candidate.expiresAt<=Date.now())continue;
-          try{if(!candidate.valid()||entry.nodeBinding!==nodeRuntimeHash(this.nodes.config(candidate.node)))continue;}
+          try{if(!candidate.valid()||(candidate.node!=='local'&&entry.nodeBinding!==nodeRuntimeHash(this.nodes.config(candidate.node))))continue;}
           catch{continue;}
           const value=parsed.data;
           if(value.status==='unavailable'){
@@ -2994,6 +3502,8 @@ export class ConversationRuntimes {
             Buffer.from(
               JSON.stringify({
                 type: 'crossnode.command_accepted',
+                ...(entry.durable && turn.publishedAt!==undefined ?
+                  {worker_receipt_ms:Math.round(performance.now()-turn.publishedAt)} : {}),
                 model_submission_confirmed: false,
               }) + '\n',
             ),
@@ -3001,6 +3511,14 @@ export class ConversationRuntimes {
         } else if (frame.type === 'crossnode.runtime.event') {
           turn.accepted = true;
           entry.catalogAcceptedSessionId = turn.id;
+          if (entry.codexProfileId && frame.event?.method==='warning' && !frame.event.crossnode?.replay &&
+              !frame.event.parent_tool_use_id && !frame.event.agent_id && !turn.expectedGoalId &&
+              typeof frame.event.params?.threadId==='string' && frame.event.params.threadId===turn.nativeIdentity?.id &&
+              (!frame.event.params.turnId || frame.event.params.turnId===turn.nativeInputId) &&
+              typeof frame.event.params.message==='string' &&
+              frame.event.params.message.startsWith('Falling back from WebSockets to HTTPS transport.')) {
+            turn.codexFallbackThread=frame.event.params.threadId;
+          }
           if(entry.provider==='codex'&&frame.event?.method==='crossnode/nativeGoalState'){
             const parsed=codexNativeGoalStateSchema.safeParse(frame.event.params);
             const native=turn.nativeIdentity;
@@ -3013,12 +3531,14 @@ export class ConversationRuntimes {
             if(parsed.data.goal)turn.nativeGoalCreatedAt=parsed.data.goal.createdAt;
             turn.nativeGoalState=parsed.data;
           }
-          if (['claude','codex','antigravity','minimax'].includes(entry.provider) && frame.event?.method === 'crossnode/promptAnchor') {
+          if (['claude','codex','antigravity','minimax','zcode','grok'].includes(entry.provider) && frame.event?.method === 'crossnode/promptAnchor') {
             const codex=entry.provider==='codex'?readCodexPromptAnchor(frame.event):undefined;
             const antigravity=entry.provider==='antigravity'?readAntigravityPromptAnchor(frame.event):undefined;
             const minimax=entry.provider==='minimax'?readMinimaxPromptAnchor(frame.event):undefined;
+            const zcode=entry.provider==='zcode'?readZcodePromptAnchor(frame.event):undefined;
+            const grok=entry.provider==='grok'?readGrokPromptAnchor(frame.event):undefined;
             const anchor=entry.provider==='claude'?readClaudePromptAnchor(frame.event):codex?{
-              native_session_id:codex.native_session_id,message_id:codex.turn_id,prompt_sha256:codex.prompt_sha256}:antigravity??minimax;
+              native_session_id:codex.native_session_id,message_id:codex.turn_id,prompt_sha256:codex.prompt_sha256}:antigravity??minimax??zcode??grok;
             try {
               if(!anchor)throw new CrossnodeError('NATIVE_SESSION_MISMATCH','The native input anchor is invalid.');
               this.acceptContextAnchor(turn,anchor,entry.provider==='codex'?frame.event.params?.goal_id:undefined);
@@ -3057,7 +3577,7 @@ export class ConversationRuntimes {
               if(fork)fork.completed=native.completed && !fork.conflicting && fork.nativeId===native.id;
             }
           }
-          if(((entry.provider==='antigravity' && event?.method==='crossnode/antigravity') || (entry.provider==='minimax' && event?.method==='crossnode/minimax')) && native && event.params && typeof event.params==='object') {
+          if(((entry.provider==='antigravity' && event?.method==='crossnode/antigravity') || (entry.provider==='minimax' && event?.method==='crossnode/minimax') || (entry.provider==='zcode' && event?.method==='crossnode/zcode') || (entry.provider==='grok' && event?.method==='crossnode/grok')) && native && event.params && typeof event.params==='object') {
             const agyEvent=event.params.event;
             if(agyEvent==='session_started' || agyEvent==='turn_started' || agyEvent==='turn_finished') {
               const id=event.params.sessionId;
@@ -3118,7 +3638,7 @@ export class ConversationRuntimes {
             codexInterrupt.data.request_id===turn.interruptRequestId && codexInterrupt.data.native_turn_id===turn.nativeInputId &&
             codexInterrupt.data.native_session_id===turn.nativeIdentity?.id;
           const cancelledReusable = frame.status === 'cancelled' && frame.reusable === true &&
-            entry.interruptSupported && (codexStopped || ['claude','antigravity','minimax'].includes(entry.provider) && frame.codex_interrupt_receipt===undefined && interrupt.success &&
+            entry.interruptSupported && (codexStopped || ['claude','antigravity','minimax','zcode','grok'].includes(entry.provider) && frame.codex_interrupt_receipt===undefined && interrupt.success &&
             interrupt.data.request_id === turn.interruptRequestId &&
             interrupt.data.native_input_id === turn.nativeInputId &&
             interrupt.data.native_session_id === turn.nativeIdentity?.id) &&
@@ -3145,7 +3665,12 @@ export class ConversationRuntimes {
           if (goalSettledReusable || cancelledReusable || (!turn.expectedGoalId && frame.status === 'completed' && frame.reusable === true && !turn.signal?.aborted &&
               native?.completed && !native.conflict && native.id &&
               (!fork || (fork.completed && !fork.conflicting && fork.nativeId === native.id)))) {
+            if (entry.completedNativeId!==native!.id) entry.codexFallbackAt=undefined;
             entry.completedNativeId = native!.id;
+            if (entry.codexProfileId && turn.codexFallbackThread && turn.codexFallbackThread===native!.id &&
+                frame.status==='completed' && native!.completed && !native!.conflict && !turn.signal?.aborted &&
+                this.onCodexFallback?.(entry.codexProfileId,entry.node,entry.nodeBinding,entry.codexRevision))
+              entry.codexFallbackAt=Date.now();
             if (turn.liveSettingsBinding) {
               entry.binding = turn.liveSettingsBinding.exact;
               entry.liveSettingsBinding = turn.liveSettingsBinding.reusable;
@@ -3158,6 +3683,9 @@ export class ConversationRuntimes {
             entry.binding = fork.binding;
             entry.forkedNativeSessionId = cancelledReusable || goalSettledReusable ? native!.id : fork.nativeId;
           }
+          entry.imageManifest = entry.imageRefsSupported && frame.reusable===true &&
+            frame.status==='completed' && !turn.signal?.aborted && !native?.conflict
+              ? readImageManifest(frame.image_cache,turn.sentImageKeys,entry.imageManifest) : undefined;
           if (entry.interrupt?.sessionId === turn.id)
             entry.interrupt.finish(frame.status !== 'unknown');
           entry.active = undefined;
@@ -3206,6 +3734,10 @@ export class ConversationRuntimes {
       void this.drop(entry).catch(() => {});
     };
     const commandFile = entry.directory + '/runtime-command-' + entry.lease + '.json';
+    const localMcpCommand = isProtectedRuntime() ? protectedLauncherPath() : process.execPath;
+    const localMcpScript = isProtectedRuntime()
+      ? 'crossnode-mcp'
+      : path.join(root, 'dist/remote/crossnode-mcp.mjs');
     const bootstrap = JSON.stringify({
       protocol_version: 3,
       model_catalog_seed: true,
@@ -3214,6 +3746,18 @@ export class ConversationRuntimes {
       runtime_directory: entry.directory,
       parent_stdin: entry.node !== 'local' || process.platform !== 'win32',
       ...(entry.node === 'local' && entry.dshHome ? { local_boot_identity: await runtimeBootIdentity() } : {}),
+      ...(entry.provider==='codex' && entry.codexRoute ? {codex_system_proxy:true,
+        ...(entry.node!=='local' && entry.codexRoute!=='system'?{codex_proxy_scope:entry.codexRoute}:{})} : {}),
+      ...(entry.node === 'local' && entry.prewarm
+        ? {
+            ...(entry.provider === 'claude' && !entry.prewarm.input.history_native_id ? { initial_context: true } : {}),
+            safe_prewarm_expiry: true,
+            prewarm: {
+              ...entry.prewarm,
+              ...(entry.provider === 'claude' ? { mcp: { command: localMcpCommand, args: [localMcpScript] } } : {}),
+            },
+          }
+        : {}),
     });
     if (entry.node === 'local') {
       await fs.mkdir(entry.directory, { recursive: true, mode: 0o700 });
@@ -3263,12 +3807,12 @@ export class ConversationRuntimes {
       const closed = new Promise<void>((resolve) => execution.child.once('close', () => resolve()));
       try {
         const boot = await runtimeBootIdentity();
-        const observed = await observeLocalRuntime(recoveryInput, execution.child.pid);
-        if (!boot || !execution.child.pid || observed.supervisor?.pid !== execution.child.pid ||
-            !samePath(observed.supervisor.executable, localAgentSupervisorPath()) || execution.child.exitCode !== null)
+        const supervisor = execution.child.pid ? await startedSupervisor(recoveryInput, execution.child.pid) : null;
+        if (!boot || !supervisor || supervisor.pid !== execution.child.pid ||
+            !samePath(supervisor.executable, localAgentSupervisorPath()) || execution.child.exitCode !== null)
           throw new Error('Could not record the owned runtime process.');
         const owner: LocalRuntimeOwner = { version: 1, directory: entry.directory, provider: entry.provider,
-          lease: entry.lease, ...(entry.dshHome ? {dsh_home:entry.dshHome} : {}), boot, supervisor: observed.supervisor };
+          lease: entry.lease, ...(entry.dshHome ? {dsh_home:entry.dshHome} : {}), boot, supervisor };
         const filename = path.join(entry.directory, ownerFilename), temporary = filename + '.' + entry.lease + '.tmp';
         try {
           await fs.writeFile(temporary, JSON.stringify(owner), {mode:0o600, flag:'wx'});
@@ -3282,6 +3826,7 @@ export class ConversationRuntimes {
       const address = entry.host.server!.address();
       if (!address || typeof address === 'string') throw new Error('Project Host is unavailable.');
       return {
+        localProcessAlive: () => execution.child.exitCode === null && execution.child.signalCode === null,
         readCompactReceipt: async sessionId => {
           const file=path.join(entry.directory,compactReceiptFilename(entry.lease,sessionId));
           const stat=await fs.lstat(file);
@@ -3292,10 +3837,8 @@ export class ConversationRuntimes {
           return bytes;
         },
         endpoint: 'http://127.0.0.1:' + address.port,
-        mcpCommand: isProtectedRuntime() ? protectedLauncherPath() : process.execPath,
-        mcpScript: isProtectedRuntime()
-          ? 'crossnode-mcp'
-          : path.join(root, 'dist/remote/crossnode-mcp.mjs'),
+        mcpCommand: localMcpCommand,
+        mcpScript: localMcpScript,
         write: async (name, bytes, atomic, beforePublish) => {
           const file = path.join(entry.directory, name),
             temp = file + '.' + randomBytes(12).toString('hex') + '.tmp';
@@ -3664,6 +4207,7 @@ export class ConversationRuntimes {
       await this.backfillCnsInstallation(entry.node,entry.key,bundle.directory,componentFiles,signal,snapshot.hashes);
     }
     onPreparation?.(bundle.reused ? 'components_reused' : 'components_uploaded', performance.now() - started);
+    const workerStarted = performance.now();
     onPreparation?.('starting_worker', 0);
     const record: RemoteDurableRuntimeRecord = {
       node_id: entry.node, node_runtime_hash: nodeRuntimeHash(config),
@@ -3678,11 +4222,19 @@ export class ConversationRuntimes {
       nodes: this.nodes, record, hostPort: address.port, signal,
       ...(controlled?{bundleVerification:{roots:[bundle.directory],hashes:snapshot.hashes,sizes:snapshot.sizes}}:{}),
       expected_execution_uid:layout?.uid??undefined,
-      onTiming: timing => this.recordControlTiming(entry.node, entry.key, timing),
+      onTiming: timing => {
+        this.recordControlTiming(entry.node, entry.key, timing);
+        const transfer=entry.pendingTransfer;
+        if(!transfer || (timing.method!=='stage' && timing.method!=='commit' && timing.method!=='publish_turn'))return;
+        transfer[`${timing.method}_ms`]=Math.round(timing.elapsed_ms);
+        if (timing.queue_ms!==undefined) transfer.queue_ms=(transfer.queue_ms??0)+Math.round(timing.queue_ms);
+        if (timing.server_ms!==undefined) transfer.server_ms=(transfer.server_ms??0)+Math.round(timing.server_ms);
+      },
       onDiagnostic: diagnostic => this.recordControlDiagnostic({
         ...diagnostic,
         node_id: entry.node,
         conversation_id: entry.key,
+        session_id: entry.lastSessionId,
       }),
       onClientReleased: () => { void this.retireSupersededControlClients(entry.node); },
       bootstrap: JSON.stringify({
@@ -3690,8 +4242,20 @@ export class ConversationRuntimes {
         command_file: entry.directory + '/runtime-command-' + entry.lease + '.json',
         runtime_directory: entry.directory, parent_stdin: false, durable: true,
         idle_timeout_ms: this.durableIdleTimeoutMs(entry.node, entry.key),
-        ...(entry.prewarm ? { initial_context:true,safe_prewarm_expiry:true,prewarm: { ...entry.prewarm,
-          mcp: { command: config.remote_node, args: [record.mcpScript] } } } : {}),
+        ...(entry.provider==='codex' && entry.codexRoute ? {codex_system_proxy:true,
+          ...(entry.codexRoute!=='system'?{codex_proxy_scope:entry.codexRoute}:{})} : {}),
+        ...(entry.prewarm
+          ? {
+              ...(entry.provider === 'claude' && !entry.prewarm.input.history_native_id ? { initial_context: true } : {}),
+              safe_prewarm_expiry: true,
+              prewarm: {
+                ...entry.prewarm,
+                ...(entry.provider === 'claude'
+                  ? { mcp: { command: config.remote_node, args: [record.mcpScript] } }
+                  : {}),
+              },
+            }
+          : {}),
       }),
       onFrame: (frame, seq, offset) => {
         const apply = () => receive('stdout', Buffer.from(JSON.stringify(frame) + '\n'));
@@ -3701,7 +4265,7 @@ export class ConversationRuntimes {
       },
       onConnection: (connected, synchronized) => {
         entry.observerConnected=connected&&synchronized!==false;
-        if(entry.prewarm&&!entry.lastSessionId)entry.initialContextConnected=connected&&synchronized!==false;
+        if(entry.prewarm&&entry.provider==='claude'&&!entry.lastSessionId)entry.initialContextConnected=connected&&synchronized!==false;
         if (entry.durableTurn) this.onDurableConnection?.(entry.durableTurn.session_id, connected, synchronized);
       },
       onTerminal: error => {
@@ -3714,15 +4278,15 @@ export class ConversationRuntimes {
         // Transport failure never reaches here. Only owned execution failure
         // does; cleanup remains lease-bound and cannot start a replacement.
       },
-      verifyStopped: () => this.verifyRemoteStop({ node_id: entry.node, provider: entry.provider,
-        runtime_directory: entry.directory, dsh_home: entry.dshHome }),
+      verifyStopped: probeSignal => this.verifyRemoteStop({ node_id: entry.node, provider: entry.provider,
+        runtime_directory: entry.directory, dsh_home: entry.dshHome }, probeSignal),
     }).catch(error=>{
       if(!signal.aborted)
         this.nodes.setRuntimeReadiness?.(entry.node,{state:'failed',user:layout?.user,directory:layout?.directory,error:publicError(error)},record.node_runtime_hash);
       throw error;
     });
 
-    onPreparation?.('worker_started', performance.now() - started);
+    onPreparation?.('worker_started', performance.now() - workerStarted);
     return {
       ...runtime,
       durable: { record, cursor: () => runtime.cursor() },
@@ -3807,7 +4371,7 @@ export class ConversationRuntimes {
             record.lease_sha256 === createHash('sha256').update(entry.lease).digest('hex'))
           this.onOwnedDurableRuntimeStopped?.(record);
         if (turn && entry.active === turn) {
-          if(['claude','codex','antigravity','minimax'].includes(entry.provider) && stopped?.context){
+          if(['claude','codex','antigravity','minimax','zcode','grok'].includes(entry.provider) && stopped?.context){
             const receipt=runtimeContextReceiptSchema.parse(stopped.context);
             if(('provider'in receipt?receipt.provider:'claude')!==entry.provider||receipt.command_id!==turn.id || receipt.lease_sha256!==createHash('sha256').update(entry.lease).digest('hex'))
               throw new CrossnodeError('NATIVE_SESSION_MISMATCH','The stopped runtime context belongs to another input.');
@@ -3857,7 +4421,6 @@ export class ConversationRuntimes {
       } finally {
         entry.stopConfirmed = terminated;
         const detached = terminated || abandonedAfterNodeChange;
-        if (detached && this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
         if (!detached) entry.closing = undefined;
         if (terminated && entry.node === 'local') {
           // Native supervisor termination skips the worker's finally blocks.
@@ -3873,13 +4436,16 @@ export class ConversationRuntimes {
               .map((name) => fs.rm(path.join(entry.directory, name), { force: true })),
           );
         }
-        if (terminated && entry.dshHome) await releaseDshLease(entry.dshHome, entry.lease);
+        if (terminated && entry.node === 'local' && entry.dshHome) await releaseDshLease(entry.dshHome, entry.lease);
         if (terminated && entry.node === 'local') {
           const filename = path.join(entry.directory, ownerFilename);
           const owner = await recoveryJson(filename).catch(() => null);
           if (owner?.lease === entry.lease && samePath(owner.directory, entry.directory))
             await fs.rm(filename, {force:true}).catch(() => {});
         }
+        // A resumed worker can reuse this directory. Keep closing joinable until the old
+        // gate scan and owner removal can no longer race the next bootstrap.
+        if (detached && this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
         if (detached && entry.node !== 'local') this.retireSupersededControlClients(entry.node);
       }
     })();
@@ -3887,6 +4453,7 @@ export class ConversationRuntimes {
   }
 
   async closeNode(nodeId: string,options:{preserveDurableCompacts?:boolean;preserveDurableRuntimes?:boolean}={}) {
+    for (const check of this.historyChecks.values()) if (check.record.node_id === nodeId) check.controller.abort();
     await Promise.allSettled([...this.freshPreparations].filter(([, item]) => item.node === nodeId && !item.claimed)
       .map(([key]) => this.discardFreshPreparation(key)));
     await this.cns.invalidate(nodeId);
@@ -3915,6 +4482,7 @@ export class ConversationRuntimes {
   }
   /** A deleted, idle chat no longer needs a resident CLI. Never stop an active turn. */
   async closeConversation(conversationId: string) {
+    this.historyChecks.get(conversationId)?.controller.abort();
     await this.discardFreshPreparation(conversationId);
     const entry = this.entries.get(conversationId);
     if (this.admissions.has(conversationId) || entry?.active || entry?.preparing || entry?.mcpMaintenance)
@@ -3923,6 +4491,8 @@ export class ConversationRuntimes {
   }
   async close() {
     this.closed = true;
+    for (const check of this.historyChecks.values()) check.controller.abort();
+    await Promise.allSettled([...this.historyChecks.values()].map(c=>c.done));
     for (const entry of this.entries.values()) this.clearLocalIdleTimer(entry);
     for (const timer of this.clientLeaseHeartbeatTimers.values()) clearInterval(timer);
     this.clientLeaseHeartbeatTimers.clear();
@@ -3951,9 +4521,11 @@ export class ConversationRuntimes {
 
 export type CnsPrepared={binding:string;version:string;controlVersion:string;layout:RemoteRuntimeLayout|undefined;bundle:{directory:string;reused:boolean};hello:RemoteControlHello|undefined;snapshot?:RuntimeBundleSnapshot;valid:()=>boolean};
 export type CnsControlDiagnostic=Omit<RemoteControlDiagnostic,'method'>&{
-  method:RemoteControlDiagnostic['method']|'prepare_cns'|'publish_manifest';
+  method:RemoteControlDiagnostic['method']|'prepare_cns'|'publish_manifest'|'retire_saved_runtime';
   node_id?:string;
   conversation_id?:string;
+  session_id?:string;
+  diagnostic?:RuntimeStopDiagnostic;
 };
 export type CnsControlTimingSummary={
   node_id:string;

@@ -2,6 +2,7 @@ import { CrossnodeClient, CrossnodeApiError, isIdempotentReadMethod } from '../.
 import type { RpcParams } from '../../client/src/index.ts';
 import type { RpcData } from '../../client/src/types.ts';
 import type { Procedure } from '../../coordinator/src/contracts.ts';
+import { beginSendTiming } from './lib-send-timing.ts';
 import { createStore } from './lib-store.ts';
 import { chatSendPrefix, durableChatSendMethods } from '../chat-storage-contract.ts';
 import {
@@ -76,6 +77,30 @@ export function toApiError(error: unknown, requestId: string | null = null, muta
   );
 }
 
+// The startup route, project gate and split panes may all reach the same project
+// before the catalogue refresh arrives. Only the first caller starts an open.
+type ProjectOpening = { task: Promise<Data<'projects.open'>>; previewId: string | null };
+const projectOpenings = new Map<string, ProjectOpening>();
+
+export function openProjectOnce(projectId: string, options: { label: string } | { previewId: string | null }) {
+  const pending = projectOpenings.get(projectId);
+  if (pending) return pending.task;
+  const params = { project_id: projectId };
+  const task = ('label' in options
+    ? mutate('projects.open', params, options.label)
+    : client.call('projects.open', params)
+  ).finally(() => projectOpenings.delete(projectId));
+  projectOpenings.set(projectId, { task, previewId: 'previewId' in options ? options.previewId : null });
+  return task;
+}
+
+// Some callers also use read() for one-off actions (e.g. opening an external
+// editor). Only defer refreshes behind the saved project's open receipt.
+const startupReads = new Set<Procedure>([
+  'conversations.messages', 'projects.inspect', 'files.external_capabilities',
+  'git.summary', 'workspaces.changes', 'extensions.preview',
+]);
+
 /** Read-only call. Errors are normalized; nothing is persisted. */
 export async function read<M extends Procedure>(
   method: M,
@@ -83,9 +108,23 @@ export async function read<M extends Procedure>(
   signal?: AbortSignal,
 ): Promise<Data<M>> {
   try {
+    // A restored pane renders its inlined tail and editable draft immediately.
+    // Its normal refresh must see the open Host. Other projects and global reads
+    // are independent. Never queue a send or a mutation for later execution.
+    const idempotent = isIdempotentReadMethod(method);
+    if (projectOpenings.size && (idempotent || startupReads.has(method)) && params && typeof params === 'object') {
+      const scope = params as { project_id?: string; conversation_id?: string };
+      for (const [id, opening] of projectOpenings) {
+        if (opening.previewId && (id === scope.project_id || opening.previewId === scope.conversation_id)) {
+          await opening.task;
+          signal?.throwIfAborted();
+          break;
+        }
+      }
+    }
     return await client.call(method, params, {
       signal,
-      ...(isIdempotentReadMethod(method) ? { idempotentRead: true } : {}),
+      ...(idempotent ? { idempotentRead: true } : {}),
     });
   } catch (error) {
     throw toApiError(error, null, false);
@@ -244,10 +283,13 @@ export function forgetIntent(requestId: string) {
 }
 
 async function send(intent: Intent) {
+  const timing = intent.method === 'conversations.send'
+    ? beginSendTiming((intent.params as Params<'conversations.send'>).id) : undefined;
   const durable = hasChatStorage && intent.persisted && durableChatSendMethods.has(intent.method);
   if (durable) {
     try {
       await writeChatSend(intent.requestId, JSON.stringify(intent));
+      if (timing) timing.storage = Math.round(performance.now() - timing.started);
     } catch {
       throw new ApiError('CHAT_STORAGE_UNAVAILABLE',
         t('无法保存原请求编号，消息尚未发送。请稍后重试。', 'The original request ID could not be saved. The message was not sent. Try again shortly.'),
@@ -261,6 +303,7 @@ async function send(intent: Intent) {
       requestId: intent.requestId,
       signal,
     });
+    if (timing) timing.receipt = Math.round(performance.now() - timing.started);
     forgetIntent(intent.requestId);
     return data;
   } catch (error) {

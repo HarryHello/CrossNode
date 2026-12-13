@@ -12,6 +12,8 @@ import { canonical, hash } from '../p0-host/src/hash.ts';
 import { attachmentTransportLimits } from '../agent-host/src/image-input.ts';
 import { maxAttachmentBytes, sanitizeAttachmentMime } from '../coordinator/src/artifacts.ts';
 import { LocalControl } from '../p0-host/src/control.ts';
+import { Files } from '../p0-host/src/files.ts';
+import { projectRelativePath } from '../coordinator/src/file-preview-read.ts';
 import type { Host } from '../p0-host/src/host.ts';
 import { Backend, requestErrorOutcome } from '../coordinator/src/backend.ts';
 import { apiSchema, rpcSchema } from '../coordinator/src/contracts.ts';
@@ -85,6 +87,37 @@ function equal(a: string, b: string) {
     y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
 }
+// Limit both the database work and the inline payload. Only whole, contiguous
+// turns can serve as a history cursor. A large single reply gets a read-only
+// excerpt while the regular history request loads its complete representation.
+const initialTurnLimit = 4;
+function initialTurns(
+  rows: ReturnType<Backend['conversations']['messages']>,
+  total: number,
+  open: boolean,
+) {
+  let remaining = 256 * 1024 - 2;
+  let first = rows.length;
+  while (first > 0) {
+    const length = JSON.stringify(rows[first - 1]).length + (first < rows.length ? 1 : 0);
+    if (length > remaining) break;
+    remaining -= length;
+    first--;
+  }
+  const tail = rows.slice(first);
+  if (open && total === tail.length) return { messages: tail };
+  const latest = rows.at(-1);
+  const excerpt = !tail.length && latest && !latest.goal && !latest.swarm
+    ? (latest.assistant_output?.messages.at(-1)?.text || latest.assistant_text).slice(0, 1600)
+    : '';
+  return {
+    preview_messages: tail,
+    ...(excerpt ? { preview_excerpt: excerpt } : {}),
+    ...(open && tail.length && tail.every(turn => turn.status === 'succeeded' && !turn.assistant_output?.rebuilding)
+      ? { preview_before: tail[0].id } : {}),
+  };
+}
+
 export class WorkbenchServer {
   private readonly initialProjectId: string;
   get control(): LocalControl {
@@ -162,16 +195,12 @@ export class WorkbenchServer {
     } catch {
       // Optional cursor seed falls back to client localStorage/0.
     }
-    const unread_counts = this.backend.projections.unreadSummary().items;
-    const projects = this.backend.db
-      .prepare(
-        'SELECT id FROM projects WHERE id NOT IN (SELECT project_id FROM project_removals) ORDER BY created_at',
-      )
-      .all()
-      .map((r) => this.backend.project(String(r.id)));
+    // Cross-project counts are fetched after the first useful paint. The system
+    // cursor above still covers changes committed while that first read runs.
+    const projects = this.backend.projectsList();
 
-    // Pre-populate the default/remembered open project's sidebar and active agent chat
-    // so the initial render paints without a post-mount RPC waterfall.
+    // A saved project can be closed at process start. Seed only its catalogue data.
+    // The client sees the URL fragment and decides whether to reopen the project.
     let sessions:
       | {
           project_id: string;
@@ -180,65 +209,70 @@ export class WorkbenchServer {
             conversation_id: string;
             conversation: ReturnType<Backend['conversations']['get']>;
             messages?: ReturnType<Backend['conversations']['messages']>;
-            interjections: ReturnType<Backend['conversations']['interjections']['list']>;
-            calls: ReturnType<Backend['conversationCalls']['list']>;
-            feedback: ReturnType<Backend['conversationFeedback']['list']>;
+            preview_messages?: ReturnType<Backend['conversations']['messages']>;
+            preview_before?: string;
+            preview_excerpt?: string;
+            interjections?: ReturnType<Backend['conversations']['interjections']['list']>;
+            calls?: ReturnType<Backend['conversationCalls']['list']>;
+            feedback?: ReturnType<Backend['conversationFeedback']['list']>;
           };
         }
       | undefined;
     try {
       const remembered = preferences.last_route;
-      const targetProjectId =
-        remembered?.project_id && this.backend.hosts.has(remembered.project_id)
-          ? remembered.project_id
-          : this.backend.hosts.has(this.initialProjectId)
-            ? this.initialProjectId
-            : projects.find((project) => project.open)?.id;
-      if (targetProjectId && (!remembered || remembered.view === 'sessions')) {
-        try {
-          stream_cursors['project:' + targetProjectId] = this.backend.eventState({
-            source: 'project',
-            project_id: targetProjectId,
-          });
-        } catch {
-          // Optional project cursor seed.
+      const target = remembered
+        ? projects.find((project) => project.id === remembered.project_id)
+        : projects.find((project) => project.id === this.initialProjectId && project.open)
+          ?? projects.find((project) => project.open);
+      if (target && (!remembered || remembered.view === 'sessions')) {
+        const targetProjectId = target.id;
+        if (target.open) {
+          try {
+            stream_cursors['project:' + targetProjectId] = this.backend.eventState({
+              source: 'project',
+              project_id: targetProjectId,
+            });
+          } catch {
+            // Optional project cursor seed.
+          }
         }
         const conversations = this.backend.conversations.list({
           project_id: targetProjectId,
           limit: 40,
         });
         let active: NonNullable<typeof sessions>['active'];
-        const requestedItem =
-          remembered?.project_id === targetProjectId && remembered.view === 'sessions'
-            ? remembered.item
-            : null;
+        const requestedItem = remembered?.item;
         const activeId = requestedItem && !/^(teamchat|teamrun)-/.test(requestedItem)
           ? requestedItem
-          : (conversations[0]?.id ?? null);
+          : conversations[0]?.id;
         if (activeId) {
           try {
-            const conversation =
-              conversations.find((item) => item.id === activeId) ??
-              this.backend.conversations.get(activeId);
-            if (!conversation.deleted && conversation.project_id === targetProjectId) {
-              const profile =
-                conversation.agent_profile ??
-                this.backend.agentProfiles.get(conversation.agent_profile_id);
-              this.backend.prewarmRuntime(profile.node_id);
-              const messages = this.backend.conversations.messages({
-                conversation_id: activeId,
-                limit: 40,
-              });
-              const includeMessages = JSON.stringify(messages).length <= 256 * 1024;
+            // The saved chat can be outside the first page. Verify its scope before
+            // loading any detail, including when a stale route points at a sidecar.
+            const conversation = conversations.find((item) => item.id === activeId) ??
+              (this.backend.db.prepare(
+                'SELECT 1 FROM conversations WHERE project_id=? AND id=? AND deleted_at IS NULL AND archived_at IS NULL AND sidecar_of IS NULL',
+              ).get(targetProjectId, activeId) ? this.backend.conversations.get(activeId) : undefined);
+            if (conversation && !conversation.deleted && !conversation.archived && conversation.project_id === targetProjectId) {
+              // Closed projects have no Host change scan or runtime prewarm.
+              // Keep their preview provisional until the project opens.
+              if (target.open) {
+                const profile = conversation.agent_profile ?? this.backend.agentProfiles.get(conversation.agent_profile_id);
+                this.backend.prewarmRuntime(profile.node_id);
+              }
+              const rows = this.backend.conversations.messages(
+                { conversation_id: activeId, limit: target.open ? initialTurnLimit : 1 },
+                { includeChanges: target.open },
+              );
               active = {
                 conversation_id: activeId,
                 conversation,
-                ...(includeMessages ? { messages } : {}),
-                interjections: this.backend.conversations.interjections.list({
-                  conversation_id: activeId,
-                }),
-                calls: this.backend.conversationCalls.list({ conversation_id: activeId }),
-                feedback: this.backend.conversationFeedback.list({ conversation_id: activeId }),
+                ...initialTurns(rows, conversation.turn_count, target.open),
+                ...(target.open ? {
+                  interjections: this.backend.conversations.interjections.list({ conversation_id: activeId }),
+                  calls: this.backend.conversationCalls.list({ conversation_id: activeId }),
+                  feedback: this.backend.conversationFeedback.list({ conversation_id: activeId }),
+                } : {}),
               };
             }
           } catch {
@@ -259,9 +293,7 @@ export class WorkbenchServer {
     return {
       projects,
       preferences,
-      unread_counts,
       agent_profiles_all: this.backend.agentProfiles.list(true),
-      pending: await this.backend.pendingSummary(),
       character_animations: this.backend.characterAnimations.catalogue(),
       ...(sessions ? { sessions } : {}),
       ...(Object.keys(stream_cursors).length ? { stream_cursors } : {}),
@@ -324,7 +356,7 @@ export class WorkbenchServer {
             if (url.pathname === '/' && req.method === 'GET') {
               const locale = this.backend.preferences.get().locale;
               const html = Buffer.from(
-                this.activationGate.renderActivationPageHtml(styleNonce, locale),
+                await this.activationGate.renderActivationPageHtml(styleNonce, locale),
                 'utf8',
               );
               res.writeHead(200, {
@@ -336,7 +368,7 @@ export class WorkbenchServer {
             }
             if (url.pathname === '/__beta_gate.js' && req.method === 'GET') {
               const locale = this.backend.preferences.get().locale;
-              const js = Buffer.from(this.activationGate.activationPageScript(locale), 'utf8');
+              const js = Buffer.from(await this.activationGate.activationPageScript(locale), 'utf8');
               res.writeHead(200, {
                 'Content-Type': 'text/javascript; charset=utf-8',
                 'Content-Length': js.length,
@@ -419,6 +451,99 @@ export class WorkbenchServer {
             'X-Crossnode-Preview-View': params.view,
             'X-Crossnode-Preview-Width': preview.width, 'X-Crossnode-Preview-Height': preview.height });
           res.end(preview.bytes); return;
+        }
+        if (url.pathname === '/api/v1/project-media' && (req.method === 'GET' || req.method === 'HEAD')) {
+          const mediaQuery = z.object({
+            project_id: z.string().min(1).max(100),
+            path: z.string().trim().min(1).max(4096),
+            workspace_id: z.string().min(1).max(100).optional(),
+          }).parse({
+            project_id: url.searchParams.get('project_id'),
+            path: url.searchParams.get('path'),
+            ...(url.searchParams.get('workspace_id') ? { workspace_id: url.searchParams.get('workspace_id') } : {}),
+          });
+          this.rpcGuard?.('files.preview', mediaQuery);
+          const host = this.backend.requireOpen(mediaQuery.project_id);
+          const targetFiles = mediaQuery.workspace_id
+            ? await (async () => {
+                const ws = this.backend.workspaces.get(host, mediaQuery.workspace_id!);
+                if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
+                  fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
+                return Files.open(ws.code_root);
+              })()
+            : host.files;
+          const relative = projectRelativePath(targetFiles.root, mediaQuery.path);
+          const mediaMimes: Record<string, string> = {
+            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+            '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif',
+            '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4',
+            '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.flac': 'audio/flac',
+          };
+          const mime = mediaMimes[path.extname(relative).toLowerCase()];
+          if (!mime) fail('PATH_UNSUPPORTED', 'Unsupported project media file type.');
+          const filename = await targetFiles.resolve(relative, false, false, { allowInWorkspaceSymlink: false });
+          const before = await fs.lstat(filename);
+          if (!before.isFile() || before.isSymbolicLink()) fail('PATH_UNSUPPORTED', 'Media preview requires a regular file.');
+          const handle = await fs.open(filename, 'r');
+          let handedToStream = false;
+          try {
+            const opened = await handle.stat();
+            if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+              fail('VERSION_CONFLICT', 'File identity changed while opening media.');
+            }
+            const totalSize = opened.size;
+            let start = 0;
+            let end = Math.max(0, totalSize - 1);
+            let status = 200;
+            res.setHeader('Content-Type', mime);
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            if (req.headers.range && req.method !== 'HEAD') {
+              const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+              if (!range || (!range[1] && !range[2]) || totalSize === 0) {
+                res.writeHead(416, { 'Content-Range': 'bytes */' + totalSize });
+                res.end();
+                return;
+              }
+              start = range[1] ? Number(range[1]) : Math.max(0, totalSize - Number(range[2]));
+              end = range[1] && range[2] ? Math.min(totalSize - 1, Number(range[2])) : totalSize - 1;
+              if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= totalSize) {
+                res.writeHead(416, { 'Content-Range': 'bytes */' + totalSize });
+                res.end();
+                return;
+              }
+              status = 206;
+              res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+            }
+            res.setHeader('Content-Length', totalSize === 0 ? 0 : end - start + 1);
+            res.writeHead(status);
+            if (req.method === 'HEAD' || totalSize === 0 || res.destroyed || req.destroyed) {
+              if (!res.destroyed) res.end();
+              return;
+            }
+            handedToStream = true;
+            const stream = handle.createReadStream({ start, end, autoClose: true });
+            const destroyStream = () => {
+              if (!stream.destroyed) stream.destroy();
+            };
+            req.once('aborted', destroyStream);
+            res.once('close', destroyStream);
+            res.once('error', destroyStream);
+            stream.once('error', () => {
+              if (!res.writableEnded && !res.destroyed) res.destroy();
+            });
+            stream.once('close', () => {
+              req.off('aborted', destroyStream);
+              res.off('close', destroyStream);
+              res.off('error', destroyStream);
+              void handle.close().catch(() => {});
+            });
+            stream.pipe(res);
+          } finally {
+            if (!handedToStream) await handle.close().catch(() => {});
+          }
+          return;
         }
         if (url.pathname.startsWith('/api/v1/attachments/') && req.method === 'GET') {
           const artifactId = z.string().regex(/^artifact_[a-zA-Z0-9_-]+$/).parse(url.pathname.slice('/api/v1/attachments/'.length));

@@ -1,3 +1,4 @@
+import { MinimaxPlanHelp } from './ui-minimax-plan.tsx';
 import { patchAgentProfile, useAgentProfiles, useAppearances } from './lib-catalog-resources.ts';
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { agentLabels } from './lib-agent-localization.ts';
@@ -17,6 +18,7 @@ import {
 import { Button, CopyId, Empty, ErrorNote, Field, Loading, Notice, Pill, Tabs, useAction } from './ui-kit.tsx';
 import { Icon } from './ui-icons.tsx';
 import { ProviderMark } from './ui-provider-mark.tsx';
+import { CodexNetworkSettings } from './ui-codex-network.tsx';
 import { ProfileSessionDefaults } from './ui-profile-defaults.tsx';
 import { Avatar, characterClipsFor } from './ui-avatar.tsx';
 import { characterLabelForProvider } from './lib-agent-character.ts';
@@ -582,6 +584,9 @@ function ProfileInfo({ profile, node, onChanged }: { profile: Profile; node?: No
   return (
     <div className="agents-info-stack">
       <ProfileSessionDefaults profile={profile} onSaved={onChanged} />
+      {profile.provider === 'minimax' && !profile.archived_at && <MinimaxPlanHelp />}
+      {profile.provider === 'codex' && !profile.archived_at &&
+        <CodexNetworkSettings key={profile.id} id={profile.id} revision={profile.revision} />}
 
       <dl className="agents-kv-list">
         <div className="agents-kv-row">

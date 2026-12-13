@@ -21,7 +21,7 @@ import { acceptsAttachmentDrag, readAttachmentTransfer } from './lib-attachment-
 import { callSeatAttachmentDraftKey } from './lib-call-seat-drafts.ts';
 import { getLocale, t as tr, useLocale as useChatLocale } from './lib-i18n.ts';
 import { providerLabel } from './lib-labels.ts';
-import { quotaUsedPercent } from './lib-quota-presentation.ts';
+import { minimaxWeeklyFirst, quotaUsedPercent } from './lib-quota-presentation.ts';
 import type { SessionEvent } from '../../client/src/index.ts';
 import type { Profile } from './lib-types.ts';
 import { Avatar } from './ui-avatar.tsx';
@@ -50,48 +50,55 @@ export interface CallSeatDraft {
 }
 
 
-const QUOTA_RING_PROVIDERS = new Set(['claude', 'antigravity', 'codex']);
+// Grok meters one weekly allowance; the ring falls back to it when there is no 5-hour window.
+const QUOTA_RING_PROVIDERS = new Set(['claude', 'antigravity', 'codex', 'grok', 'minimax']);
 const RING_RADIUS = 18;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
-function formatResetTooltip(resetsAt: string | null | undefined): string {
+function formatResetTooltip(resetsAt: string | null | undefined, weekly = false): string {
   if (!resetsAt) return '';
   const ts = Date.parse(resetsAt);
   if (!Number.isFinite(ts)) return '';
-  return (
-    ' · ' +
-    tr('重置 ', 'Resets ') +
-    new Date(ts).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' })
-  );
+  // A weekly window can reset days away, so it names the date as well as the time.
+  const when = weekly
+    ? new Date(ts).toLocaleString(getLocale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : new Date(ts).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' });
+  return ' · ' + tr('重置 ', 'Resets ') + when;
 }
 
 function fiveHourRemaining(snapshot: Data<'dashboard.profile_quota'> | undefined): {
   pct: number | null;
   resetsAt: string | null;
   reason?: string;
+  /** The ring is showing a weekly allowance (Grok) rather than a 5-hour window. */
+  weekly?: boolean;
 } {
   if (!snapshot) return { pct: null, resetsAt: null };
   if (snapshot.quota.status !== 'available' || !snapshot.quota.windows.length) {
     return { pct: null, resetsAt: null, reason: snapshot.quota.reason };
   }
   const win =
+    (minimaxWeeklyFirst(snapshot.provider, snapshot.model) ? snapshot.quota.windows.find(w => w.window_minutes === 10080) : undefined) ??
     snapshot.quota.windows.find((w) => w.id === 'five_hour' || w.window_minutes === 300) ??
     snapshot.quota.windows.find((w) => w.unit === 'percent');
   if (!win) return { pct: null, resetsAt: null, reason: snapshot.quota.reason };
+  const weekly = win.id === 'weekly' || win.window_minutes === 10080;
   const used = quotaUsedPercent(win);
-  if (used === null) return { pct: null, resetsAt: win.resets_at ?? null };
+  if (used === null) return { pct: null, resetsAt: win.resets_at ?? null, weekly };
   const resetTs = win.resets_at ? Date.parse(win.resets_at) : NaN;
   if (Number.isFinite(resetTs) && resetTs <= Date.now()) {
-    return { pct: 100, resetsAt: null };
+    return { pct: snapshot.provider === 'minimax' ? null : 100, resetsAt: null, weekly };
   }
   return {
     pct: Math.round(Math.max(0, Math.min(100, 100 - used)) * 10) / 10,
     resetsAt: win.resets_at ?? null,
+    weekly,
   };
 }
 
 /**
- * Circular Agent avatar with an optional 5-hour quota ring (ONLY for Claude, Codex and Antigravity/Gemini)
+ * Circular Agent avatar with an optional quota ring (M4 prefers the weekly window;
+ * 5-hour window first, otherwise the first percent window such as Grok's weekly allowance)
  * and a hover-revealed top-right `...` attachment popover trigger.
  */
 export function CallAvatarWithQuotaRing({
@@ -119,12 +126,12 @@ export function CallAvatarWithQuotaRing({
   const supportsQuotaRing = QUOTA_RING_PROVIDERS.has(profile.provider);
   const quota = useResource(
     supportsQuotaRing ? `call-quota:${projectId}:${profile.id}` : null,
-    (signal) =>
-      read(
-        'dashboard.profile_quota',
-        { project_id: projectId, agent_profile_id: profile.id, refresh: false },
-        signal,
-      ),
+    async (signal) => {
+      const params = { project_id: projectId, agent_profile_id: profile.id };
+      const current = await read('dashboard.profile_quota', { ...params, refresh: false }, signal);
+      if (profile.provider !== 'minimax' || !current.quota.refreshing || current.quota.windows.length) return current;
+      return read('dashboard.profile_quota', { ...params, refresh: true }, signal);
+    },
   );
 
   const [absorbing, setAbsorbing] = useState(false);
@@ -214,6 +221,8 @@ export function CallAvatarWithQuotaRing({
 
   const fiveHour = supportsQuotaRing ? fiveHourRemaining(quota.data) : null;
   const remainingPct = fiveHour?.pct ?? null;
+  // Grok meters one weekly allowance; before the first reading the provider decides the wording.
+  const weeklyRing = fiveHour?.weekly ?? profile.provider === 'grok';
   const tone =
     remainingPct === null
       ? undefined
@@ -230,11 +239,13 @@ export function CallAvatarWithQuotaRing({
   const tooltip = !supportsQuotaRing
     ? `${profile.name} (${providerLabel[profile.provider]})`
     : remainingPct !== null
-      ? `${profile.name} · ${tr('5小时剩余额度 ', '5h quota remaining ')}${remainingPct}%${formatResetTooltip(fiveHour?.resetsAt)}`
+      ? `${profile.name} · ${
+          weeklyRing ? tr('本周剩余额度 ', 'Weekly quota remaining ') : tr('5小时剩余额度 ', '5h quota remaining ')
+        }${remainingPct}%${formatResetTooltip(fiveHour?.resetsAt, weeklyRing)}`
       : `${profile.name} · ${
           quota.loading
-            ? tr('正在读取 5 小时额度…', 'Checking 5h quota…')
-            : tr('暂未读取到 5 小时额度', '5h quota unavailable')
+            ? weeklyRing ? tr('正在读取本周额度…', 'Checking weekly quota…') : tr('正在读取 5 小时额度…', 'Checking 5h quota…')
+            : weeklyRing ? tr('暂未读取到本周额度', 'Weekly quota unavailable') : tr('暂未读取到 5 小时额度', '5h quota unavailable')
         }`;
 
   return (

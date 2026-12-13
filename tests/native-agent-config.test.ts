@@ -195,6 +195,143 @@ test('Codex pins base and named overlay without touching credentials or writing 
   ]);
 });
 
+test('Codex accepts native bookkeeping and inference defaults but keeps launch inputs bound', async (t) => {
+  const f = await fixture(t);
+  const config = path.join(f.home, 'config.toml');
+  const native = { kind: 'codex' as const, home: f.home };
+  const before = 'model_provider = "work"\nmodel = "first"\n[model_providers.work]\nbase_url = "https://example.invalid"\n';
+  await fs.writeFile(config, before);
+  const pin = (await inspectNativeConfiguration('codex', native)).content_hash!;
+  const pinned = { ...native, config_sha256: pin };
+  const runtime = runtimeSettings({ ...f.base, native_config: pinned });
+  const after = [
+    '# rewritten by Codex', 'model="second"', 'model_reasoning_effort="high"',
+    'service_tier="fast"', 'model_provider="work"', '[projects."D:/my.project"]',
+    'trust_level="trusted"', '[tui]', 'status_line=["model-name"]', 'theme="monokai"',
+    '[notice]', 'hide_rate_limit_model_nudge=true',
+    '[model_providers.work]', 'base_url="https://example.invalid"',
+  ].join('\r\n');
+  await fs.writeFile(config, after);
+  assert.equal((await nativeAgentEnvironment('codex', runtime)).CODEX_HOME, f.home);
+  const report = await inspectNativeConfiguration('codex', pinned, process.env, true);
+  assert.equal(report.binding_status, 'pinned');
+  assert.equal(report.content_hash, pin);
+  assert.equal(report.reason, null);
+  for (const changed of [
+    after.replace('example.invalid', 'other.invalid'),
+    after.replace('[tui]', '[tui]\nresume_cwd="session"'),
+    after + '\nrequires_openai_auth=true',
+    'notify=["new-command"]\n' + after,
+    'approval_policy="never"\n' + after,
+    after + '\n[mcp_servers.tool]\ncommand="new-command"',
+    after.replace('trust_level="trusted"', 'trust_level="trusted"\nextra="unknown"'),
+    'new_unknown_key=true\n' + after,
+    'broken="unterminated',
+  ]) {
+    await fs.writeFile(config, changed);
+    await assert.rejects(nativeAgentEnvironment('codex', runtime), { code: 'NATIVE_CONFIG_CHANGED' });
+    assert.equal((await inspectNativeConfiguration('codex', pinned)).binding_status, 'changed');
+  }
+});
+
+test('Store notification upgrades preserve v1, v2 and stable pins without accepting other edits',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await fixture(t);
+    const originalRoot = process.env.ProgramFiles;
+    const root = path.join(f.directory, 'Program Files');
+    process.env.ProgramFiles = root;
+    t.after(() => {
+      if (originalRoot === undefined) delete process.env.ProgramFiles;
+      else process.env.ProgramFiles = originalRoot;
+    });
+    const pkg = (v: string) => path.join(root, 'WindowsApps', 'OpenAI.Codex_' + v + '_x64__2p2nqsd0c76g0');
+    const helper = (v: string) => path.join(pkg(v), 'app', 'resources', 'cua_node', 'bin',
+      'node_modules', '@oai', 'sky', 'bin', 'windows', 'codex-computer-use.exe');
+    const prior = '26.1209.4107.0';
+    const next = '26.1209.5187.0';
+    const config = path.join(f.home, 'config.toml');
+    const source = { LOCALAPPDATA: f.directory };
+    const native = { kind: 'codex' as const, home: f.home };
+    const check = (pin?: string) => inspectNativeConfiguration('codex',
+      { ...native, config_sha256: pin }, source, !!pin);
+    const input = (exe: string, arg = 'notify') => 'notify=' + JSON.stringify([exe, arg]) + '\n';
+    const sibling = '\n[mcp_servers.node_repl]\ncommand=' + JSON.stringify(path.join(pkg(prior), 'node_repl.exe'));
+    const install = async (exe: string) => {
+      await fs.mkdir(path.dirname(exe), { recursive: true });
+      await fs.writeFile(exe, 'fixture');
+    };
+    await fs.writeFile(config, input(helper(prior)) + sibling);
+    // Before the helper exists we still get the original v2 digest.
+    const oldV2 = (await check()).content_hash!;
+    const oldV1 = nativeContentHash(JSON.stringify({
+      format: 'codex-native-config-v1', base: nativeContentHash(await fs.readFile(config)),
+      profile: null, overlay: null,
+    }));
+    await fs.writeFile(config, input(helper(prior)));
+    const withoutSibling = (await check()).content_hash!;
+    await install(helper(prior));
+    const stable = (await check(withoutSibling)).content_hash!;
+    assert.notEqual(stable, withoutSibling);
+    await fs.unlink(helper(prior));
+    await install(helper(next));
+    await fs.writeFile(config, input(helper(next)));
+    assert.equal((await check(stable)).content_hash, stable);
+    assert.equal((await check(withoutSibling)).binding_status, 'pinned');
+    const hint = path.join(f.directory, 'Crossnode', 'cache', 'codex-store-versions', withoutSibling.slice(7) + '.txt');
+    assert.equal(await fs.readFile(hint, 'utf8'), prior);
+    await fs.writeFile(hint, '1.2.3.4');
+    await assert.rejects(check(withoutSibling), { code: 'NATIVE_CONFIG_CHANGED' });
+    await fs.writeFile(config, input(helper(next)) + sibling);
+    for (const old of [oldV1, oldV2]) assert.equal((await check(old)).binding_status, 'pinned');
+    for (const changed of [
+      input(helper(next), 'other'), input(helper(next)) + 'approval_policy="never"\n',
+      input(helper(next).replace('WindowsApps', 'Other')),
+      input(helper(next).replace('2p2nqsd0c76g0', 'otherpublisher')),
+      input(helper(next).replace('computer-use', 'different')),
+      input(helper(next).replace('_x64__', '_arm64__')),
+      input(helper(next).replace(next, '')), input('custom.exe'), '',
+    ]) {
+      await fs.writeFile(config, changed);
+      await assert.rejects(check(stable), { code: 'NATIVE_CONFIG_CHANGED' });
+      await fs.writeFile(config, changed + sibling);
+      await assert.rejects(check(oldV2), { code: 'NATIVE_CONFIG_CHANGED' });
+    }
+    await fs.writeFile(config, input(helper(next)) + sibling + 'args=["changed"]\n');
+    await assert.rejects(check(oldV2), { code: 'NATIVE_CONFIG_CHANGED' });
+  });
+
+test('Codex v1 pins accept only proven predecessors and issue a stable new digest on reload', async (t) => {
+  const f = await fixture(t);
+  const config = path.join(f.home, 'config.toml');
+  const original = 'model_provider = "work"\n';
+  const previous = {
+    kind: 'codex' as const, home: f.home,
+    config_sha256: nativeContentHash(JSON.stringify({
+      format: 'codex-native-config-v1', base: nativeContentHash(original), profile: null, overlay: null,
+    })),
+  };
+  const verify = () => inspectNativeConfiguration('codex', previous, process.env, true);
+  await fs.writeFile(config, original);
+  const upgraded = (await verify()).content_hash!;
+  assert.notEqual(upgraded, previous.config_sha256);
+  const appended = original + '\n[projects."D:/work"]\ntrust_level = "trusted"\n';
+  await fs.writeFile(config, appended);
+  assert.equal((await verify()).content_hash, upgraded);
+  const multiple = appended + '\r\n[projects."D:/another"]\r\ntrust_level="untrusted"\r\n';
+  await fs.writeFile(config, multiple);
+  assert.equal((await verify()).content_hash, upgraded);
+  await fs.writeFile(config, multiple + '\n[mcp_servers.new]\ncommand="changed"');
+  await assert.rejects(verify(), { code: 'NATIVE_CONFIG_CHANGED' });
+  await fs.writeFile(config, 'model_reasoning_effort="high"\n' + original);
+  await assert.rejects(verify(), { code: 'NATIVE_CONFIG_CHANGED' });
+  await fs.writeFile(config + '.bak', original);
+  assert.equal((await verify()).content_hash, upgraded);
+  await fs.writeFile(config, appended + '\n[mcp_servers.example]\ncommand="other"');
+  await assert.rejects(verify(), { code: 'NATIVE_CONFIG_CHANGED' });
+  await fs.writeFile(config + '.bak', await fs.readFile(config));
+  await assert.rejects(verify(), { code: 'NATIVE_CONFIG_CHANGED' });
+});
+
 test('native directories must exist and Claude directory references do not import settings or arbitrary environment', async (t) => {
   const f = await fixture(t);
   const nonexistent = path.join(f.directory, 'missing-home');
@@ -352,6 +489,7 @@ test(
       stderr: () => {},
       probeOnly: true,
     };
+    await fs.writeFile(path.join(f.home, 'config.toml'), '[projects."example"]\ntrust_level="trusted"');
     assert.equal((await runCodex(options)).status, 'probe_only');
     const rows = (await fs.readFile(f.log, 'utf8'))
       .trim()

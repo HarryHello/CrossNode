@@ -1,4 +1,4 @@
-import { useCallback, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useCallback, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { useApp } from './view-shell.tsx';
 import { read } from './lib-api.ts';
 import { href, useCoalesced, useLocal } from './lib-hooks.ts';
@@ -153,6 +153,8 @@ type FolderConversation = {
     working_members: number;
     needs_attention: boolean;
   } | null;
+  /** Collaborator Calls still running for this conversation. */
+  call_activity?: { working_calls: number } | null;
 };
 
 export type FolderConversationEntry = {
@@ -174,6 +176,11 @@ export function FolderConversations({
   onOpenMenu,
   visibilityChanges,
   refreshTick,
+  splitBadges,
+  onSelectConversation,
+  onOpenInSplit,
+  onDragStartConversation,
+  onDragEndConversation,
 }: {
   project: Project;
   profiles: Profile[] | undefined;
@@ -190,6 +197,15 @@ export function FolderConversations({
   ) => void;
   visibilityChanges?: ReadonlyMap<string, ConversationLifecycleChange>;
   refreshTick?: number;
+  splitBadges?: ReadonlyMap<string, { index: number; focused: boolean }>;
+  onSelectConversation?: (project: Project, conversationId: string) => void;
+  onOpenInSplit?: (project: Project, conversationId: string) => void;
+  onDragStartConversation?: (
+    event: DragEvent<HTMLElement>,
+    project: Project,
+    entry: FolderConversationEntry,
+  ) => void;
+  onDragEndConversation?: () => void;
 }) {
   useLocale();
   const { go, ensureProjectOpen } = useApp();
@@ -202,7 +218,13 @@ export function FolderConversations({
   useOnChange(reloadForSwarm, [swarmTick]);
   useVisiblePoll(reload, 30000);
   const enter = (id: string) => (event: MouseEvent<HTMLAnchorElement>) => {
-    if (project.open || event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
+    if (onSelectConversation) {
+      event.preventDefault();
+      onSelectConversation(project, id);
+      return;
+    }
+    if (project.open) return;
     event.preventDefault();
     void (async () => {
       if (ensureProjectOpen && !(await ensureProjectOpen(project))) return;
@@ -258,9 +280,14 @@ export function FolderConversations({
               }
             : undefined
         }
+        onOpenInSplit={
+          onOpenInSplit
+            ? (entry) => onOpenInSplit(project, entry.id)
+            : undefined
+        }
         isPriority={(entry) => {
           const item = entry.value;
-          const swarmWorking = (item.swarm_activity?.working_members ?? 0) > 0;
+          const swarmWorking = (item.swarm_activity?.working_members ?? 0) > 0 || (item.call_activity?.working_calls ?? 0) > 0;
           const swarmAttention = Boolean(item.swarm_activity?.needs_attention);
           return (
             (!!item.active_session_id && !item.response_completed_at) ||
@@ -275,15 +302,31 @@ export function FolderConversations({
           const item = entry.value;
           const provider = item.agent_profile?.provider ?? profiles?.find((p) => p.id === item.agent_profile_id)?.provider;
           const fork = conversationForkTitle(item.title || tr('新会话', 'New conversation'));
-          const swarmWorking = (item.swarm_activity?.working_members ?? 0) > 0;
+          const swarmWorking = (item.swarm_activity?.working_members ?? 0) > 0 || (item.call_activity?.working_calls ?? 0) > 0;
           const swarmAttention = Boolean(item.swarm_activity?.needs_attention);
           const working = (!!item.active_session_id && !item.response_completed_at) || swarmWorking;
-          return <a key={entry.id} className="li" href={target} {...rowMenuProps(entry)} onClick={enter(entry.id)}>
+          const badge = splitBadges?.get(project.id + ':' + entry.id);
+          return <a
+            key={entry.id}
+            className="li"
+            href={target}
+            draggable={Boolean(onDragStartConversation)}
+            data-split-open={badge ? '1' : undefined}
+            {...rowMenuProps(entry)}
+            onClick={enter(entry.id)}
+            onDragStart={onDragStartConversation ? (event) => onDragStartConversation(event, project, entry) : undefined}
+            onDragEnd={onDragEndConversation}
+          >
             <span className="top">
               <ProviderMark provider={provider} size={14} />
               <ScrollingTitle text={item.title || tr('新会话', 'New conversation')}>
                 {fork.title}{fork.suffix ? ' ' + fork.suffix : ''}
               </ScrollingTitle>
+              {badge ? (
+                <span className="chat-split-badge" data-focused={badge.focused ? '1' : '0'} title={tr('分屏 {0}', 'Pane {0}', { 0: badge.index })}>
+                  {badge.index}
+                </span>
+              ) : null}
               <ConversationStatus state={item.attention === 'input' ? 'attention' : item.attention === 'failed' ? 'failed'
                 : working ? 'working' : swarmAttention ? 'attention' : item.unread ? 'unread' : 'idle'} />
             </span>

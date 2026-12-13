@@ -23,8 +23,8 @@ import { DshDashboardCollector, dshDashboardPluginSource } from './dashboard-dsh
 import { DshQuotaReader } from './quota-dsh.ts';
 import { nativeForkSchema, forkUnavailable, promptSha256, type NativeForkSpec } from './native-fork.ts';
 import { awaitInterjectionReceipt, rejectedInterjection, type NativeInterjectionInput, type NativeInterjectionResult, type NativeInterjectionCapability } from './native-interjection.ts';
-import { acquireRuntimeLease, releaseRuntimeLease } from './runtime-lease.ts';
-import { resolveDshControlModules, dshControlsPluginSource, dshManualCompactionSource, dshNativePlanInstructions, type DshControlModules } from './dsh-session-controls.ts';
+import { acquireRuntimeLease, dshHomeProfilePrefix, releaseRuntimeLease } from './runtime-lease.ts';
+import { resolveDshRuntimeControlModules, dshControlsPluginSource, dshManualCompactionSource, dshNativePlanInstructions, type DshControlModules } from './dsh-session-controls.ts';
 import { nativeSubagentUpdateSchema, subagentTerminal, type NativeSubagentUpdate } from '../../contracts/src/native-subagents.ts';
 import { dshProfileBootstrapSource, dshProfileRows, resolveDshProfileBootstrap, type DshProfileBootstrap } from './dsh-startup.ts';
 import { dshNativeControlStateSchema, type DshControlIntent } from './dsh-control-state.ts';
@@ -36,6 +36,9 @@ import {
   prepareEphemeralDshHome,
   type SwarmRuntimeControls,
 } from './swarm-controls.ts';
+import { buildEmbeddedRedirectReasonMap, formatNativeToolRedirectMessage } from './native-tool-redirects.ts';
+
+import { dshFailureCause } from '../../contracts/src/dsh-failure.ts';
 
 export interface DshConfiguration {
   home: string;
@@ -52,21 +55,31 @@ export const inject = ['tools', 'loader'];
 export function apply(ctx) {
   const tools = ctx.get('tools');
   const phases = new Map();
-  const activity = (sessionId, phase) => {
-    if (!sessionId || phases.get(String(sessionId)) === phase) return;
-    if (phases.size >= 64 && !phases.has(String(sessionId))) phases.delete(phases.keys().next().value);
-    phases.set(String(sessionId), phase);
+  const activity = (sessionId, attemptId, phase, progress = false) => {
+    if (!sessionId) return;
+    const id = String(sessionId);
+    const last = phases.get(id);
+    const now = performance.now();
+    if (last?.attemptId === attemptId && last?.phase === phase &&
+        (!progress || now - last.sent < 15000)) return;
+    phases.set(id, { attemptId, phase, sent: now });
     process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'crossnode/activity',params:{sessionId:String(sessionId),phase}}) + '\\n');
   };
   if (typeof tools?.guard !== 'function' || typeof tools.schemas !== 'function') {
     throw new Error('This DSH version has no compatible Crossnode executor guard.');
   }
   const crossnodeTool = name => typeof name === 'string' && (name.startsWith('mcp__crossnode__') || name === 'ask_user_question' || ${stateCommands} && ['exit_plan_mode','get_goal','create_goal','update_goal'].includes(name));
+  const redirectReasons = ${JSON.stringify(buildEmbeddedRedirectReasonMap())};
+  const redirectReason = name => {
+    if (typeof name !== 'string') return 'Native tool permissions are not active for this turn.';
+    const key = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+    return (key && redirectReasons[key]) || 'Native tool permissions are not active for this turn.';
+  };
   tools.guard(exec => ctx.get('crossnodeSubagentPolicy')?.isBlocked(exec.name) === true
     ? ${JSON.stringify(SUBAGENT_POLICY_OFF_DENY_REASON)}
     : crossnodeTool(exec.name)
     ? undefined : ${nativeEnabled} && ctx.get('crossnodeNativePolicy')?.allows(exec) === true
-      ? undefined : 'Native tool permissions are not active for this turn.');
+      ? undefined : redirectReason(exec.name));
   ctx.on('agent/pre-step', async (_step, next) => {
     const names = tools.schemas().map(tool => tool.name);
     if (!names.includes('mcp__crossnode__workspace_info') || !${nativeEnabled} && names.some(name => !crossnodeTool(name))) {
@@ -77,19 +90,28 @@ export function apply(ctx) {
   // Current DSH stores the completed stream in assistant/message. Its live
   // frames are process-local and are not included in SDK session.event.
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
-    if (agent?.session && frame?.type === 'chunk' &&
-        (frame.chunk?.type === 'reasoning-delta' || (frame.chunk?.type === 'block-start' && frame.chunk.blockType === 'reasoning'))) {
-      activity(agent.session.id, 'thinking');
-      return;
-    }
-    if (agent?.session && frame?.type === 'chunk' && frame.chunk?.type === 'block-end' && frame.chunk.block?.type === 'reasoning') {
-      activity(agent.session.id, 'waiting_model');
-      return;
-    }
-    if (agent?.session && frame?.type === 'chunk' && frame.chunk?.type === 'text-delta') phases.set(String(agent.session.id), 'responding');
-    if (agent?.session && (frame?.type === 'start' || frame?.type === 'end')) activity(agent.session.id, 'waiting_model');
-    if (!agent?.session || !frame || (frame.type !== 'start' && frame.type !== 'end' &&
-        !(frame.type === 'chunk' && frame.chunk?.type === 'text-delta'))) return;
+    const id = agent?.session?.id;
+    if (!id || !frame) return;
+    const { type, attemptId, chunk } = frame;
+    if (type === 'chunk') {
+      // Only real deltas renew activity. No timer and no reasoning or arguments on stdout.
+      if (chunk?.type === 'reasoning-delta' || chunk?.type === 'tool-call-delta') {
+        const reasoning = chunk.type === 'reasoning-delta';
+        const delta = reasoning ? chunk.text : chunk.argumentsDelta;
+        if (typeof delta === 'string' && delta.length)
+          activity(id, attemptId, reasoning ? 'thinking' : 'responding', true);
+        return;
+      }
+      if (chunk?.type === 'block-start' && chunk.blockType === 'reasoning')
+        activity(id, attemptId, 'thinking');
+      if (chunk?.type === 'block-end' && chunk.block?.type === 'reasoning')
+        activity(id, attemptId, 'waiting_model');
+      if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || !chunk.text.length) return;
+      phases.set(String(id), { attemptId, phase: 'responding', sent: performance.now() });
+    } else if (type === 'start' || type === 'end') {
+      activity(id, attemptId, 'waiting_model');
+      if (type === 'end') phases.delete(String(id));
+    } else return;
     const safeFrame = { type: frame.type, attemptId: frame.attemptId, revision: frame.revision };
     if (frame.type === 'start') Object.assign(safeFrame, { turn: frame.turn, step: frame.step });
     if (frame.type === 'chunk') Object.assign(safeFrame, {
@@ -174,6 +196,7 @@ export async function prepareDshProfile(options: {
   bootstrapModules?: DshProfileBootstrap;
   swarm?: SwarmRuntimeControls;
   subagentPolicy?: SubagentPolicy;
+  signal?: AbortSignal;
 }): Promise<{ profile: string; home: string; bootstrap?: string; release: () => Promise<void> }> {
   if (options.swarm && options.controlModules) {
     options = {
@@ -185,7 +208,7 @@ export async function prepareDshProfile(options: {
       },
     };
   }
-  if (options.controlModules?.nativeState) {
+  if (options.controlModules?.nativeState && !options.controlModules.nativeStateVerified) {
     const sdk = await import(pathToFileURL(options.controlModules.server).href);
     if (typeof sdk.HarnessSdkJsonRpcServer?.prototype?.query !== 'function')
       options = {...options,controlModules:{...options.controlModules,nativeState:undefined}};
@@ -216,6 +239,7 @@ export async function prepareDshProfile(options: {
     installAnchor: options.bootstrapModules?.installAnchor,
     executable: options.executable,
     executableArgs: options.executableArgs,
+    signal: options.signal,
   });
   const selectedProvider =
     options.nativeConfig?.kind === 'dsh'
@@ -268,7 +292,7 @@ export async function prepareDshProfile(options: {
       (crossnode.env.CROSSNODE_GATE_WAIT !== undefined && crossnode.env.CROSSNODE_GATE_WAIT !== '1')
     )
       fail('INVALID_CONFIG', 'A Crossnode-only stdio MCP configuration is required.');
-    const profile = 'crossnode-' + randomUUID();
+    const profile = dshHomeProfilePrefix(home) + randomUUID();
     const profiles = path.join(home, 'profiles');
     await directory(profiles);
     const profileDirectory = path.join(profiles, profile);
@@ -379,7 +403,11 @@ export async function prepareDshProfile(options: {
           (options.nativeControls
             ? 'Native tools operate on the Agent host; Crossnode tools operate on the execution node from workspace_info (which can be a different machine). When agent_cwd_is_workspace is false, this process cwd is an isolated runtime directory: always use Crossnode tools (files_list, files_search, files_read, changes_apply, commands_exec) for the project instead of searching the Agent host, and verify workspace contents with files_list/files_search rather than inferring them from user screenshots. '
             : 'Project files and commands belong to the Crossnode execution node. Use only Crossnode tools. ') +
-          (options.controlModules?.userQuestions ? 'Use ask_user_question for choices or typed answers. ' : '') +
+          (options.swarm?.unattended
+            ? 'You run unattended: do not wait for the user; report blockers or questions to your Swarm coordinator with swarm_post. '
+            : options.controlModules?.userQuestions
+              ? 'Use ask_user_question for choices or typed answers. '
+              : '') +
           contextPolicy,
       }),
       row('tools', 'dsh-tools', options.controlModules?.nativeToolExecutor ? {} : { mode: 'native' }),
@@ -448,11 +476,11 @@ export async function prepareDshProfile(options: {
 }
 
 /** Public provider failures never repeat native response bodies, URLs or account data. */
-function safeDshProviderError(code: unknown): { code: string; message: string } {
+function safeDshProviderError(code: unknown, subcode?: unknown): { code: string; message: string; subcode?: string } {
   if(code==='DSH_COMMAND_FAILED') return {code:'DSH_COMMAND_FAILED',message:'DeepSeek 原生命令未能完成，请查看执行记录；原会话上下文仍保留。'};
   return code === 'RATE_LIMIT'
     ? { code: 'RATE_LIMIT', message: '当前模型服务达到用量或速率上限。可等待额度恢复，或选择其他可用模型继续；原会话上下文仍保留。' }
-    : { code: 'NATIVE_PROVIDER_FAILED', message: '模型服务未能完成本轮回复，原会话上下文仍保留，可以重试续聊。' };
+    : { code: 'NATIVE_PROVIDER_FAILED', ...dshFailureCause(code === 'NATIVE_PROVIDER_FAILED' ? subcode : code), message: '模型服务未能完成本轮回复，原会话上下文仍保留，可以重试续聊。' };
 }
 
 export function normalizeDshEvent(message: Record<string, any>) {
@@ -481,7 +509,7 @@ export function normalizeDshEvent(message: Record<string, any>) {
       status: message.params?.status ?? 'unverified',
       native_session_id: message.params?.session_id ?? null,
       ...(message.params?.status === 'failed'
-        ? { error: safeDshProviderError(message.params?.error?.code) }
+        ? { error: safeDshProviderError(message.params?.error?.code, message.params?.error?.subcode) }
         : {}),
     };
   if (message.method === 'session.event' && message.params?.event?.type === 'assistant/message') {
@@ -532,6 +560,7 @@ export interface DshRuntimeOptions {
 }
 
 export interface DshPromptOptions {
+  onSubmissionStarted?: () => void;
   nativePlan?: boolean;
   controlIntent?: DshControlIntent;
   controlRequested?: DshControlIntent;
@@ -574,7 +603,7 @@ export interface DshRuntime {
 interface DshTurnState {
   options: DshPromptOptions;
   outputImages: OutputImageCollector;
-  progress: Array<{ receipts?: string[]; terminal?: string; error?: {code: string; message: string}; sequence?: number }>;
+  progress: Array<{ receipts?: string[]; terminal?: string; error?: ReturnType<typeof safeDshProviderError>; sequence?: number }>;
   messageId?: string;
   goalExecution?: DshGoalExecution;
   anchorEmitted?: boolean;
@@ -611,12 +640,23 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
   if (!model)
     fail('MODEL_REQUIRED', 'Select a DSH model for this task or configure its native default.');
   options.signal.throwIfAborted();
+  let controlModules: DshControlModules | undefined;
+  try {
+    controlModules = await resolveDshRuntimeControlModules(
+      options.executable,
+      options.executableArgs,
+      { signal: options.signal },
+    );
+  } catch (error) {
+    if (options.signal.aborted || options.nativeControls) throw error;
+  }
+  options.signal.throwIfAborted();
   const prepared = await prepareDshProfile({
     ...options,
     nativeConfig,
     dsh,
     dashboard: !!options.dashboard,
-    controlModules: resolveDshControlModules(options.executable, options.executableArgs),
+    controlModules,
     bootstrapModules: resolveDshProfileBootstrap(options.executable, options.executableArgs ?? []),
   });
   let processChild: ReturnType<typeof spawn>;
@@ -888,7 +928,7 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
               .then(answer => reply(turn === active && !turn.options.signal.aborted
                 ? answer : {behavior:'deny',message:'The turn ended.'},turn !== active || turn.options.signal.aborted))
               .catch(() => reply({behavior:'deny',message:'Native approval failed.'},turn !== active || turn.options.signal.aborted));
-          } else reply({behavior:'deny',message:'Native approval unavailable for this turn.'},!!turn?.options.signal.aborted);
+          } else reply({behavior:'deny',message:typeof toolName === 'string' ? formatNativeToolRedirectMessage(toolName, 'Native approval unavailable for this turn.') : 'Native approval unavailable for this turn.'},!!turn?.options.signal.aborted);
           return;
         }
       }
@@ -921,8 +961,8 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
         if (
           !message.error &&
           (waiter.method === 'session/prompt'||waiter.method === 'session/query' && message.result?.kind === 'prompt') &&
-          typeof message.result?.messageId === 'string' &&
-          active &&
+          typeof message.result?.messageId === 'string' && !!message.result.messageId &&
+          active && active.messageId === message.result.messageId && !seenMessageIds.has(message.result.messageId) &&
           !active.progress.some((entry) => entry.terminal)
         )
           emit({
@@ -1015,11 +1055,13 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
         });
         emitAnchor();
       }
-      if (active && event.type === 'turn/end') {
+      if (event.type === 'turn/end') {
         const reason = event.data?.reason?.kind;
-        if (typeof reason !== 'string') throw new Error('DSH terminal event lacks a reason.');
-        active.progress.push({ terminal: reason,
-          ...(reason === 'error' ? {error:safeDshProviderError(event.data?.reason?.error?.code)} : {}) });
+        if (active && typeof reason !== 'string') throw new Error('DSH terminal event lacks a reason.');
+        const error = reason === 'error' ? safeDshProviderError(event.data?.reason?.error?.code) : undefined;
+        if (active) active.progress.push({ terminal: reason, ...(error ? { error } : {}) });
+        // The native event is stored too. Do not leak the original provider body on that path.
+        if (error) event.data.reason = { kind: 'error', error };
       }
       if (active) trimProgress(active);
     }
@@ -1347,6 +1389,8 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
                 mimeType: image.mime_type,
               })),
             ];
+          turn.signal.throwIfAborted();
+          turn.onSubmissionStarted?.();
           const receipt = initialized?.crossnodeControls?.query === true
             ? await query(contentBlocks) : await rpc('session/prompt',{sessionId,contentBlocks});
           if(receipt?.kind==='command') {

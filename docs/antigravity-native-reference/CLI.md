@@ -1,5 +1,7 @@
 # Antigravity CLI 接口档案
 
+2026-12-12 补录。agy 1.5.27 通告 `sessionCapabilities.resume`，隔离空会话的 `session/resume({sessionId,cwd,mcpServers})` 返回原会话 ID。常规续接优先该方法，禁止因超时或身份不符改为再次加载。详见[验证边界](../AGENT_STARTUP_ROUNDS_1_2.md)。
+
 2026-11-11 补充：独立 Windows CLI 1.5.4 的 ACP 已进行真实模型隔离验收，认证/恢复/原生 edit 审批/停止/图片识别通过；MCP 审批回调和客户端工具图片载荷未通过。见 [验收报告](../ANTIGRAVITY_ACP_ACCEPTANCE_20261111.md)。本机原安装 1.3.2 与下面的帮助采集证据不因此改写。
 
 快照：2026-11-10。CLI 命令名 `agy`。本机 Windows `agy.exe` 1.3.2 收集版本/帮助输出，并记录子命令把 `--help` 当位置参数的探测异常；官网为滚动文档，包含 1.3.5 / 1.4.4 等更新边界，两者不能混成一个版本保证。未登录、未调用模型、未运行服务器验收。
@@ -170,6 +172,8 @@
 `--process-per-session` 为编辑器配置 HTTP MCP 时所需；`--ide-mcp-port` 依赖 PATH 中的 `nc`。模型与 thinking pickers 由服务端暴露；第三方模型有明确客户端名单，不保证自建 Crossnode 客户端自动获得同样目录。不得伪装成受支持编辑器以扩大模型权限。
 
 认证方法 ID：`oauth-personal`,`oauth-business`,`gemini-api-key`,`agent-platform`,`terminal-login`；无缓存认证可返回 `Authentication required`，code `-32000`。终端登录只对声明相应能力的客户端提供。取消会结束打开的工具调用并放弃待处理审批；必须实测 tool result/最终状态，不能把请求发出当取消已完成。
+
+2026-12-13 补录。[ACP 会话配置规范](https://agentclientprotocol.com/protocol/v1/session-config-options) 允许 `select` 的选项按 `group` 分组。切换时用 `session/set_config_option` 提交实际的 `sessionId`、`configId` 和叶子选项的 `value`，以返回的配置选项更新本地状态。仅通告模式选择器的 agy 路径已经模拟 ACP 验证，真实新版 CLI 未实测。
 
 ## 7. 会话、分支和中断待验项
 

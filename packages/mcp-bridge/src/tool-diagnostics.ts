@@ -1,8 +1,11 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { z } from 'zod';
+import { extensionToolPrefix } from './extension-tool-catalog.ts';
 
 export const ANTIGRAVITY_MCP_ALWAYS_LOAD_ENV = 'CROSSNODE_MCP_ANTIGRAVITY_ALWAYS_LOAD';
 export const ANTIGRAVITY_ALWAYS_LOAD_META_KEY = 'antigravity/alwaysLoad';
+export const ANTIGRAVITY_MAX_EAGER_EXTENSION_TOOLS = 16;
+export const ANTIGRAVITY_MAX_EAGER_EXTENSION_SCHEMA_BYTES = 16 * 1024;
 
 const MAX_ISSUES = 8;
 const MAX_MESSAGE_CHARS = 800;
@@ -44,6 +47,15 @@ export function shouldDecorateAntigravityAlwaysLoad(env: NodeJS.ProcessEnv = pro
  * - Never mutates original definitions or `inputSchema`.
  * - Never forwards untrusted third-party `_meta` fields.
  * - Leaves tools byte-identical for non-Antigravity clients.
+ * - Always prioritizes Crossnode built-in tools for `antigravity/alwaysLoad`.
+ * - When third-party `ext_*` aliases exceed the safe eager budget (>16 tools or
+ *   >16 KB), omit the flat `ext_*` wrappers from Antigravity's `tools/list` so
+ *   both eager-by-default (`agy <= 1.5.25`) and lazy-by-default (`agy >= 1.5.27`)
+ *   clients never overflow the ~57 KB eager schema ceiling and evict core built-in
+ *   tools (`files_read`, `files_search`, `changes_apply`, `commands_exec`,
+ *   `browser_open`, `browser_action`). Third-party MCP tools remain fully
+ *   discoverable and callable via the always-loaded `extensions_list` + `mcp_call`
+ *   built-in tools.
  */
 export function decorateToolsForClient(
   tools: readonly Tool[],
@@ -52,12 +64,53 @@ export function decorateToolsForClient(
   if (!options.antigravityAlwaysLoad) {
     return tools.map((tool) => tool);
   }
-  return tools.map((tool) => ({
-    ...tool,
-    _meta: {
-      [ANTIGRAVITY_ALWAYS_LOAD_META_KEY]: true,
-    },
-  }));
+  let extCount = 0;
+  let extBytes = 0;
+  for (const tool of tools) {
+    if (!tool.name.startsWith(extensionToolPrefix)) continue;
+    extCount += 1;
+    if (
+      extCount <= ANTIGRAVITY_MAX_EAGER_EXTENSION_TOOLS &&
+      extBytes <= ANTIGRAVITY_MAX_EAGER_EXTENSION_SCHEMA_BYTES
+    ) {
+      extBytes += Buffer.byteLength(
+        JSON.stringify({
+          name: tool.name,
+          description: tool.description ?? '',
+          inputSchema: tool.inputSchema,
+        }),
+        'utf8',
+      );
+    }
+  }
+  const includeFlatExtensions =
+    extCount <= ANTIGRAVITY_MAX_EAGER_EXTENSION_TOOLS &&
+    extBytes <= ANTIGRAVITY_MAX_EAGER_EXTENSION_SCHEMA_BYTES;
+
+  const decorated: Tool[] = [];
+  for (const tool of tools) {
+    const { _meta: _ignoredMeta, ...rest } = tool;
+    const isExtension = tool.name.startsWith(extensionToolPrefix);
+    if (isExtension && !includeFlatExtensions) {
+      continue;
+    }
+    const nextTool: Tool =
+      !includeFlatExtensions && rest.name === 'mcp_call'
+        ? {
+            ...rest,
+            description:
+              (rest.description ?? '') +
+              ' Large third-party MCP extension catalogs are omitted as flat ext_* aliases to preserve core tool budget; call extensions_list first to inspect authorized extension_id, tool names, and input schemas, then invoke them with mcp_call.',
+          }
+        : rest;
+    decorated.push({
+      ...nextTool,
+      _meta: {
+        [ANTIGRAVITY_ALWAYS_LOAD_META_KEY]: true,
+      },
+    });
+  }
+  return decorated;
 }
 
 export interface SanitizedValidationIssue {

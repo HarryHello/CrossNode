@@ -13,7 +13,7 @@ import os from 'node:os';
 import { randomBytes, createHash } from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { openSqliteDatabase } from '../../platform/src/sqlite.ts';
+import { enableIdleCompaction, openSqliteDatabase } from '../../platform/src/sqlite.ts';
 import { readRemoteBundleBytes } from '../../platform/src/protected-runtime.ts';
 import { buildBackendCapabilities } from './backend-capabilities.ts';
 import { dispatchManagementProcedure } from './backend-dispatch.ts';
@@ -63,7 +63,10 @@ import {
   unauthenticatedAntigravityAccount,
 } from '../../agent-host/src/antigravity-account.ts';
 import { minimaxDataDirectory } from '../../agent-host/src/minimax-account.ts';
+import { zcodeDataDirectory } from '../../agent-host/src/zcode-account.ts';
+import { grokHomeDirectory } from '../../agent-host/src/grok-account.ts';
 import { readMinimaxSessionTitle } from '../../agent-host/src/minimax-runtime.ts';
+import { readGrokSessionTitle } from '../../agent-host/src/grok-runtime.ts';
 import { ModelCatalogRefreshLoop } from './model-catalog-refresh.ts';
 import { loadAgent } from './agent-loading.ts';
 import { SwarmStore } from '../../swarm/src/index.ts';
@@ -73,6 +76,14 @@ const DEFAULT_PROJECT_COMMAND_SLOTS = 6;
 import { refreshDshAgentConfiguration } from './agent-configuration-refresh.ts';
 import { selectLocalFile } from './file-picker.ts';
 import { InferenceOptionsStore } from '../../agent-host/src/inference-options.ts';
+import {
+  PROVIDER_DEFAULT_CORE_MCP_TOKENS,
+  estimateTokensForText,
+  type ContextBreakdownHints,
+  type ContextBreakdownHintsQuery,
+  type ContextBreakdownMemoryItem,
+  type ContextBreakdownToolItem,
+} from './context-breakdown.ts';
 import { AgentConnectionTests } from './agent-connection-tests.ts';
 import { Sessions } from './sessions.ts';
 import { NativeSubagents } from './native-subagents.ts';
@@ -92,6 +103,7 @@ import type { Conversation } from './conversations.ts';
 import { Trash } from './trash.ts';
 import { ConversationGoals } from './conversation-goals.ts';
 import { localDshCommandSupport } from './dsh-command-support.ts';
+import { CodexNetwork } from './codex-network.ts';
 import { AgentProfiles } from './agent-profiles.ts';
 import {
   previewAgentProfile,
@@ -141,7 +153,7 @@ import { ProjectionStore, type ThreadCheckoutSummary } from './projection-store.
 import { HistorySearch, type HistorySourceKind } from './history-search.ts';
 import { MemoryStore, type MemoryEntryRecord, type MemoryScopeKind } from './memory-store.ts';
 import { CheckoutStatusCache, PRIMARY_CHECKOUT_ID } from './checkout-status-cache.ts';
-import { resolveRemoteProviderExecutable } from './provider-capabilities.ts';
+import { providerCapabilitiesFor, resolveRemoteProviderExecutable } from './provider-capabilities.ts';
 import { eventState } from '../../p0-host/src/event-cursor.ts';
 import { CharacterAssets } from './character-assets.ts';
 import { CharacterAnimations } from './character-animations.ts';
@@ -419,6 +431,7 @@ export class Backend {
   conversationSideQuestions: ConversationSideQuestions;
   conversationFeedback: ConversationFeedback;
   agentProfiles: AgentProfiles;
+  codexNetwork: CodexNetwork;
   agentDiscovery: AgentDiscoveryService;
   agentTests: AgentConnectionTests;
   extensionRegistry: ExtensionRegistry;
@@ -445,10 +458,18 @@ export class Backend {
   terminalPreviews: TerminalPreviews;
   backups: Backups;
   updates: UpdateCoordinator;
+  private readonly stopCompaction: () => Promise<void>;
   private updateRpcCount = 0;
   private updateToolCount = 0;
   private updateServiceLock?: HostLock;
   private queue = Promise.resolve();
+  private readonly sendLanes = new Map<string, Promise<void>>();
+  // One generation per busy conversation. Stop invalidates queued and checking
+  // requests, including a second send already waiting on the first one.
+  private readonly sendGenerations = new Map<string, symbol>();
+  cancelUnpublishedSends(id: string) { this.sendGenerations.delete(id); }
+  private admission = Promise.resolve();
+  private readonly dshReads = new Map<string, ReturnType<typeof loadAgent>>();
   private reads = new Set<Promise<unknown>>();
   private opening = new Map<string, Promise<Host>>();
   closing = false;
@@ -461,6 +482,59 @@ export class Backend {
       .prepare('SELECT sidecar_of FROM conversations WHERE id=?')
       .get(conversationId);
     return row != null && row.sidecar_of != null;
+  }
+  private buildContextBreakdownHints(input: ContextBreakdownHintsQuery): ContextBreakdownHints {
+    const mcpTools: ContextBreakdownToolItem[] = [
+      {
+        server: 'crossnode',
+        name: 'core_tools',
+        tokens: PROVIDER_DEFAULT_CORE_MCP_TOKENS[input.provider],
+      },
+    ];
+    let skillsTotal = 0;
+    let skillsTokens = 0;
+    try {
+      const snapshot = input.sessionId ? this.extensions.sessionSnapshot(input.sessionId) : null;
+      const extensions = snapshot?.extensions ?? [];
+      for (const record of extensions) {
+        if (record.definition.kind === 'skill') {
+          skillsTotal++;
+          const desc = `${record.definition.metadata.name} ${record.definition.metadata.description ?? ''}`;
+          skillsTokens += Math.max(40, estimateTokensForText(desc));
+        } else if (record.definition.kind === 'mcp') {
+          mcpTools.push({
+            server: record.definition.name,
+            name: record.definition.id,
+            tokens: 450,
+            deferred: true,
+          });
+        }
+      }
+    } catch {
+      /* Extension metadata is advisory only. */
+    }
+    const memoryFiles: ContextBreakdownMemoryItem[] = [];
+    try {
+      if (this.preferences.get().memory_enabled) {
+        const memoryText = this.memoryStore.buildPromptContext({
+          project_id: input.projectId,
+          agent_profile_id: input.agentProfileId ?? undefined,
+        });
+        if (memoryText) {
+          memoryFiles.push({
+            path: 'Crossnode Memory',
+            tokens: estimateTokensForText(memoryText),
+          });
+        }
+      }
+    } catch {
+      /* Memory metadata is advisory only. */
+    }
+    return {
+      mcp_tools: mcpTools,
+      ...(skillsTotal > 0 ? { skills: { total: skillsTotal, included: skillsTotal, tokens: skillsTokens } } : {}),
+      ...(memoryFiles.length > 0 ? { memory_files: memoryFiles } : {}),
+    };
   }
   private reconcileSettledDurableRuntimes(nodeId:string){
     if(this.closing||nodeId==='local'||this.settledRetirements.has(nodeId))return;
@@ -612,18 +686,54 @@ export class Backend {
         .run('runtime.claude_prewarm', JSON.stringify(payload), new Date().toISOString());
     } catch { /* Optional diagnostics must not change execution or shutdown. */ }
   }
+  // Order selections before opening a project. A slow open must not claim a newer tab's node slot.
+  private readonly pendingPrewarmOpens = new Map<string, { conversationId: string }>();
   async prepareFreshClaudeConversation(conversation: Conversation, trigger: 'created' | 'selected' | 'updated' = 'created') {
     const skipped = (reason: string) => this.recordClaudePrewarm({ conversation_id: conversation.id,
       stage: 'selection', trigger, reason });
-    const eligible = (value: Conversation) => !this.closing && !value.turn_count && !value.last_session_id &&
-      !value.active_session_id && !value.archived && !value.deleted && !value.forked && !value.native_fork_pending;
+    const isFresh = !conversation.turn_count && !conversation.last_session_id;
+    const mode: 'fresh' | 'resume' = isFresh ? 'fresh' : 'resume';
+    const eligible = (value: Conversation) => !this.closing &&
+      !value.active_session_id && !value.archived && !value.deleted && !value.forked && !value.native_fork_pending &&
+      (isFresh ? (!value.turn_count && !value.last_session_id) : (value.turn_count > 0 || !!value.last_session_id));
     if (!eligible(conversation)) { skipped('not_empty_or_unavailable'); return; }
-    if (!conversation.settings.native_controls) { skipped('native_controls_missing'); return; }
     const profile = this.agentProfiles.get(conversation.agent_profile_id);
-    if (profile.provider !== 'claude' || profile.node_id === 'local' || profile.archived_at ||
-        !this.nodes.live.has(profile.node_id)) {
-      skipped(profile.provider !== 'claude' ? 'not_claude' : profile.node_id === 'local' ? 'local_node' :
-        profile.archived_at ? 'profile_archived' : 'node_disconnected');
+    const caps = providerCapabilitiesFor(profile.provider);
+    if (profile.archived_at) { skipped('profile_archived'); return; }
+    if (profile.provider==='codex' && profile.node_id!=='local' && trigger!=='updated' && this.nodes.live.has(profile.node_id))
+      this.codexNetwork?.remote?.selectedProfile(profile.id);
+    if (trigger === 'selected') {
+      this.pendingPrewarmOpens.delete(profile.node_id);
+      this.sessions.conversationRuntimes.noteResidentSelection?.(conversation.id);
+    }
+    if (mode === 'resume' && this.sessions.conversationRuntimes.hasAliveResident?.(conversation.id)) {
+      skipped('resident_alive');
+      return;
+    }
+    const remoteHistory = mode === 'resume' && profile.node_id !== 'local' && profile.provider !== 'dsh' &&
+      conversation.last_session_id && this.nodes.live.has(profile.node_id);
+    if (remoteHistory && trigger === 'selected') {
+      // Prepare node components in parallel, even when the provider (e.g. Claude)
+      // does not have a safe native history prewarm API.
+      this.prewarmRuntime(profile.node_id);
+      if (!caps?.resume_prewarm) {
+        await this.sessions.prepareHistoryDirectory(conversation.id,conversation.project_id,profile.node_id,conversation.last_session_id!);
+        skipped('resume_prewarm_unsupported');
+        return;
+      }
+    }
+    if (!(mode === 'resume' ? caps?.resume_prewarm : caps?.fresh_prewarm)) {
+      skipped(mode === 'resume' ? 'resume_prewarm_unsupported' : 'fresh_prewarm_unsupported');
+      return;
+    }
+    const claudeHistory = mode==='resume' && profile.provider==='claude';
+    if (claudeHistory && (!remoteHistory || trigger!=='selected')) { skipped('history_not_selected'); return; }
+    if (profile.provider === 'claude' && !claudeHistory && !conversation.settings.native_controls) {
+      skipped('native_controls_missing');
+      return;
+    }
+    if (profile.node_id !== 'local' && !this.nodes.live.has(profile.node_id)) {
+      skipped('node_disconnected');
       return;
     }
     const inference = conversation.runtime_options;
@@ -632,30 +742,70 @@ export class Backend {
       ...(inference.model === undefined ? {} : { model: inference.model ?? undefined }),
       ...(inference.reasoning_effort === undefined ? {} : { reasoning_effort: inference.reasoning_effort ?? undefined }),
       ...(inference.model_provider === undefined ? {} : { model_provider: inference.model_provider ?? undefined }),
+      ...(inference.subagent_policy === undefined ? {} : { subagent_policy: inference.subagent_policy ?? undefined }),
     });
     const snapshot = previewAgentProfile({ ...effective, revision, created_at, updated_at, archived_at }, this.nodes);
+    const selection = {conversationId:conversation.id};
+    this.pendingPrewarmOpens.set(profile.node_id, selection);
     await (async () => {
+      if (remoteHistory && !(await this.sessions.prepareHistoryDirectory(
+          conversation.id,conversation.project_id,profile.node_id,conversation.last_session_id!))) {
+        skipped('saved_runtime_retained'); return;
+      }
+      if (this.pendingPrewarmOpens.get(profile.node_id) !== selection) { skipped('selection_changed'); return; }
+      const history = claudeHistory ? this.sessions.claudeHistoryTarget(
+        conversation.id,conversation.project_id,snapshot,conversation.last_session_id!) : undefined;
+      if (claudeHistory && !history) { skipped('history_not_confirmed'); return; }
       const host = await this.open(conversation.project_id);
+      if (this.pendingPrewarmOpens.get(profile.node_id) !== selection) { skipped('selection_changed'); return; }
+      const checkoutId = conversation.checkout_id ?? PRIMARY_CHECKOUT_ID;
+      const checkout = host.checkouts?.getOptional(checkoutId);
+      if (checkoutId !== PRIMARY_CHECKOUT_ID && checkout?.status !== 'ready' && checkout?.status !== 'ready_degraded') {
+        skipped('checkout_unavailable'); return;
+      }
+      let codexThread: 'new' | {source:string;native:string;directory:string} | undefined;
+      if (profile.provider==='codex' && !snapshot.runtime?.swarm && !this.isSidecarConversationId?.(conversation.id) &&
+          (conversation.settings.work_mode??'default')==='default') {
+        if (isFresh) codexThread='new';
+        else if (conversation.last_session_id && this.conversations.activePathLastTurnId?.(conversation.id)===conversation.last_session_id) {
+          try { codexThread=this.sessions.codexStandbyTarget(conversation.id,conversation.project_id,snapshot,conversation.last_session_id); }
+          catch { /* An unverified history can still use process-only prewarming. */ }
+        }
+      }
       const runtimeOptions = canonical(conversation.runtime_options);
-      const nativeControls = canonical(conversation.settings.native_controls);
+      const nativeControls = canonical(conversation.settings.native_controls ?? null);
       const valid = () => {
-        if (host.closed || !this.nodes.live.has(profile.node_id)) return false;
+        if (host.closed || (profile.node_id !== 'local' && !this.nodes.live.has(profile.node_id))) return false;
+        if (mode === 'resume' && this.sessions.conversationRuntimes.hasAliveResident?.(conversation.id)) return false;
         const current = this.conversations.get(conversation.id);
-        return eligible(current) &&
+        return eligible(current) && current.last_session_id === conversation.last_session_id && (current.checkout_id ?? PRIMARY_CHECKOUT_ID) === checkoutId &&
+          (!checkout || host.checkouts.getOptional(checkoutId)?.generation === checkout.generation) &&
+          (!codexThread || (current.settings.work_mode??'default')==='default') &&
           canonical(current.runtime_options) === runtimeOptions &&
-          canonical(current.settings.native_controls) === nativeControls &&
+          canonical(current.settings.native_controls ?? null) === nativeControls &&
           current.agent_profile_id === profile.id && this.agentProfiles.get(profile.id).revision === profile.revision;
       };
       this.recordClaudePrewarm({ conversation_id: conversation.id, node_id: profile.node_id,
         stage: 'selection', trigger, reason: 'eligible' });
-      await this.sessions.conversationRuntimes.prepareFreshConversation({ conversationId: conversation.id,
-        host, profile: snapshot, nativeControls: conversation.settings.native_controls!, valid });
+      await this.sessions.conversationRuntimes.prepareFreshConversation({
+        conversationId: conversation.id,
+        host,
+        profile: snapshot,
+        history, codexThread,
+        ...(conversation.settings.native_controls ? { nativeControls: conversation.settings.native_controls } : {}),
+        mode,
+        ...(checkout ? { checkout: { id: checkoutId, generation: checkout.generation,
+          code_root: checkout.code_root, root_fs_id: checkout.root_fs_id } } : {}),
+        valid,
+      });
     })().catch(error => {
       if (!this.closing) try {
         this.db.prepare('INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)')
           .run('runtime.claude_prewarm_failed', JSON.stringify({conversation_id:conversation.id,
             node_id:profile.node_id,code:publicError(error).code}), new Date().toISOString());
       } catch { /* Optional preparation cannot fail the create request. */ }
+    }).finally(() => {
+      if (this.pendingPrewarmOpens.get(profile.node_id) === selection) this.pendingPrewarmOpens.delete(profile.node_id);
     });
   }
   private closeTask?: Promise<void>;
@@ -898,6 +1048,12 @@ export class Backend {
           .map((row) => this.config(String(row.id)).workspace.root),
     });
     this.sessions = new Sessions(this.db, this.nodes, this.agentProfiles);
+    this.codexNetwork = new CodexNetwork(this.agentProfiles,{nodes:this.nodes});
+    this.sessions.conversationRuntimes.codexRoute = profile => this.codexNetwork.route(profile);
+    this.sessions.conversationRuntimes.onCodexFallback = (id,node,binding,revision) => {
+      if (node==='local') {this.codexNetwork.fallback(id);return false;}
+      return !!binding && this.codexNetwork.remote?.fallback(id,node,binding,revision)===true;
+    };
     this.sessions.conversationRuntimes.nodeMemoryBytes = (nodeId) => this.nodeTelemetry.memoryBytes(nodeId);
     this.sessions.conversationRuntimes.isSidecarConversation = (conversationId) =>
       this.isSidecarConversationId(conversationId);
@@ -918,7 +1074,16 @@ export class Backend {
       this.durableObservers.get(record.session_id)?.abort();
       this.reconcilePendingDurableTurns(record.node_id);
     };
-    this.nodes.onConnect = (nodeId) => {this.sessions.scheduler.resetNode(nodeId,this.nodes.connectionGeneration(nodeId));this.prewarmRuntime(nodeId);this.reconcilePendingCompacts(nodeId);this.reconcilePendingDurableTurns(nodeId);this.reconcileSettledDurableRuntimes(nodeId);this.catalogRefresh?.notify();this.accountRefresh?.notify();};
+    this.nodes.onConnect = (nodeId) => {
+      this.sessions.scheduler.resetNode(nodeId,this.nodes.connectionGeneration(nodeId));
+      this.prewarmRuntime(nodeId);
+      this.reconcilePendingCompacts(nodeId);
+      this.reconcilePendingDurableTurns(nodeId);
+      this.reconcileSettledDurableRuntimes(nodeId);
+      this.catalogRefresh?.notify(); this.accountRefresh?.notify();
+      // Initial startup, manual connect and automatic reconnect share this boundary.
+      this.nodes.onTransportEvent?.({kind:'runtime_connected', node_id:nodeId});
+    };
     queueMicrotask(()=>{
       if(!this.closing){
         for(const nodeId of new Set(this.sessions.pendingCompactJobs().map(job=>job.node_id)))this.reconcilePendingCompacts(nodeId);
@@ -978,6 +1143,7 @@ export class Backend {
     const nodeDisconnect = this.nodes.onDisconnect;
     this.nodes.onDisconnect = (nodeId) => {
       nodeDisconnect(nodeId);
+      this.codexNetwork.remote?.disconnected(nodeId);
       this.sessions.conversationRuntimes.onNodeDisconnected(nodeId);
       this.sessions.scheduler.resetNode(nodeId, this.nodes.connectionGeneration(nodeId));
       this.agentTests.cancelNode(nodeId);
@@ -1000,7 +1166,7 @@ export class Backend {
     this.extensions.onElicitation = async (grant,request,signal) => {
       const projectHost = this.requireOpen(grant.workspace_id);
       const session = this.db.prepare('SELECT provider,node_id FROM agent_sessions WHERE id=? AND project_id=? AND grant_id=?').get(grant.session_id,grant.workspace_id,grant.id);
-      if (!session || session.provider === 'antigravity' || session.provider === 'minimax') return {action:'cancel'};
+      if (!session || session.provider === 'antigravity' || session.provider === 'minimax' || session.provider === 'zcode' || session.provider === 'grok') return {action:'cancel'};
       const parent = projectHost.store.lookup(grant.id,request.parent_key);
       if (!parent || parent.tool !== 'mcp_call' || !['accepted','running'].includes(parent.status)) return {action:'cancel'};
       const intent = projectHost.store.operationRequest(parent.id) as {extension_id?:string;tool?:string};
@@ -1079,6 +1245,7 @@ export class Backend {
     });
     this.swarmStore = new SwarmStore(this.db);
     this.swarmService = new SwarmService(this.db, this.swarmStore, {
+      refreshDshConfiguration: (profileId) => this.refreshOwnerDshConfiguration(profileId),
       host: (projectId) => this.requireOpen(projectId),
       profiles: this.agentProfiles,
       sessions: this.sessions,
@@ -1140,7 +1307,9 @@ export class Backend {
           provider === 'codex' ||
           provider === 'claude' ||
           provider === 'antigravity' ||
-          provider === 'minimax'
+          provider === 'minimax' ||
+          provider === 'zcode' ||
+          provider === 'grok'
             ? provider
             : 'claude';
         validateSessionAttachments(infos, imageLimitsForProvider(normalizedProvider));
@@ -1188,6 +1357,13 @@ export class Backend {
             next.model = options.model;
           } else {
             delete next.model;
+          }
+          if (options.model_provider !== undefined) {
+            if (options.model_provider !== null) {
+              next.model_provider = options.model_provider;
+            } else {
+              delete next.model_provider;
+            }
           }
           if (options.reasoning_effort !== null) {
             next.reasoning_effort = options.reasoning_effort;
@@ -1526,6 +1702,28 @@ export class Backend {
       !this.updates.gated &&
       !this.conversationPermissionChanges.has(id) &&
       !this.conversationForksInFlight.has(id);
+    this.conversations.routeInterjectionSend = async (input, queueId) => {
+      const openSwarm = this.swarmService.findOpenSwarmForConversation(input.conversation_id);
+      if (!openSwarm) return false;
+      const convRow = this.db
+        .prepare('SELECT id, deleted_at, archived_at FROM conversations WHERE id=?')
+        .get(input.conversation_id) as
+        | { id?: unknown; deleted_at?: unknown; archived_at?: unknown }
+        | undefined;
+      if (!convRow) fail('NOT_FOUND', 'Conversation not found.');
+      if (convRow.deleted_at) fail('CONVERSATION_DELETED', '此会话已删除。');
+      if (convRow.archived_at) fail('CONVERSATION_ARCHIVED', '此会话已归档，请取消归档后继续。');
+      await this.swarmService.ownerInvoke('swarm.send', {
+        swarm_id: openSwarm.id,
+        text: input.text,
+        attachments: input.attachments,
+        from_main_chat: true,
+        preferred_session_id: input.id,
+        await_dispatch: true,
+        idempotency_key: 'main_interject_' + queueId,
+      });
+      return true;
+    };
     this.conversations.interjections.onChange = (event) => {
       if (!this.closing)
         this.db
@@ -1566,6 +1764,9 @@ export class Backend {
       teamConversation: (id) => this.teamConversations.get(id),
       profile: (id) => this.agentProfiles.get(id),
       initialContext: (id) => this.sessions.conversationRuntimes.initialConversationContext(id),
+      contextBreakdownHints: (hintInput) => this.buildContextBreakdownHints(hintInput),
+      swarmMemberTelemetry: (query) =>
+        this.swarmService.resolveMemberTelemetryTarget(query.projectId, query.swarmId, query.memberName),
     });
     if (options.allowQuotaReads !== false)
       this.dashboardQuotas = new DashboardQuotas(
@@ -1647,6 +1848,7 @@ export class Backend {
     this.sessions.onEvent = (id, kind, payload) => {
       if (
         kind === 'reasoning.delta' ||
+        kind === 'stream.event' ||
         kind === 'message.delta' ||
         kind === 'tool.requested' ||
         kind === 'host.tool_result' ||
@@ -1825,6 +2027,17 @@ export class Backend {
       // check; a missing task socket must not suppress it until the first chat.
       refresh: profile => readAgentModels({ profile, refresh: true }, this.nodes),
     });
+    this.codexNetwork.onRouteChange = id => {
+      this.sessions.conversationRuntimes.clearCodexRetention(id);
+      const key = this.sessions.conversationRuntimes.unclaimedCodexPreparation(id);
+      if (this.closing) return;
+      const opening = this.pendingPrewarmOpens.get(this.agentProfiles.get(id).node_id);
+      if (key && !this.closing && (!opening || opening.conversationId === key)) {
+        try { void this.prepareFreshClaudeConversation(this.conversations.get(key), 'updated').catch(()=>{}); }
+        catch { /* The conversation may have been removed during the check. */ }
+      }
+    };
+    this.codexNetwork.start();
     this.catalogRefresh.start();
     this.accountRefresh = new ModelCatalogRefreshLoop({
       // Inspect only local expiry each minute; cloud reads remain five hours
@@ -1832,7 +2045,7 @@ export class Backend {
       startupDelayMs: 8_000,
       intervalMs:60_000,
       profiles: () => this.agentProfiles.list().filter(profile=>
-        ['claude','codex','antigravity','minimax'].includes(profile.provider)),
+        ['claude','codex','antigravity','minimax','zcode','grok'].includes(profile.provider)),
       identity: async profile=>{const key=agentAccountScope(profile,this.nodes);return key+':'+this.agentAccounts.revision(key);},
       eligible: async profile=>{
         if(this.closing||this.updates.gated)return false;
@@ -1864,6 +2077,11 @@ export class Backend {
       this.streamPruneTimer.unref();
     };
     scheduleStreamPrune(10_000);
+    this.stopCompaction = enableIdleCompaction(this.db, () =>
+      !this.closing && !this.updates.gated && !this.updateRpcCount && !this.updateToolCount &&
+      !this.sessions.live.size && !this.opening.size &&
+      [...this.hosts.values()].every(project => !project.busy && !project.maintenance && !project.commands.running.size),
+    );
   }
   private isAntigravityAuthBlocked(profile: Pick<AgentProfile, 'provider' | 'node_id' | 'executable' | 'executable_args' | 'environment_keys' | 'native_config'>): boolean {
     if (profile.provider !== 'antigravity') return false;
@@ -1955,7 +2173,7 @@ export class Backend {
   accountChanged(scope:string,profileIds?:string[]) {
     if(this.closing||!this.agentProfiles)return;
     const profiles=this.agentProfiles.list().filter(profile=>{
-      try{return ['claude','codex','antigravity','minimax'].includes(profile.provider)&&agentAccountScope(profile,this.nodes)===scope;}catch{return false;}
+      try{return ['claude','codex','antigravity','minimax','zcode','grok'].includes(profile.provider)&&agentAccountScope(profile,this.nodes)===scope;}catch{return false;}
     });
     this.db.prepare('INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)')
       .run('agent_account.updated',JSON.stringify({scope_key:scope,node_id:profiles[0]?.node_id??null,
@@ -1968,7 +2186,7 @@ export class Backend {
   }
   refreshAccount(profile:AgentProfileRecord,force:boolean) {
     const key=agentAccountScope(profile,this.nodes);
-    const provider = profile.provider==='codex'?'codex':profile.provider==='antigravity'?'antigravity':profile.provider==='minimax'?'minimax':'claude';
+    const provider = profile.provider==='codex'?'codex':profile.provider==='antigravity'?'antigravity':profile.provider==='minimax'?'minimax':profile.provider==='zcode'?'zcode':profile.provider==='grok'?'grok':'claude';
     const credentialStamp = profile.node_id==='local' ? () => localAccountCredentialStamp(profile) : undefined;
     return this.agentAccounts.read(profile.id,key,()=>agentAccountScope(this.agentProfiles.get(profile.id),this.nodes),
       async()=>{
@@ -2056,6 +2274,7 @@ export class Backend {
     return blockers;
   }
   async invoke(input: unknown): Promise<unknown> {
+    const receivedAt = performance.now();
     await this.initialize();
     if (this.closing) {
       const error = new CrossnodeError('BUSY', 'Coordinator is shutting down.');
@@ -2077,6 +2296,7 @@ export class Backend {
       request.method === 'conversations.usage_limit_continue.get' ||
       request.method.startsWith('task_browsers.') ||
       request.method.startsWith('terminals.') ||
+      request.method === 'conversations.prepare' ||
       request.method === 'conversations.delete' ||
       request.method === 'conversations.update' ||
       /^conversations\.changes_(summary|detail)$/.test(request.method) ||
@@ -2091,8 +2311,10 @@ export class Backend {
         'system.capabilities',
         'projections.thread_shells',
         'projections.unread_summary',
+        'conversations.unread_counts',
         'system.preferences.get',
         'system.preferences.set',
+        'system.fonts.list',
         'nodes.pool.get',
         'scheduler.status',
         'agent_profiles.list',
@@ -2109,6 +2331,8 @@ export class Backend {
         'agent_profiles.controls',
         'agent_profiles.load',
         'system.select_file',
+        'agent_profiles.codex_network.get',
+        'agent_profiles.codex_network.check',
         'agent_profiles.test.get',
         'agent_profiles.test.cancel',
         'nodes.credentials.status',
@@ -2159,6 +2383,9 @@ export class Backend {
         'conversations.interjection.get',
         'conversations.interjection.cancel',
         'conversations.interjection.resume',
+        'conversations.interjection.pause',
+        'conversations.interjection.edit',
+        'conversations.interjection.send_now',
         'grants.revoke',
         'extensions.update',
         'extensions.archive',
@@ -2251,6 +2478,7 @@ export class Backend {
         'browsers.list',
         'browsers.events',
         'services.list',
+        'swarm.member_sessions',
       ].includes(request.method) ||
       (request.method === 'tools.invoke' &&
         ['commands_output', 'commands_status', 'changes_get', 'operations_get'].includes(
@@ -2261,6 +2489,7 @@ export class Backend {
       resolve = a;
       reject = b;
     });
+    let sendGeneration: symbol | undefined;
     const run = async () => {
       let ownsRequest = false;
       let dispatched = false;
@@ -2276,7 +2505,7 @@ export class Backend {
           (request.method.startsWith('squads.') &&
             !/\.(get|list|history|contributions|taxonomy|detail|resolve_team)$/.test(request.method)) ||
           (request.method.startsWith('swarm.') &&
-            !/\.(snapshot|list|board_read|inspect_evidence|land_plan)$/.test(request.method)) ||
+            !/\.(snapshot|list|board_read|inspect_evidence|land_plan|member_sessions)$/.test(request.method)) ||
           (request.method.startsWith('memory.') &&
             !/\.(list|get|revisions)$/.test(request.method)) ||
           [
@@ -2291,6 +2520,7 @@ export class Backend {
             'terminals.preview',
             'agent_profiles.update',
             'agent_profiles.permission_default.set',
+            'agent_profiles.codex_network.set',
             'agent_profiles.archive',
             'agent_profiles.delete',
             'sessions.options.set',
@@ -2318,6 +2548,9 @@ export class Backend {
             'conversations.interject',
             'conversations.interjection.cancel',
             'conversations.interjection.resume',
+            'conversations.interjection.pause',
+            'conversations.interjection.edit',
+            'conversations.interjection.send_now',
             'conversations.usage_limit_continue.cancel',
             'teams.member_options.set',
             'appearances.set',
@@ -2436,7 +2669,37 @@ export class Backend {
             canonical({ ...nodeSchema.parse({ id: node_id, ...fields }), name: '' });
         }
         dispatched = true;
-        const data = await this.dispatch(request.method, params, request.request_id);
+        const started = performance.now();
+        const data = request.method === 'conversations.send'
+          ? await dispatchManagementProcedure(this, request.method, params, request.request_id, work => {
+              const ready = performance.now();
+              const assertCurrent = () => {
+                if (this.sendGenerations.get(params.conversation_id) === sendGeneration) return;
+                // A cancellation cannot undo an already recorded request.
+                if (this.db.prepare('SELECT 1 FROM conversation_turns WHERE id=? OR (conversation_id=? AND key=?)')
+                    .get(params.id,params.conversation_id,params.idempotency_key)) return;
+                const swarm = this.swarmService.findOpenSwarmForConversation(params.conversation_id);
+                if (swarm && this.swarmStore.lookupIntent(swarm.id,'__owner__','main_send_'+params.idempotency_key)) return;
+                const error = new CrossnodeError('CANCELLED','The message was cancelled before submission.');
+                markRequestRejected(error);
+                throw error;
+              };
+              // Only the independent checks overlap. Commit worktrees, grants, history
+              // and swarm deliveries in order, with a fresh check at admission.
+              const committed = this.admission.then(async () => {
+                if (this.closing) fail('BUSY','Coordinator is shutting down.');
+                this.updates.assertAvailable();
+                assertCurrent();
+                const admitted = performance.now();
+                this.sessions.sendAdmission.set(params.id, {
+                  conversation:params.conversation_id, receivedAt, started, ready, admitted,
+                });
+                try { return await work(assertCurrent); } finally { this.sessions.sendAdmission.delete(params.id); }
+              });
+              this.admission = committed.then(()=>{},()=>{});
+              return committed;
+            })
+          : await this.dispatch(request.method, params, request.request_id);
         if (durable)
           this.db
             .prepare(
@@ -2500,7 +2763,20 @@ export class Backend {
       const running = run();
       this.reads.add(running);
       void running.finally(() => this.reads.delete(running));
-    } else this.queue = this.queue.then(run);
+    } else if (request.method === 'conversations.send' && typeof request.params.conversation_id === 'string') {
+      // Each chat waits only for earlier mutations and its own previous send.
+      // Subsequent global mutations still form a barrier across all open lanes.
+      const key = request.params.conversation_id;
+      sendGeneration = this.sendGenerations.get(key) ?? Symbol();
+      this.sendGenerations.set(key,sendGeneration);
+      const pending = Promise.all([this.queue, this.sendLanes.get(key)]).then(run);
+      this.sendLanes.set(key, pending);
+      void pending.finally(() => {
+        if (this.sendLanes.get(key) !== pending) return;
+        this.sendLanes.delete(key);
+        this.sendGenerations.delete(key);
+      });
+    } else this.queue = Promise.all([this.queue, ...this.sendLanes.values()]).then(run);
     return result;
   }
   private connectionSignal(signal?: AbortSignal) {
@@ -2650,7 +2926,14 @@ export class Backend {
       reconciliation: number | null;
       error: string | null;
     }> = [];
+    let sliceStarted = performance.now();
     for (const row of this.db.prepare('SELECT id FROM projects WHERE id NOT IN (SELECT project_id FROM project_removals) ORDER BY id').all()) {
+      // Yield between project transactions only. A cached zero also takes this
+      // path and no SQLite read lock is held while servicing other requests.
+      if (performance.now() - sliceStarted >= 8) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        sliceStarted = performance.now();
+      }
       const id = String(row.id),
         host = this.hosts.get(id);
       let owned: DatabaseSync | undefined;
@@ -3587,11 +3870,11 @@ export class Backend {
       await host.listen();
       this.revokeUncertainSessions(host);
       await this.pruneRevokedGrants(host);
-      void this.swarmService.recoverProject(id).catch(() => {});
       this.bindResources(host);
-      this.hosts.set(id, host);
       this.closedPendingSummaryCache.delete(id);
       await this.refreshBridges(host);
+      this.hosts.set(id, host);
+      void this.swarmService.recoverProject(id).catch(() => {});
       return host;
     } catch (error) {
       await host.close();
@@ -3677,7 +3960,17 @@ export class Backend {
     };
   }
   private async dispatch(method: keyof typeof procedures, p: any, requestId?: string): Promise<unknown> {
-    return dispatchManagementProcedure(this, method, p, requestId);
+    const group = method==='conversations.messages' ? 'messages' :
+      method==='conversations.get' ? 'detail' :
+      method==='conversations.list' || method==='projections.thread_shells' || method==='projections.unread_summary' ||
+        method==='conversations.unread_counts' ? 'lists' : undefined;
+    if (!group) return dispatchManagementProcedure(this,method,p,requestId);
+    const begin=performance.now();
+    try {
+      // No await here. Count only synchronous work that occupied the Host
+      // event loop, never the time another I/O operation was outstanding.
+      return dispatchManagementProcedure(this,method,p,requestId);
+    } finally { this.sessions.presentationTime[group]+=performance.now()-begin; }
   }
   capabilities() {
     return buildBackendCapabilities({ dashboardQuotas: !!this.dashboardQuotas });
@@ -3736,7 +4029,18 @@ export class Backend {
   async refreshOwnerDshConfiguration(profileId: string) {
     try {
       return await refreshDshAgentConfiguration(this.agentProfiles, profileId,
-        (profile) => loadAgent({ profile }, this.nodes, this.agentProfiles));
+        (profile) => {
+          // Only coalesce overlapping reads of the exact same configuration.
+          const key = hash(canonical([profile, this.agentProfiles.get(profileId).revision,
+            profile.node_id === 'local' ? null : nodeRuntimeHash(this.nodes.config(profile.node_id))]));
+          const current = this.dshReads.get(key);
+          if (current) return current;
+          const read = loadAgent({profile},this.nodes,undefined,{signal:this.shutdownAbort.signal});
+          this.dshReads.set(key,read);
+          const release = () => { this.dshReads.delete(key); };
+          void read.then(release,release);
+          return read;
+        });
     } catch (error) {
       // Metadata loading never starts a turn; profile updates are transactionally rejected.
       markRequestRejected(error);
@@ -3792,6 +4096,10 @@ export class Backend {
         ? native.gemini_dir : path.join(executionHome().directory, '.gemini'));
     if (profile.provider === 'minimax')
       references.push(minimaxDataDirectory(native?.kind === 'minimax' ? native : { kind: 'minimax' }, process.env));
+    if (profile.provider === 'zcode')
+      references.push(zcodeDataDirectory(native?.kind === 'zcode' ? native : { kind: 'zcode' }, process.env));
+    if (profile.provider === 'grok')
+      references.push(grokHomeDirectory(native?.kind === 'grok' ? native : { kind: 'grok' }, process.env));
     return Promise.all(references.map((location) => prospectiveDirectory(location)));
   }
   async dispatchProject(method: keyof typeof procedures, p: any, requestId?: string): Promise<unknown> {
@@ -3822,7 +4130,7 @@ export class Backend {
     this.requireOpen(conversation.project_id);
     const completedCleanup=!!expectedSession&&conversation.active_session_id===expectedSession&&conversation.last_session_id===expectedSession&&this.sessions.get(expectedSession).status==='succeeded';
     const provider = conversation.agent_profile?.provider;
-    if (provider !== 'claude' && !(title && (provider === 'codex' || provider === 'minimax'))) return null;
+    if (provider !== 'claude' && !(title && (provider === 'codex' || provider === 'minimax' || provider === 'zcode' || provider === 'grok'))) return null;
     if(conversation.deleted||conversation.archived||conversation.active_session_id&&!completedCleanup||!conversation.last_session_id)return null;
     const sessionId=conversation.last_session_id;
     if(expectedSession&&sessionId!==expectedSession)return null;
@@ -3847,6 +4155,26 @@ export class Backend {
       if (localTitle) {
         metadata = {
           source: 'minimax_session_store',
+          native_session_id: session.native_session_id,
+          title: localTitle,
+        };
+      }
+    }
+    if (!metadata?.title && title && provider === 'grok' && profile.node_id === 'local') {
+      const nativeConfig =
+        profile.native_config && profile.native_config.kind === 'grok'
+          ? profile.native_config
+          : undefined;
+      const localTitle = await readGrokSessionTitle(
+        session.native_session_id,
+        undefined,
+        nativeConfig,
+        process.env,
+        metadataSignal,
+      );
+      if (localTitle) {
+        metadata = {
+          source: 'grok_session_store',
           native_session_id: session.native_session_id,
           title: localTitle,
         };
@@ -3920,6 +4248,8 @@ export class Backend {
   }
   private async closeOwnedWork() {
     this.closing = true;
+    const compacted = this.stopCompaction();
+    this.codexNetwork.close();
     this.catalogRefresh?.stop();
     this.accountRefresh?.stop();
     this.agentAccounts.stop();
@@ -3971,7 +4301,9 @@ export class Backend {
     await this.catalogRefresh?.settled();
     await this.accountRefresh?.settled();
     await this.agentAccounts.settled();
-    await this.shutdownStage('mutation_queue', () => this.queue);
+    await this.shutdownStage('mutation_queue', async () => {
+      await Promise.all([this.queue,...this.sendLanes.values()]);
+    });
     const surfaceResults = [
       ...(await Promise.allSettled([this.shutdownStage('services', () => this.services.close())])),
       ...(await Promise.allSettled([this.shutdownStage('browsers', () => this.browsers.closeAll())])),
@@ -3995,7 +4327,7 @@ export class Backend {
       this.shutdownStage('history_search', () => this.historySearch?.close()),
     ]);
     const finalResults = await Promise.allSettled([
-      this.shutdownStage('database', () => this.db.close()),
+      this.shutdownStage('database', async () => { await compacted; this.db.close(); }),
     ]);
     const updateLock = this.updateServiceLock; this.updateServiceLock = undefined;
     finalResults.push(...await Promise.allSettled([Promise.resolve().then(() => updateLock?.close())]));

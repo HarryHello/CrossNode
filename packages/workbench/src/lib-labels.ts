@@ -115,6 +115,8 @@ export const providerLabel: Record<string, string> = {
   codex: 'Codex',
   dsh: 'DeepseekHarness',
   minimax: 'MiniMax',
+  zcode: 'ZCode',
+  grok: 'Grok',
 };
 
 export const sessionStatus: Record<string, [string, Tone]> = liveMessages(() => ({
@@ -219,6 +221,8 @@ export const errorHint: Record<string, string> = liveMessages(() => ({
   OUTPUT_LIMIT: t("内容超出预算，请拆小。", "Content exceeds the budget. Split it into smaller parts."),
   SSH_HOST_KEY_MISMATCH: t("服务器主机密钥与固定指纹不符，已拒绝连接。", "The server host key does not match the pinned fingerprint. Connection refused."),
   SSH_AUTH_FAILED: t("服务器拒绝了提供的凭据。已保存的认证不会被错误密码覆盖。", "The server rejected these credentials. Saved credentials were not overwritten."),
+  SSH_PRIVATE_KEY_NOT_FOUND: t("在这台电脑上找不到填写的 SSH 私钥文件，请检查路径是否正确。", "The configured SSH private key file was not found on this computer. Check the path."),
+  SSH_PRIVATE_KEY_UNREADABLE: t("无法读取填写的 SSH 私钥文件，请检查路径与读取权限。", "The configured SSH private key file could not be read. Check the path and permissions."),
   SSH_TIMEOUT: t("SSH 连接超时。", "SSH connection timed out."),
   SSH_CONNECTION_REFUSED: t("服务器拒绝 SSH 连接。", "The server refused the SSH connection."),
   SSH_NETWORK_UNREACHABLE: t("无法到达服务器。", "Server unreachable."),
@@ -306,6 +310,9 @@ export function localizeBackendErrorMessage(code: string, message: string): stri
   if (code === "SSH_AUTH_FAILED" && /SSH server rejected the supplied credentials/i.test(message)) {
     return t("SSH 服务器拒绝了所提供的凭据。请核对密码以及服务器是否允许密码登录。", message);
   }
+  if (code === "VERSION_CONFLICT" && /already registered as a project/i.test(message)) {
+    return t("这个文件夹已经作为项目打开了。", message);
+  }
   return localizeZh(message);
 }
 
@@ -375,7 +382,10 @@ export const testReason: Record<string, string> = liveMessages(() => ({
   NETWORK_UNAVAILABLE: t("运行环境无法访问模型服务", "Runtime cannot reach the model service"),
   NETWORK_UNREACHABLE: t("无法连接 Google 服务；请开启代理软件的系统代理后重试", "Cannot reach Google services. Turn on your proxy app's system proxy and retry."),
   SESSION_CONTROL_UNSUPPORTED: t("所选模型不支持这个推理强度", "The selected model does not support this reasoning level"),
-  ANTIGRAVITY_VERSION_UNVERIFIED: t("Antigravity CLI 版本未验证（支持 1.4.x / 1.5.x）", "Antigravity CLI version not verified (1.4.x / 1.5.x supported)"),
+  ANTIGRAVITY_VERSION_TOO_OLD: t("当前 Antigravity CLI 版本过旧，请升级到 1.4 或更高版本。", "Upgrade Antigravity CLI to version 1.4 or later."),
+  ANTIGRAVITY_AGENT_MISMATCH: t("所选程序不是 Antigravity ACP Server，请重新选择 Antigravity CLI。", "The selected program is not Antigravity ACP Server. Select the Antigravity CLI."),
+  ANTIGRAVITY_TOOL_POLICY_BYPASSED: t("Antigravity CLI 未按预期拦截原生工具，已停止本轮。部分操作可能已执行，请先核对结果，再切换到已验证的 1.5.x 版本或等待 Crossnode 适配。", "Antigravity CLI allowed a blocked native tool. The turn stopped, but some operations may have run. Check the results, then switch to a verified 1.5.x release or wait for a Crossnode update."),
+  ACP_PROTOCOL_UNSUPPORTED: t("所选程序不支持所需的 ACP 协议版本。", "The selected program does not support the required ACP protocol version."),
   INVALID_TEST_INPUT: t("测试程序拒绝了测试参数；可能是程序版本过旧，请重启 Crossnode", "The test program rejected its input; it may be outdated. Restart Crossnode."),
   CLI_ARGUMENTS_UNSUPPORTED: t("这个 CLI 版本不支持测试所需参数", "This CLI version does not support the test arguments"),
   CODEX_CONFIG_UNREADABLE: t("当前所选 Codex CLI 无法读取本地配置（常见原因是选中的 CLI 版本过旧，与现有 config.toml 不兼容；请切换到较新版本的 Codex CLI 或检查配置）", "The selected Codex CLI could not read the local Codex configuration (often because an older CLI cannot parse the current config.toml; switch to a newer Codex CLI or check the config)"),

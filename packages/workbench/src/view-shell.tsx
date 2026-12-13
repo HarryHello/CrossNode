@@ -1,6 +1,9 @@
+import { hydrateWordWrap } from './ui-word-wrap.tsx';
 import { useAgentProfiles } from './lib-catalog-resources.ts';
-import { takeBootstrap } from './lib-bootstrap.ts';
-import { lazyView } from './ui-lazy-view.tsx';
+import { useLiveResource } from './lib-live-resource.ts';
+import { preloadHistoryPrefix, takeBootstrap } from './lib-bootstrap.ts';
+import { lazyView, startupView } from './ui-lazy-view.tsx';
+import { useStartupPhase, useStartupRoute } from './lib-startup.ts';
 import { t, useLocale, liveMessages } from './lib-i18n.ts';
 import {
   createContext,
@@ -16,6 +19,7 @@ import type { StreamEvent } from '../../client/src/index.ts';
 import {
   client,
   forgetIntent,
+  openProjectOnce,
   intents,
   mutate,
   read,
@@ -38,12 +42,16 @@ import { ago } from './lib-format.ts';
 import { useVisiblePoll } from './lib-hooks2.ts';
 import { errorHint } from './lib-labels.ts';
 import {
+  applyTypographyToDocument,
+  normalizeTypographyPreferences,
+  writeStoredTypography,
+} from './lib-typography.ts';
+import {
   bumpMemorySignal,
   bumpProjectSignal,
   bumpSubagentSignal,
   bumpSwarmSignal,
   bumpSystemSignal,
-  setLastProjectKindSignal,
   toast,
   useEventCallback,
   useStore,
@@ -58,7 +66,7 @@ import { AppTitlebar, TitlebarProvider, type WindowControlsBridge } from './ui-t
 import { ProjectSwitcher } from './ui-project-switcher.tsx';
 import { ProjectActionDialog, ProjectSettingsDialog, type ProjectAction } from './ui-project-actions.tsx';
 import { HistorySearchDialog } from './ui-history-search.tsx';
-import { selectProjectRoute, useNavigationMemory, type ProjectLifecycle } from './lib-navigation-memory.ts';
+import { selectProjectRoute, useNavigationMemory, type ProjectLifecycle, type ProjectRestore } from './lib-navigation-memory.ts';
 import { CharacterProfilesProvider } from './ui-avatar.tsx';
 
 const RecordsView = lazyView(async () => ({ default: (await import('./view-records.tsx')).RecordsView }));
@@ -67,14 +75,32 @@ const NodesView = lazyView(async () => ({ default: (await import('./view-nodes.t
 const ExtensionsView = lazyView(async () => ({ default: (await import('./view-extensions.tsx')).ExtensionsView }));
 const SystemView = lazyView(async () => ({ default: (await import('./view-system.tsx')).SystemView }));
 const ProjectsView = lazyView(async () => ({ default: (await import('./view-projects.tsx')).ProjectsView }));
-const SessionsView = lazyView(async () => ({ default: (await import('./view-sessions-entry.tsx')).SessionsView }), {
+const SessionsView = startupView(async () => ({ default: (await import('./view-sessions-entry.tsx')).SessionsView }), {
   label: () => t('正在加载工作区', 'Loading workspace'),
 });
+/** Start the already preloaded chat module before the first React commit.
+ * A bare launch with a confirmed open target can also use its route at once.
+ * Closed projects still go through the normal restore and permission checks. */
+export function prepareInitialChat() {
+  if (location.hash) return;
+  SessionsView.preload();
+  const saved = takeBootstrap('preferences', 'initial-route')?.last_route;
+  if (!saved || saved.view !== 'sessions') return;
+  const projects = takeBootstrap('projects', 'initial-route');
+  if (!projects?.some(p => p.id === saved.project_id && p.open)) return;
+  try {
+    history.replaceState(history.state, '', href({ project: saved.project_id, view: saved.view, item: saved.item }));
+  } catch { return; /* Navigation memory will resolve the route after mount. */ }
+  preloadHistoryPrefix(saved.project_id, saved.item, (conversation_id, before, limit) =>
+    read('conversations.messages', { conversation_id, before, limit }),
+  );
+}
 const LabView = lazyView(async () => ({ default: (await import('./view-lab.tsx')).LabView }));
 const MemoriesView = lazyView(async () => ({ default: (await import('./view-memories.tsx')).MemoriesView }));
 const ConnectionsView = lazyView(async () => ({ default: (await import('./view-connection-status.tsx')).ConnectionsView }));
 const UsageView = lazyView(async () => ({ default: (await import('./view-usage.tsx')).UsageView }));
 import { handleModelCatalogEvent, invalidateModelCatalogs } from './lib-model-catalog-cache.ts';
+import { preparationNodeConnected } from './lib-conversation-preparation.ts';
 import { handleClaudeAccountEvent, claudeAccountSnapshots } from './lib-claude-account-cache.ts';
 import { useScratchChat } from './ui-scratch-chat.ts';
 
@@ -85,8 +111,11 @@ export interface AppState {
   project: Project | null;
   reloadProjects: () => void;
   projectLifecycle?: ProjectLifecycle;
+  projectRestore?: ProjectRestore | null;
   pending: Data<'pending.summary'> | undefined;
   reloadPending: () => void;
+  refreshProjectEvents: (projectId: string, kind?: string) => void;
+  onProjectEvent: (projectId: string, event: StreamEvent) => void;
   /** Increments whenever the project event stream delivers something. */
   projectTick: number;
   lastProjectKind: string | null;
@@ -248,6 +277,9 @@ function applyTheme(mode: ThemeMode) {
 export function App() {
   useLocale();
   const [route, go] = useRoute();
+  useEffect(() => {
+    if (route.view === 'sessions') SessionsView.preload();
+  }, [route.view]);
   const [railOpen, setRailOpen] = useState<boolean>(readSidebarOpen);
   const toggleRail = useCallback(() => {
     setRailOpen((prev) => {
@@ -297,21 +329,47 @@ export function App() {
     (signal) => read('system.preferences.get', {}, signal),
     takeBootstrap('preferences', 'view-shell'),
   );
-  const unreadCounts = useResource(
+  useEffect(() => {
+    const data = lastPosition.data;
+    if (!data || typeof data !== 'object') return;
+    hydrateWordWrap(data.word_wrap);
+    if (
+      !(
+        'reply_font_style' in data ||
+        'local_font_family' in data ||
+        'ui_font_family' in data ||
+        'mono_font_family' in data
+      )
+    ) {
+      return;
+    }
+    const prefs = normalizeTypographyPreferences(data);
+    applyTypographyToDocument(prefs);
+    writeStoredTypography(prefs);
+  }, [lastPosition.data]);
+  const [summariesReady, setSummariesReady] = useState(false);
+  const [summarySeed] = useState(() => ({
+    unread: takeBootstrap('unread_counts', 'view-shell'),
+    pending: takeBootstrap('pending', 'view-shell'),
+  }));
+  const unreadCounts = useLiveResource(
     'conversation-unread-counts',
     (signal) => read('conversations.unread_counts', {}, signal),
-    takeBootstrap('unread_counts', 'view-shell'),
+    summarySeed.unread,
+    { enabled: summariesReady || !!summarySeed.unread, skipInitialFetch: !!summarySeed.unread },
   );
   const characterProfiles = useAgentProfiles(true);
-  const pending = useResource(
+  const pending = useLiveResource(
     'pending',
     (signal) => read('pending.summary', {}, signal),
-    takeBootstrap('pending', 'view-shell'),
+    summarySeed.pending,
+    { enabled: summariesReady || !!summarySeed.pending, skipInitialFetch: !!summarySeed.pending },
   );
   const activeProjectIdRef = useRef<string | null>(null);
   const refreshSystem = useCoalesced(() => {
     projects.reload();
     pending.reload();
+    unreadCounts.reload();
     characterProfiles.reload();
     bumpSystemSignal();
   }, 400);
@@ -319,6 +377,11 @@ export function App() {
     'system',
     (after, signal, onOpen, options) => client.managementEvents(after, signal, onOpen, options),
     (event) => {
+      if (event.kind === 'nodes.runtime_connected') {
+        const nodeId = (event.payload as {node_id?: unknown})?.node_id;
+        if (typeof nodeId === 'string') preparationNodeConnected(nodeId, event.sequence);
+        return;
+      }
       handleModelCatalogEvent(event);
       handleClaudeAccountEvent(event);
       // Usage-limit auto-continue updates are applied in place (composer card + sidebar);
@@ -377,21 +440,49 @@ export function App() {
         : projects.data,
     [projects.data, openedProjectIds],
   );
-  const navigationMemory = useNavigationMemory(route, effectiveProjectsData, projects.reload);
+  const markProjectOpened = useCallback((projectId: string) => {
+    setOpenedProjectIds((previous) => (previous.has(projectId) ? previous : new Set(previous).add(projectId)));
+  }, []);
+  const navigationMemory = useNavigationMemory(route, effectiveProjectsData, projects.reload, markProjectOpened);
+  useEffect(() => {
+    if (!navigationMemory.ready || summariesReady) return;
+    // Let the first route replace its loading view and paint before asking the
+    // Host to traverse other projects. Hidden windows still receive a baseline.
+    const start = () => setSummariesReady(true);
+    const fallback = window.setTimeout(start, 1500);
+    let frame = 0;
+    let idle: number | undefined;
+    const afterRoute = () => {
+      const main = document.getElementById('main');
+      if (!main?.firstElementChild || main.querySelector('.boot-stage')) {
+        frame = requestAnimationFrame(afterRoute);
+        return;
+      }
+      frame = requestAnimationFrame(() => {
+        if (typeof window.requestIdleCallback === 'function') {
+          idle = window.requestIdleCallback(start, { timeout: 300 });
+        } else start();
+      });
+    };
+    frame = requestAnimationFrame(afterRoute);
+    return () => {
+      cancelAnimationFrame(frame);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      window.clearTimeout(fallback);
+    };
+  }, [navigationMemory.ready, summariesReady]);
   const list = navigationMemory.projects;
   const project = navigationMemory.project;
+  useStartupRoute(navigationMemory.ready, route, !!project?.open);
   const projectAction = useAction();
   const [management, setManagement] = useState<Project | null>(null);
   const [settingsProject, setSettingsProject] = useState<Project | null>(null);
   const [historySearchOpen, setHistorySearchOpen] = useState(false);
-  const markProjectOpened = useCallback((projectId: string) => {
-    setOpenedProjectIds((previous) => (previous.has(projectId) ? previous : new Set(previous).add(projectId)));
-  }, []);
   const manageProject = useEventCallback((target: Project, action: ProjectAction) => {
     if (action === 'settings') { setSettingsProject(target); return; }
     if (action !== 'open') { setManagement(target); return; }
     void projectAction.run('open:' + target.id,
-      () => mutate('projects.open', { project_id: target.id }, t('打开项目 ', 'Open project ') + target.name),
+      () => openProjectOnce(target.id, { label: t('打开项目 ', 'Open project ') + target.name }),
       t('项目已打开', 'Project opened')).then(result => {
       if (!result) return;
       markProjectOpened(target.id);
@@ -404,7 +495,7 @@ export function App() {
   const ensureProjectOpen = useEventCallback(async (target: Project) => {
     if (target.open || openedProjectIds.has(target.id)) return true;
     try {
-      await mutate('projects.open', { project_id: target.id }, t('打开项目 ', 'Open project ') + target.name);
+      await openProjectOnce(target.id, { label: t('打开项目 ', 'Open project ') + target.name });
     } catch {
       toast(t('无法打开项目 ', 'Could not open project ') + target.name, 'bad');
       return false;
@@ -423,13 +514,36 @@ export function App() {
     return scratch.id;
   });
 
-  activeProjectIdRef.current = project?.open ? project.id : null;
-  const lastProjectKindRef = useRef<string | null>(null);
-  const bumpProject = useCoalesced(() => {
-    bumpProjectSignal(activeProjectIdRef.current, lastProjectKindRef.current);
+  const projectId = project?.open ? project.id : null;
+  activeProjectIdRef.current = projectId;
+  const projectRefreshes = useRef(new Map<string, string | undefined>());
+  const flushProjectRefreshes = useCoalesced(() => {
+    for (const [id, kind] of projectRefreshes.current) bumpProjectSignal(id, kind);
+    projectRefreshes.current.clear();
     pending.reload();
     unreadCounts.reload();
   }, 300);
+  const refreshProjectEvents = useCallback((id: string, kind?: string) => {
+    // Use the stream's project, not whichever pane is focused when the batch flushes.
+    projectRefreshes.current.set(id, kind ?? projectRefreshes.current.get(id));
+    flushProjectRefreshes();
+  }, [flushProjectRefreshes]);
+  const onProjectEvent = useCallback((id: string, event: StreamEvent) => {
+    if (event.kind === 'subagent.updated') {
+      bumpSubagentSignal(event.payload);
+      return;
+    }
+    if (event.kind.startsWith('memory.')) {
+      bumpMemorySignal();
+      return;
+    }
+    if (event.kind.startsWith('swarm.')) {
+      bumpSwarmSignal(event.payload);
+      // Board/overview chatter doesn't change sidebar working/attention state.
+      if (!SWARM_SIDEBAR_SYNC_EVENTS.has(event.kind)) return;
+    }
+    refreshProjectEvents(id, event.kind);
+  }, [refreshProjectEvents]);
   const unreadByProject = useMemo(
     () =>
       Object.fromEntries(
@@ -443,17 +557,18 @@ export function App() {
     document.title = title;
     setNativeTitle(title);
   }, [unreadTotal]);
-  const previousUnread = useRef(unreadTotal);
+  const previousUnread = useRef<number | null>(null);
   useEffect(() => {
+    if (!unreadCounts.data) return;
     const before = previousUnread.current;
     previousUnread.current = unreadTotal;
-    if (unreadTotal <= before) return;
+    if (before === null || unreadTotal <= before) return;
     const mode = lastPosition.data?.notify_mode ?? 'background';
     const hidden = document.visibilityState !== 'visible' || !document.hasFocus();
     if (mode === 'never' || (mode === 'background' && !hidden)) return;
     notifyNative('Crossnode', t(`${unreadTotal} 个会话有新的未读更新`, `${unreadTotal} conversations have new unread updates`));
     requestNativeAttention();
-  }, [unreadTotal, lastPosition.data?.notify_mode]);
+  }, [unreadCounts.data, unreadTotal, lastPosition.data?.notify_mode]);
   useEffect(() => {
     // A horizontal-only markdown table or fenced code block still computes
     // overflow-y:auto. WebView2 can trap vertical wheel gestures inside that
@@ -514,46 +629,18 @@ export function App() {
       window.removeEventListener('crossnode:preferences-changed', refreshPreferences);
     };
   }, [reloadUnreadCounts, reloadLastPosition]);
-  const projectId = project?.open ? project.id : null;
   const projectStream = useEventStream<StreamEvent>(
     projectId ? 'project:' + projectId : null,
     (after, signal, onOpen, options) => client.events(projectId ?? '', after, signal, onOpen, options),
-    (event) => {
-      if (event.kind === 'subagent.updated') {
-        bumpSubagentSignal(event.payload);
-        return;
-      }
-      if (event.kind.startsWith('memory.')) {
-        bumpMemorySignal();
-        return;
-      }
-      // Swarm board/overview churn is frequent; Swarm views always listen to it,
-      // while lifecycle & member-activity transitions also refresh the sidebar list.
-      if (event.kind.startsWith('swarm.')) {
-        bumpSwarmSignal(event.payload);
-        if (SWARM_SIDEBAR_SYNC_EVENTS.has(event.kind)) {
-          lastProjectKindRef.current = event.kind;
-          setLastProjectKindSignal(event.kind);
-          bumpProject();
-        }
-        return;
-      }
-      lastProjectKindRef.current = event.kind;
-      setLastProjectKindSignal(event.kind);
-      bumpProject();
-    },
-    (reconnected) => { if (reconnected) bumpProject(); },
-    () => {
-      lastProjectKindRef.current = 'stream.reset';
-      setLastProjectKindSignal('stream.reset');
-      bumpProject();
-    },
+    (event) => { if (projectId) onProjectEvent(projectId, event); },
+    (reconnected) => { if (projectId && reconnected) refreshProjectEvents(projectId); },
+    () => { if (projectId) refreshProjectEvents(projectId, 'stream.reset'); },
   );
 
   // Snapshot polling remains available while streams wait for a shared transport slot.
   useVisiblePoll(() => {
     if (system.status !== 'live') refreshSystem();
-    if (projectId && projectStream.status !== 'live') bumpProject();
+    if (projectId && projectStream.status !== 'live') refreshProjectEvents(projectId);
   }, 5000);
 
   // Alt+1…9, Alt+0 jump between sections; Ctrl/Cmd+Shift+F opens global history search.
@@ -585,8 +672,11 @@ export function App() {
       project,
       reloadProjects: projects.reload,
       projectLifecycle: navigationMemory.lifecycle,
+      projectRestore: navigationMemory.restore,
       pending: pending.data,
       reloadPending: pending.reload,
+      refreshProjectEvents,
+      onProjectEvent,
       // High-frequency SSE ticks live in workbenchLiveStore (useProjectTick / useSystemTick)
       // so SSE broadcasts never re-render the entire AppContext consumer tree.
       projectTick: 0,
@@ -610,8 +700,11 @@ export function App() {
       project,
       projects.reload,
       navigationMemory.lifecycle,
+      navigationMemory.restore,
       pending.data,
       pending.reload,
+      refreshProjectEvents,
+      onProjectEvent,
       projectStream.status,
       theme,
       setTheme,
@@ -888,6 +981,7 @@ function Routed({
 function FirstRun() {
   useLocale();
   const scratch = useScratchChat();
+  useStartupPhase('empty_workspace', true);
   return (
     <div className="page">
       <Empty
@@ -911,40 +1005,32 @@ function FirstRun() {
   );
 }
 
-const openingProjects = new Map<string, Promise<unknown>>();
-
-/** Selecting a registered project is the intent to open it. Read APIs stay closed
- * unless this explicit request succeeds, so the backend boundary is unchanged. */
+/** A saved chat can render its catalogue snapshot while the Host opens.
+ * All other routes wait for a confirmed project before mounting. */
 export function ProjectGate({ project, children }: { project: Project; children: ReactNode }) {
   useLocale();
-  const { reloadProjects } = useApp();
-  const [error, setError] = useState<ApiError | null>(null);
+  const { route, projectRestore, reloadProjects } = useApp();
+  const [failure, setFailure] = useState<ApiError | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const startup = projectRestore?.projectId === project.id && !attempt ? projectRestore : null;
   useEffect(() => {
-    if (project.open) return;
+    if (project.open || startup) return;
     let live = true;
-    setError(null);
-    let task = openingProjects.get(project.id);
-    if (!task) {
-      task = mutate(
-        'projects.open',
-        { project_id: project.id },
-        t('打开项目 ', 'Open project ') + project.name,
-      ).finally(() => openingProjects.delete(project.id));
-      openingProjects.set(project.id, task);
-    }
-    task
+    setFailure(null);
+    void openProjectOnce(project.id, { label: t('打开项目 ', 'Open project ') + project.name })
       .then(() => {
         if (live) reloadProjects();
       })
       .catch((caught) => {
-        if (live) setError(caught as ApiError);
+        if (live) setFailure(caught as ApiError);
       });
     return () => {
       live = false;
     };
-  }, [project.id, project.name, project.open, attempt, reloadProjects]);
-  if (project.open) return <>{children}</>;
+  }, [project.id, project.name, project.open, startup, attempt, reloadProjects]);
+  if (project.open || (startup?.previewId && route.view === 'sessions' &&
+      (!route.item || route.item === startup.previewId))) return <>{children}</>;
+  const error = startup?.error ?? failure;
   if (error)
     return (
       <div className="page">

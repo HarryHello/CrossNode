@@ -29,7 +29,7 @@ import { StepImages } from './ui-step-images.tsx';
 import { stepImageIdentity } from './lib-media-tools.ts';
 import { SmoothHeight } from './ui-smooth-height.tsx';
 import { applyClaudeStreamUsage, type ClaudeStreamUsageEntry } from './lib-claude-spinner.ts';
-import { captureDshUsage, captureMinimaxUsage } from './lib-provider-spinner.ts';
+import { captureDshUsage, captureGrokUsage, captureMinimaxUsage } from './lib-provider-spinner.ts';
 import { ambiguousNames, conciseStep, objectText, type StepObject } from './lib-step-presentation.ts';
 import { copyText, useReplyActions } from './ui-file-refs.tsx';
 import { menuAnchor, selectionAt, useContextMenuState, type ContextMenuItem } from './ui-context-menu.tsx';
@@ -147,7 +147,12 @@ function clip(value: string, max = 4000) {
  * One session's step events: loaded once its view (`root`) nears the viewport, then followed
  * live. Shared by the single steps block and the chronological turn timeline.
  */
-export function useStepEvents(sessionId: string, live: boolean, provider?: string) {
+export function useStepEvents(
+  sessionId: string,
+  live: boolean,
+  provider?: string,
+  onLiveEvent?: (event: StepEvent & { sequence: number }) => void,
+) {
   const cached = stepCache.get(sessionId);
   const [events, setEvents] = useState<StepEvent[] | null>(cached?.events ?? null);
   const [truncated, setTruncated] = useState(cached?.truncated ?? false);
@@ -165,6 +170,8 @@ export function useStepEvents(sessionId: string, live: boolean, provider?: strin
   liveRef.current = live;
   const providerRef = useRef(provider);
   providerRef.current = provider;
+  const onLiveEventRef = useRef(onLiveEvent);
+  onLiveEventRef.current = onLiveEvent;
   const liveStreamUsage = useRef(new Map<string, ClaudeStreamUsageEntry>());
   const liveStreamMsg = useRef<string | null>(null);
   const [liveUsageTick, setLiveUsageTick] = useState(0);
@@ -261,11 +268,15 @@ export function useStepEvents(sessionId: string, live: boolean, provider?: strin
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const handleIncomingEvent = useCallback((event: StepEvent & { sequence: number }) => {
+    onLiveEventRef.current?.(event);
     // Before the sequence guard: step pages skip message rows, so a catch-up read can move past
     // DSH usage the stream has yet to deliver. The capture ignores repeats itself.
     if (providerRef.current === 'dsh' && event.kind === 'message.delta' && captureDshUsage(sessionIdRef.current, event.payload))
       setLiveUsageTick((value) => value + 1);
     if (providerRef.current === 'minimax' && (event.kind === 'message.delta' || event.kind === 'stream.event') && captureMinimaxUsage(sessionIdRef.current, event.payload))
+      setLiveUsageTick((value) => value + 1);
+    // Grok reports usage on adapter receipts and `_x.ai` notifications, which are not message rows.
+    if (providerRef.current === 'grok' && captureGrokUsage(sessionIdRef.current, event.payload))
       setLiveUsageTick((value) => value + 1);
     if (event.sequence <= last.current) return;
     last.current = event.sequence;

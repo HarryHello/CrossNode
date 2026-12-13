@@ -1,14 +1,15 @@
 import { t as tr, useLocale } from './lib-i18n.ts';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { sortEffortList } from './lib-effort-order.ts';
 import './styles-effort-slider.css';
 
 /** One position on the effort slider. `id: null` is "Default" (follow the model / Agent). */
 export type EffortStop = { id: string | null; label: string; description?: string };
 
-const RANK = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const RANK = ['disabled', 'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 /** High and above wear the aurora foil and get rising motes. */
-const isFoil = (id: string | null) => !!id && RANK.indexOf(id) >= RANK.indexOf('high');
+const isFoil = (id: string | null) => !!id && RANK.indexOf(id.toLowerCase()) >= RANK.indexOf('high');
 
 const AURORA: Array<[number, [number, number, number]]> = [
   [0, [20, 184, 166]],
@@ -34,6 +35,13 @@ export function auroraAt(f: number): string {
 const PAD = 13;
 const OFFSCREEN: CSSProperties = { left: -10000, top: 0 };
 const DEBOUNCE_MS = 260;
+
+function viewportTopInset(): number {
+  const bar = document.querySelector<HTMLElement>('.app-titlebar');
+  if (!bar) return 8;
+  const rect = bar.getBoundingClientRect();
+  return rect.height > 0 && rect.bottom > 0 ? Math.ceil(rect.bottom) + 8 : 8;
+}
 
 /**
  * Slider position for a saved value. An explicit level sits on its own stop. With no explicit level
@@ -563,7 +571,7 @@ export type EffortFastToggle = {
  * pause so sweeping across levels with the keyboard sends one change.
  */
 export function EffortControl({
-  stops,
+  stops: rawStops,
   value,
   defaultEffort,
   modelDefault,
@@ -599,6 +607,7 @@ export function EffortControl({
   onChange: (effort: string | null) => void;
 }) {
   useLocale();
+  const stops = useMemo(() => sortEffortList(rawStops), [rawStops]);
   const titleId = useId();
   const [open, setOpen] = useState(false);
   const [place, setPlace] = useState<CSSProperties>(OFFSCREEN);
@@ -731,6 +740,8 @@ export function EffortControl({
     setOpen(false);
     if (restore) chip.current?.focus();
   };
+  const closeRef = useRef(close);
+  closeRef.current = close;
   const show = () => {
     if (disabled) return;
     onOpen?.();
@@ -743,16 +754,38 @@ export function EffortControl({
     if (!open) return;
     const placeIt = () => {
       const rect = chip.current?.getBoundingClientRect();
-      const box = pop.current?.getBoundingClientRect();
-      if (!rect || !box) return;
-      const left = Math.max(8, Math.min(rect.right - box.width, window.innerWidth - box.width - 8));
-      const room = rect.top - 8;
-      const above = room >= box.height || room > window.innerHeight - rect.bottom;
-      setPlace(above ? { left, bottom: window.innerHeight - rect.top + 8 } : { left, top: rect.bottom + 8 });
+      const boxEl = pop.current;
+      if (!rect || !boxEl) return;
+      if (rect.width === 0 && rect.height === 0) {
+        closeRef.current(false);
+        return;
+      }
+      // offsetWidth/Height ignore the entrance transform, so the right edges line up cleanly.
+      const width = boxEl.offsetWidth || boxEl.getBoundingClientRect().width;
+      const height = boxEl.offsetHeight || boxEl.getBoundingClientRect().height;
+      const topInset = viewportTopInset();
+      const aboveRoom = Math.max(0, rect.top - topInset - 8);
+      const belowRoom = Math.max(0, window.innerHeight - rect.bottom - 16);
+      const above = aboveRoom >= height || aboveRoom >= belowRoom;
+      const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+      const maxHeight = Math.max(140, above ? aboveRoom : belowRoom);
+      setPlace(
+        above
+          ? { left, bottom: window.innerHeight - rect.top + 8, maxHeight }
+          : { left, top: rect.bottom + 8, maxHeight },
+      );
     };
     placeIt();
+    const watch = new ResizeObserver(placeIt);
+    if (pop.current) watch.observe(pop.current);
+    if (chip.current) watch.observe(chip.current);
     window.addEventListener('resize', placeIt);
-    return () => window.removeEventListener('resize', placeIt);
+    window.addEventListener('scroll', placeIt, true);
+    return () => {
+      watch.disconnect();
+      window.removeEventListener('resize', placeIt);
+      window.removeEventListener('scroll', placeIt, true);
+    };
   }, [open, sliderOn, hasFast, running]);
 
   useLayoutEffect(() => {

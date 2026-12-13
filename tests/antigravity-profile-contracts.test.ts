@@ -15,7 +15,7 @@ import {discoverySeeds} from '../packages/coordinator/src/agent-discovery-source
 import {prepareAntigravityChildEnvironment} from '../packages/agent-host/src/antigravity-runtime.ts';
 import {ExtensionRegistry} from '../packages/extensions/src/registry.ts';
 import {ManagedExtensions} from '../packages/coordinator/src/extensions.ts';
-import {skillDefinitionSchema} from '../packages/extensions/src/contracts.ts';
+import {ALL_EXTENSION_PROVIDERS,skillDefinitionSchema} from '../packages/extensions/src/contracts.ts';
 import type {Nodes} from '../packages/coordinator/src/nodes.ts';
 
 const profile=agentProfileSchema.parse({id:'agy-fixture',name:'Antigravity fixture',node_id:'local',provider:'antigravity',executable:'agy'});
@@ -23,7 +23,9 @@ test('Antigravity profile keeps native namespaces separate and rejects unvalidat
   assert.equal(agentProfileSchema.safeParse({...profile,node_id:'server'}).success,true);
   assert.equal(agentProfileSchema.safeParse({...profile,native_config:{kind:'antigravity',app_data_dir:'crossnode'}}).success,true);
   for(const app of ['../outside','a/b','C:\\absolute','.','..']) assert.equal(agentProfileSchema.safeParse({...profile,native_config:{kind:'antigravity',app_data_dir:app}}).success,false);
-  assert.equal(agentProfileSchema.safeParse({...profile,web_search:'live'}).success,false);
+  assert.equal(agentProfileSchema.safeParse({...profile,web_search:'disabled'}).success,true);
+  assert.equal(agentProfileSchema.safeParse({...profile,web_search:'live'}).success,true);
+  assert.equal(agentProfileSchema.safeParse({...profile,web_search:'cached'}).success,false);
   // thought_level is negotiated per model by the runtime, so the profile may carry it.
   assert.equal(agentProfileSchema.safeParse({...profile,reasoning_effort:'xhigh'}).success,true);
   const caps=agentControlCapabilities('antigravity');
@@ -66,7 +68,7 @@ test('Antigravity extension preview resolves skills and provider-scoped bindings
     const preview=extensions.preview(context);assert.equal(preview.blocking_issues.length,0);assert.ok(preview.effective_hash);
     const snapshot=extensions.prepare(context,preview.effective_hash!);assert.equal(snapshot.extensions.length,0);registry.validateSnapshot(snapshot);
     const skill=skillDefinitionSchema.parse({id:'fixture-skill',kind:'skill',metadata:{name:'Fixture',description:'Synthetic',version:'1'},files:[{path:'SKILL.md',content:'Synthetic',encoding:'utf8'}]});
-    assert.deepEqual(skill.metadata.providers,['claude','codex','dsh','antigravity','minimax']);
+    assert.deepEqual(skill.metadata.providers,[...ALL_EXTENSION_PROVIDERS]);
     registry.create(skill);
     registry.setExtensionProviders('fixture-skill',['antigravity']);
     const agPreview=extensions.preview(context);assert.equal(agPreview.blocking_issues.length,0);
@@ -77,7 +79,7 @@ test('Antigravity extension preview resolves skills and provider-scoped bindings
   }finally{db.close();}
 });
 test('Discovery recognizes agy CLI independently of the Antigravity IDE and gates unsupported nodes',async(t)=>{
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'crossnode-agy-discovery-'));
+  const dir=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'crossnode-agy-discovery-'));
   t.after(async()=>{assert.equal(await fs.realpath(dir),path.resolve(dir));assert.equal(path.dirname(dir),await fs.realpath(os.tmpdir()));assert.ok(path.basename(dir).startsWith('crossnode-agy-discovery-'));await fs.rm(dir,{recursive:true});});
   await fs.writeFile(path.join(dir,'agy.exe'),'MZsynthetic-never-executed');
   await fs.writeFile(path.join(dir,'Antigravity.exe'),'MZsynthetic-IDE-never-executed');
@@ -131,4 +133,75 @@ test('prepareAntigravityChildEnvironment preserves headless Linux auth, proxy, a
   assert.equal(staged,'synthetic-oauth-token-payload');
   const seededPolicy=await fs.readFile(path.join(policyDir,'antigravity-oauth-token'),'utf8');
   assert.equal(seededPolicy,'synthetic-oauth-token-payload');
+});
+
+test('prepareAntigravityChildEnvironment links user-owned Library/Keychains on macOS without exposing HOME dotfiles',async(t)=>{
+  if(process.platform==='win32') return;
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'crossnode-agy-darwin-env-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const ownerHome=path.join(root,'owner-home');
+  const keychainsDir=path.join(ownerHome,'Library','Keychains');
+  const dotGemini=path.join(ownerHome,'.gemini');
+  const cwd=path.join(root,'run-cwd');
+  await fs.mkdir(keychainsDir,{recursive:true});
+  await fs.mkdir(dotGemini,{recursive:true});
+  await fs.mkdir(cwd,{recursive:true});
+  await fs.writeFile(path.join(dotGemini,'sentinel'),'isolated');
+  const env=await prepareAntigravityChildEnvironment(
+    cwd,
+    {PATH:'/usr/bin'},
+    false,
+    {platform:'darwin',hostEnv:{HOME:ownerHome}},
+  );
+  const linkedKeychains=path.join(env.HOME,'Library','Keychains');
+  assert.equal((await fs.lstat(linkedKeychains)).isSymbolicLink(),true);
+  assert.equal(await fs.readlink(linkedKeychains),keychainsDir);
+  await assert.rejects(fs.access(path.join(env.HOME,'.gemini','sentinel')));
+
+  // Calling again on the same cwd is idempotent.
+  await prepareAntigravityChildEnvironment(cwd,{PATH:'/usr/bin'},false,{platform:'darwin',hostEnv:{HOME:ownerHome}});
+  assert.equal(await fs.readlink(linkedKeychains),keychainsDir);
+
+  // Concurrent stale symlink replacement atomically restores the link.
+  await fs.unlink(linkedKeychains);
+  await fs.symlink(path.join(root,'removed-owner','Keychains'),linkedKeychains);
+  await Promise.all([
+    prepareAntigravityChildEnvironment(cwd,{PATH:'/usr/bin'},false,{platform:'darwin',hostEnv:{HOME:ownerHome}}),
+    prepareAntigravityChildEnvironment(cwd,{PATH:'/usr/bin'},false,{platform:'darwin',hostEnv:{HOME:ownerHome}}),
+  ]);
+  assert.equal(await fs.readlink(linkedKeychains),keychainsDir);
+
+  // Pre-existing non-symlink files are preserved safely without failing.
+  await fs.unlink(linkedKeychains);
+  await fs.writeFile(linkedKeychains,'keep this file');
+  await prepareAntigravityChildEnvironment(cwd,{PATH:'/usr/bin'},false,{platform:'darwin',hostEnv:{HOME:ownerHome}});
+  assert.equal(await fs.readFile(linkedKeychains,'utf8'),'keep this file');
+
+  // Symlinked Keychains source directories are rejected rather than chained.
+  const badOwnerHome=path.join(root,'bad-owner-home');
+  const badCwd=path.join(root,'bad-cwd');
+  await fs.mkdir(path.join(badOwnerHome,'Library'),{recursive:true});
+  await fs.mkdir(badCwd,{recursive:true});
+  await fs.symlink(keychainsDir,path.join(badOwnerHome,'Library','Keychains'),'dir');
+  const badEnv=await prepareAntigravityChildEnvironment(
+    badCwd,
+    {PATH:'/usr/bin'},
+    false,
+    {platform:'darwin',hostEnv:{HOME:badOwnerHome}},
+  );
+  await assert.rejects(fs.lstat(path.join(badEnv.HOME,'Library','Keychains')));
+
+  // Symlinked parent Library directories are also rejected.
+  const linkedLibHome=path.join(root,'linked-lib-home');
+  const linkedLibCwd=path.join(root,'linked-lib-cwd');
+  await fs.mkdir(linkedLibHome,{recursive:true});
+  await fs.mkdir(linkedLibCwd,{recursive:true});
+  await fs.symlink(path.join(ownerHome,'Library'),path.join(linkedLibHome,'Library'),'dir');
+  const linkedLibEnv=await prepareAntigravityChildEnvironment(
+    linkedLibCwd,
+    {PATH:'/usr/bin'},
+    false,
+    {platform:'darwin',hostEnv:{HOME:linkedLibHome}},
+  );
+  await assert.rejects(fs.lstat(path.join(linkedLibEnv.HOME,'Library','Keychains')));
 });

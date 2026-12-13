@@ -2,10 +2,11 @@ import { z } from 'zod';
 import { id } from '../../contracts/src/index.ts';
 import { modelIdentifierSchema } from '../../contracts/src/model-identifier.ts';
 
-export const agentProviderSchema = z.enum(['claude', 'codex', 'dsh', 'antigravity', 'minimax']);
+export const agentProviderSchema = z.enum(['claude', 'codex', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok']);
 export type AgentProvider = z.infer<typeof agentProviderSchema>;
 export const subagentPolicySchema = z.enum(['off', 'balanced', 'aggressive']);
 export type SubagentPolicy = z.infer<typeof subagentPolicySchema>;
+export const defaultAntigravityAppDataDir = 'crossnode';
 export const antigravitySubagentPolicySchema = subagentPolicySchema;
 export type AntigravitySubagentPolicy = SubagentPolicy;
 
@@ -40,6 +41,7 @@ export const environmentKeySchema = z
         'DSH_HOME',
         'CODEX_HOME',
         'CLAUDE_CONFIG_DIR',
+        'GROK_HOME',
         'HOME',
         'USERPROFILE',
         'HOMEDRIVE',
@@ -85,6 +87,15 @@ export const nativeConfigSchema = z.discriminatedUnion('kind', [
     kind: z.literal('minimax'),
     data_dir: absolutePath.optional(),
     profile: configurationName.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal('zcode'),
+    data_dir: absolutePath.optional(),
+    profile: configurationName.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal('grok'),
+    grok_home: absolutePath.optional(),
   }).strict(),
   z
     .object({
@@ -181,7 +192,12 @@ export const agentProfileSchema = z
         message: 'DSH settings are only valid for DeepseekHarness.',
       });
     if (profile.provider === 'antigravity') {
-      if (profile.web_search !== 'disabled') context.addIssue({code:'custom',path:['web_search'],message:'Antigravity native web search is not exposed by this adapter.'});
+      if (profile.web_search === 'cached')
+        context.addIssue({
+          code: 'custom',
+          path: ['web_search'],
+          message: 'Antigravity supports disabled or live web search, not cached search.',
+        });
       // reasoning_effort maps to ACP `thought_level`; the runtime accepts it only
       // when the selected model advertises that value.
     }
@@ -192,6 +208,21 @@ export const agentProfileSchema = z
           path: ['web_search'],
           message: 'MiniMax native web search is not exposed by this adapter.',
         });
+    }
+    if (profile.provider === 'zcode') {
+      if (profile.web_search !== 'disabled')
+        context.addIssue({
+          code: 'custom',
+          path: ['web_search'],
+          message: 'ZCode native web search is not exposed by this adapter.',
+        });
+    }
+    if (profile.provider === 'grok' && profile.web_search === 'cached') {
+      context.addIssue({
+        code: 'custom',
+        path: ['web_search'],
+        message: 'Grok Build supports disabled or live web search, not cached search.',
+      });
     }
     if (profile.provider === 'dsh') {
       if (

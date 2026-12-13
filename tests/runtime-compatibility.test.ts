@@ -83,6 +83,30 @@ function evidence(
   };
 }
 
+test('a saved Codex pin refresh preserves the thread store and both verified histories', () => {
+  const native = { kind: 'codex' as const, home: 'C:/fixture/home', profile: 'work' };
+  const previous = snapshot('codex', { native_config: { ...native, config_sha256: pin('a') } });
+  const current = snapshot('codex', { native_config: { ...native, config_sha256: pin('b') } });
+  assert.equal(compareRuntimeCompatibility(previous, current).compatible, false);
+  current.profile_revision++;
+  assert.equal(compareRuntimeCompatibility(previous, current).compatible, true);
+  for (const item of [previous, current]) item.resume_compatibility = buildResumeCompatibility(item);
+  const history = clone([previous, current]);
+  assert.equal(compareRuntimeCompatibility(previous, current).compatible, true);
+  assert.equal(compareRuntimeCompatibility(current, previous).compatible, false);
+  assert.deepEqual([previous, current], history);
+  for (const override of [
+    { home: 'C:/other' }, { profile: 'personal' }, { config_sha256: undefined },
+  ]) {
+    const other = snapshot('codex', { native_config: { ...native, config_sha256: pin('c'), ...override } });
+    other.profile_revision++;
+    assert.equal(compareRuntimeCompatibility(previous, other, { allowInferenceChange: true }).compatible, false);
+  }
+  const tampered = clone(current);
+  if (tampered.runtime.native_config?.kind === 'codex') tampered.runtime.native_config.config_sha256 = pin('d');
+  assert.equal(compareRuntimeCompatibility(previous, tampered).reason, 'INVALID_RUNTIME_SNAPSHOT');
+});
+
 test('legacy sessions without an Agent profile preserve nullish compatibility', () => {
   assert.equal(compareRuntimeCompatibility(null, undefined).compatible, true);
   assert.equal(compareRuntimeCompatibility(undefined, null).compatible, true);
@@ -468,6 +492,26 @@ test('route migration evidence must still bind the selected route, model and imm
     {effective_environment_keys:['UNAUTHORIZED_KEY']}])
     assert.equal(compareRuntimeCompatibility(previous,current,{...options,
       dshEvidence:{previous:dshEvidence.previous,current:{...dshEvidence.current,...changed}}}).reason,'INVALID_DSH_EVIDENCE');
+});
+
+test('Antigravity implicit app directory matches its saved default after verifying both original contracts', () => {
+  const profile = (app?: string, home = 'C:/fixture/.gemini') => {
+    const value = snapshot('antigravity', { native_config: {
+      kind: 'antigravity', gemini_dir: home, ...(app ? { app_data_dir: app } : {}),
+    } });
+    value.resume_compatibility = buildResumeCompatibility(value);
+    return value;
+  };
+  const legacy = profile(), saved = profile('crossnode');
+  saved.profile_revision++;
+  const original = clone(legacy);
+  assert.equal(compareRuntimeCompatibility(legacy, saved).compatible, true);
+  assert.equal(compareRuntimeCompatibility(saved, profile()).compatible, true);
+  assert.deepEqual(legacy, original);
+  assert.equal(compareRuntimeCompatibility(legacy, profile('other')).reason, 'RUNTIME_CHANGED');
+  assert.equal(compareRuntimeCompatibility(legacy, profile('crossnode', 'C:/other')).reason, 'RUNTIME_CHANGED');
+  const forged = { ...saved, resume_compatibility: legacy.resume_compatibility };
+  assert.equal(compareRuntimeCompatibility(legacy, forged).reason, 'INVALID_RUNTIME_SNAPSHOT');
 });
 
 test('Antigravity subagent_policy is accepted in v1 runtime compatibility and treated as an inference option on resume', () => {

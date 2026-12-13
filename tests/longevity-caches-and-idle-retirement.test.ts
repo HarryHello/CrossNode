@@ -419,6 +419,40 @@ test('local idle retirement fences racing input so new turn waits and dispatches
   assert.deepEqual(dispatched, ['follow-up turn']);
 });
 
+test('capacity favors active selection, repeated visits and a confirmed reusable CLI over an unused spare',async t=>{
+  const {pool,internal,addLocal,dropped}=makeLocalFixture(t);
+  const now=Date.now();
+  const spare=addLocal('unused','codex',{prewarm:{},lastSessionId:undefined,completedNativeId:undefined,directory:'warm',idleAt:now});
+  const claimed=addLocal('claimed','codex',{prewarm:{},lastSessionId:undefined,completedNativeId:undefined,directory:'other'});
+  internal.freshPreparations.set(spare.key,{directory:'warm',mode:'resume',claimed:false});
+  internal.freshPreparations.set(claimed.key,{directory:'other',mode:'resume',claimed:true});
+  const observations:any[]=[];
+  pool.canHibernateRuntime=input=>{observations.push(input);return {allowed:true,reason:'settled'}};
+  addLocal('unproven','dsh',{idleAt:now});
+  addLocal('older','codex',{idleAt:now-10000});
+  const frequent=addLocal('frequent','claude');
+  const focus=addLocal('focused','codex');
+  for(let i=0;i<5;i++){pool.noteResidentSelection('frequent');pool.noteResidentSelection('focused')}
+  frequent.idleAt=now-30000;focus.idleAt=now-40000;
+  try {
+    for(const count of [5,4,3,2])await internal.trimResidentCapacity(count);
+    assert.deepEqual(dropped.map(d=>d.key),['unused','unproven','older','frequent']);
+    assert.equal(observations[0].unclaimedResumePrewarm,true);
+    assert.ok(internal.entries.has('claimed')&&internal.entries.has('focused'));
+  } finally { internal.freshPreparations.clear(); }
+});
+
+test('stale selections return to LRU and cannot defeat existing warm-pool tiers',async t=>{
+  const {pool,internal,addLocal,dropped}=makeLocalFixture(t);
+  const old=addLocal('stale','codex');addLocal('ordinary','codex');
+  addLocal('lower','codex');
+  pool.noteResidentSelection('stale');old.selectedAt=Date.now()-310000;old.idleAt=1;
+  pool.noteResidentSelection('lower');
+  pool.warmPoolEvictionScore=id=>id==='lower'?-1:0;
+  await internal.trimResidentCapacity(2);await internal.trimResidentCapacity(1);
+  assert.deepEqual(dropped.map(d=>d.key),['lower','stale']);
+});
+
 test('trimResidentCapacity respects canHibernateRuntime for local runtimes of all providers', async (t) => {
   const f = makeLocalFixture(t, 60_000);
   f.addLocal('local-protected', 'antigravity', { idleAt: 100 });
@@ -433,4 +467,36 @@ test('trimResidentCapacity respects canHibernateRuntime for local runtimes of al
   assert.equal(f.internal.entries.has('local-protected'), true, 'protected local runtime must remain');
   assert.equal(f.internal.entries.has('local-reclaimable-agy'), false, 'eligible local antigravity must be evicted');
   assert.equal(f.internal.entries.has('local-reclaimable-claude'), false, 'eligible local claude must be evicted');
+});
+
+test('trimResidentCapacity does not leak settled trimmingEntries or spin when canHibernateRuntime synchronously denies a durable/remote runtime', async (t) => {
+  const f = makeLocalFixture(t, 60_000);
+  f.addLocal('remote-protected', 'antigravity', {
+    node: 'node-remote-1',
+    durable: true,
+    idleAt: 100,
+  });
+  f.addLocal('local-reclaimable', 'codex', {
+    node: 'local',
+    durable: false,
+    idleAt: 200,
+  });
+  f.pool.canHibernateRuntime = ({ conversationId }) => ({
+    allowed: conversationId !== 'remote-protected',
+    reason: conversationId === 'remote-protected' ? 'subagent_unsettled' : 'settled',
+  });
+
+  // Excess of 1 with target=1 (2 entries -> picks oldest 'remote-protected' first).
+  // Previously, the async IIFE finished synchronously without hitting await, so finally ran
+  // before trimmingEntries.set(entry, task), leaking an already-resolved Promise into
+  // trimmingEntries and deadlocking the while loop in an infinite microtask spin.
+  await f.internal.trimResidentCapacity(1);
+  assert.equal(f.internal.trimmingEntries.size, 0, 'trimmingEntries must have no leaked settled promises');
+  assert.equal(f.internal.entries.has('remote-protected'), true, 'protected remote durable runtime must remain');
+  assert.equal(f.internal.entries.has('local-reclaimable'), false, 'next eligible runtime must be evicted');
+
+  // Calling trimResidentCapacity again when only the protected remote runtime remains must terminate cleanly.
+  await f.internal.trimResidentCapacity(0);
+  assert.equal(f.internal.trimmingEntries.size, 0);
+  assert.equal(f.internal.entries.has('remote-protected'), true);
 });

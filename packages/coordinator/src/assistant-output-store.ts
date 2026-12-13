@@ -4,7 +4,7 @@ import type { AssistantOutput } from '../../contracts/src/assistant-output.ts';
 import { assistantOutputView, projectAssistantOutput } from './assistant-output.ts';
 import type { AssistantOutputProjection } from './assistant-output.ts';
 
-type Provider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax';
+type Provider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax' | 'zcode' | 'grok';
 // Version 7 retains Claude record UUIDs and applies explicit retractions.
 // Codex 8 also projects native plan items previously ignored after the cursor.
 // Claude 9 merges a per-block text snapshot into its stream instead of duplicating it.
@@ -89,7 +89,7 @@ export class AssistantOutputStore {
     // Reuse SQL compilation, never query results. Preparing on first use also
     // preserves construction before the source session tables are initialized.
     const provider = (this.provider ??= this.db.prepare('SELECT provider FROM agent_sessions WHERE id=?')).get(sessionId)?.provider;
-    if (provider !== 'claude' && provider !== 'codex' && provider !== 'dsh' && provider !== 'antigravity' && provider !== 'minimax')
+    if (provider !== 'claude' && provider !== 'codex' && provider !== 'dsh' && provider !== 'antigravity' && provider !== 'minimax' && provider !== 'zcode' && provider !== 'grok')
       return legacyAssistantOutput(legacyText, status, truncated);
     const cacheVersion = provider === 'dsh' ? DSH_CACHE_VERSION : PLAN_CACHE_VERSION;
     const cached = (this.cachedView ??= this.db.prepare('SELECT * FROM assistant_output_views WHERE session_id=?')).get(sessionId);
@@ -211,5 +211,12 @@ export class AssistantOutputStore {
       return !legacyText.trim() && projected && !rebuilding && !malformed ? projected : fallback;
     }
     return assistantOutputView(projection);
+  }
+
+  cursor(sessionId: string): number {
+    const mem = this.memCache.get(sessionId);
+    if (mem) return mem.cursor;
+    const row = (this.cachedView ??= this.db.prepare('SELECT * FROM assistant_output_views WHERE session_id=?')).get(sessionId);
+    return typeof row?.event_cursor === 'number' ? row.event_cursor : 0;
   }
 }

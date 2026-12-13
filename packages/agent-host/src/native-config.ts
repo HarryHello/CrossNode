@@ -15,6 +15,9 @@ import {
 } from './dsh-native.ts';
 import type { RuntimeSettings } from './runtime-settings.ts';
 import { minimaxDataDirectory } from './minimax-account.ts';
+import { zcodeDataDirectory } from './zcode-account.ts';
+import { grokHomeDirectory } from './grok-account.ts';
+import { codexConfigBinding } from './codex-config-binding.ts';
 
 export const nativeContentHash = (bytes: string | Buffer) =>
   'sha256:' + createHash('sha256').update(bytes).digest('hex');
@@ -446,6 +449,30 @@ export async function inspectNativeConfiguration(
       reason: 'NATIVE_CONFIG_DIRECTORY_REFERENCE',
     };
   }
+  if (native.kind === 'zcode') {
+    if (native.data_dir) await existingDirectory(native.data_dir);
+    const directory = zcodeDataDirectory(native, source);
+    return {
+      ...base,
+      reference: directory,
+      profile: native.profile ?? null,
+      status: 'valid',
+      binding_status: 'not_applicable',
+      reason: 'NATIVE_CONFIG_DIRECTORY_REFERENCE',
+    };
+  }
+  if (native.kind === 'grok') {
+    if (native.grok_home) await existingDirectory(native.grok_home);
+    const directory = grokHomeDirectory(native, source);
+    return {
+      ...base,
+      reference: directory,
+      profile: null,
+      status: 'valid',
+      binding_status: 'not_applicable',
+      reason: 'NATIVE_CONFIG_DIRECTORY_REFERENCE',
+    };
+  }
   if (native.kind === 'dsh') {
     const { provider: selected, contentHash } = await readDshProviderReference(
       native,
@@ -478,27 +505,40 @@ export async function inspectNativeConfiguration(
     : null;
   // Codex >=0.134 uses a named <profile>.config.toml layered over config.toml.
   // No fallback to older [profiles] syntax: silently pinning the wrong input is unsafe.
-  const composite = {
-    format: 'codex-native-config-v1',
-    base: config ? nativeContentHash(config) : null,
-    profile: native.profile ?? null,
-    overlay: selected ? nativeContentHash(selected) : null,
-  };
-  const contentHash = nativeContentHash(JSON.stringify(composite));
-  requirePin(contentHash, native.config_sha256, requirePinned);
+  const binding = codexConfigBinding(config, native.profile, selected, native.config_sha256);
+  let matches = binding.matches;
+  // A v1/v2 digest cannot reveal its package version after a restart. Remember
+  // just that number outside CODEX_HOME. The cache is an untrusted hint: only
+  // a complete reconstruction of the pinned digest can authorize a launch.
+  const legacy = binding.legacyStore;
+  if (legacy && native.config_sha256 && source.LOCALAPPDATA && path.isAbsolute(source.LOCALAPPDATA)) {
+    const dir = path.join(source.LOCALAPPDATA, 'Crossnode', 'cache', 'codex-store-versions');
+    const file = path.join(dir, native.config_sha256.slice(7) + '.txt');
+    if (!matches) {
+      const hint = await configurationBytes(file, true).catch(() => null);
+      if (hint) matches = legacy.matchesVersion(hint.toString('utf8'));
+    } else if (requirePinned && legacy.previousVersion) {
+      const version = legacy.previousVersion;
+      await fs.access(file).catch(async () => {
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(file, version, { flag: 'wx' });
+      }).catch(() => undefined);
+    }
+  }
+  if (!matches && native.config_sha256 && binding.matchesPriorBase) {
+    const backup = await configurationBytes(path.join(home, 'config.toml.bak'), true).catch(() => null);
+    if (backup) matches = binding.matchesPriorBase(backup);
+  }
+  const { contentHash } = binding;
+  if (!matches) requirePin(contentHash, native.config_sha256, requirePinned);
   return {
     ...base,
     reference: home,
     profile: native.profile ?? null,
     status: 'valid',
     content_hash: contentHash,
-    binding_status: native.config_sha256
-      ? native.config_sha256 === contentHash
-        ? 'pinned'
-        : 'changed'
-      : 'unpinned',
-    reason:
-      native.config_sha256 && native.config_sha256 !== contentHash ? 'NATIVE_CONFIG_CHANGED' : null,
+    binding_status: !native.config_sha256 ? 'unpinned' : matches ? 'pinned' : 'changed',
+    reason: native.config_sha256 && !matches ? 'NATIVE_CONFIG_CHANGED' : null,
   };
 }
 
@@ -577,6 +617,12 @@ export async function nativeAgentEnvironment(
     if (native?.kind === 'minimax' && native.data_dir) environment.MINIMAX_DATA_DIR = native.data_dir;
     environment.MCODE_DISABLE_TELEMETRY = '1';
     environment.DO_NOT_TRACK = '1';
+  }
+  if (provider === 'zcode') {
+    if (native?.kind === 'zcode' && native.data_dir) environment.ZCODE_DATA_BASE_DIR = native.data_dir;
+  }
+  if (provider === 'grok') {
+    if (native?.kind === 'grok' && native.grok_home) environment.GROK_HOME = native.grok_home;
   }
   for (const name of inspected.environment_keys)
     if (!runtime.environment_keys.includes(name) || !environment[name])

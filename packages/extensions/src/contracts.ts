@@ -4,7 +4,7 @@ import { id } from '../../contracts/src/index.ts';
 export const MAX_SKILL_BYTES = 1024 * 1024;
 export const MAX_SKILL_FILE_BYTES = 256 * 1024;
 export const MAX_SKILL_FILES = 128;
-export const ALL_EXTENSION_PROVIDERS = ['claude', 'codex', 'dsh', 'antigravity', 'minimax'] as const;
+export const ALL_EXTENSION_PROVIDERS = ['claude', 'codex', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok'] as const;
 export const extensionProviderSchema = z.enum(ALL_EXTENSION_PROVIDERS);
 export type ExtensionProvider = z.infer<typeof extensionProviderSchema>;
 const revision = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -23,7 +23,6 @@ const cleanText = z
   .regex(/^[^\x00-\x1f\x7f]+$/);
 const uniqueIds = z
   .array(id)
-  .max(256)
   .refine((values) => new Set(values).size === values.length, 'IDs must be unique.');
 const absolutePath = cleanText.refine(
   (value) =>
@@ -342,8 +341,8 @@ export const extensionSnapshotSchema = z
   .object({
     schema_version: z.literal(1),
     context: extensionResolveSchema,
-    extensions: z.array(extensionRecordSchema).max(256),
-    bindings: z.array(extensionBindingRecordSchema).max(1000),
+    extensions: z.array(extensionRecordSchema),
+    bindings: z.array(extensionBindingRecordSchema),
     denied_ids: uniqueIds,
     snapshot_hash: digest,
   })

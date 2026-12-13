@@ -63,7 +63,7 @@ test('a parked resource is single-use and claimed ownership is not closed by slo
   assert.deepEqual(states,['preparing','ready','claimed']);
 });
 
-test('first input never waits for pending prewarm and late completion is disposed without adoption', async () => {
+test('immediate take opts out of waiting and disposes late completion', async () => {
   let resolve!: (v:PreparedRuntime<string>)=>void;
   let signal!:AbortSignal;
   let closed = 0;
@@ -79,6 +79,82 @@ test('first input never waits for pending prewarm and late completion is dispose
   assert.equal(closed,1);
   assert.equal(slot.take('same'),undefined);
 });
+
+function pendingSlot() {
+  let finish!: (value: PreparedRuntime<string>) => void;
+  let preparing!: AbortSignal;
+  let closed = 0;
+  const turn = new AbortController();
+  const slot = new RuntimePrewarmSlot<string>({expiresAt:Date.now()+30000,signal:new AbortController().signal,
+    prepare: (signal, identify) => {
+      preparing = signal;
+      identify('startup');
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  return {slot, turn, preparing, closed:()=>closed,
+    finish:()=>finish({identity:'final',value:'runtime',close:async()=>{closed++;}}),
+    join:(startupIdentity='startup', identity='final')=>slot.handoff(async()=>({startupIdentity,identity}),turn.signal)};
+}
+
+test('pending handoff checks the final identity, accepts startup refresh and transfers once', async () => {
+  const f = pendingSlot();
+  let reads = 0;
+  const first = f.slot.handoff(async()=>({ startupIdentity:'startup', identity:++reads===1?'old':'final' }),f.turn.signal);
+  assert.equal(await f.join(),undefined);
+  f.finish();
+  assert.equal(await first,'runtime');
+  assert.equal(reads,2);
+  await f.slot.close();
+  assert.equal(f.closed(),0);
+});
+
+test('a ready handoff reads identity just once; changed identity during a wait prevents adoption', async () => {
+  const ready = pendingSlot();
+  ready.finish(); await tick();
+  let reads = 0;
+  assert.equal(await ready.slot.handoff(async()=>{reads++;return {startupIdentity:'startup',identity:'final'};},ready.turn.signal),'runtime');
+  assert.equal(reads,1);
+  await ready.slot.close();
+  const stale = pendingSlot();
+  const joined = stale.join('startup','changed');
+  await tick(); stale.finish();
+  assert.equal(await joined,undefined);
+  await stale.slot.close();
+  assert.equal(stale.closed(),1);
+});
+
+test('durable shutdown wakes a waiting turn but drains late preparation before releasing ownership', async () => {
+  const f = pendingSlot();
+  const joined = f.join();
+  await tick();
+  let released = false;
+  const drain = f.slot.close({drainPreparation:true}).then(()=>{released=true;});
+  assert.equal(await joined,undefined);
+  assert.equal(released,false);
+  f.finish();
+  await drain;
+  assert.equal(f.closed(),1);
+});
+
+for (const reason of ['mismatch','abort','timeout','discard','shutdown'] as const) {
+  test(`pending handoff: ${reason} wakes the sender even if preparation ignores abort`,{timeout:2000},async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f = pendingSlot();
+    const joined = f.join(reason==='mismatch'?'other':'startup');
+    await new Promise(resolve=>setImmediate(resolve));
+    if (reason==='abort') f.turn.abort();
+    if (reason==='discard') f.slot.discard();
+    if (reason==='timeout') t.mock.timers.tick(1000);
+    if (reason==='shutdown') await f.slot.close();
+    if (reason==='abort') await assert.rejects(joined,{name:'AbortError'});
+    else assert.equal(await joined,undefined);
+    assert.ok(f.preparing.aborted);
+    f.finish(); await new Promise(resolve=>setImmediate(resolve));
+    await f.slot.close();
+    assert.equal(f.closed(),1);
+  });
+}
 
 test('stale configuration is disposed and cannot be reclaimed with an old identity', async () => {
   let closed=0;
@@ -141,4 +217,110 @@ test('identity ignores only the changing gate endpoint and detects permission, M
     await fs.writeFile(path.join(project,'.claude/settings.json'),JSON.stringify({permissions:{defaultMode:'plan'}}));
     assert.notEqual((await runtimePrewarmIdentity(input)).identity,first);
   } finally {await fs.rm(directory,{recursive:true,force:true});}
+});
+
+test('non-Claude prewarm inputs (codex, antigravity, grok, minimax) omit MCP template and preserve identity across model/effort changes', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-prewarm-multi-'));
+  try {
+    const grokHome = path.join(directory, 'grok-home');
+    await fs.mkdir(grokHome);
+    const authFile = path.join(grokHome, 'auth.json');
+    await fs.writeFile(authFile, '{"token":"v1"}\n', 'utf8');
+
+    for (const provider of ['codex', 'antigravity', 'grok', 'minimax','zcode'] as const) {
+      const parsed = runtimePrewarmInputSchema.safeParse({
+        provider,
+        executable: process.execPath,
+        native_cwd: directory,
+      });
+      assert.equal(parsed.success, true, `${provider} should parse without mcp_config or native_controls`);
+      assert.equal(
+        runtimePrewarmInputSchema.safeParse({
+          provider,
+          executable: process.execPath,
+          native_controls: { provider: 'claude', permission_mode: 'default' },
+        }).success,
+        false,
+        `${provider} must reject mismatched native_controls.provider`,
+      );
+      for (const forbidden of ['prompt', 'resume', 'fork']) {
+        assert.equal(
+          runtimePrewarmInputSchema.safeParse({ provider, executable: process.execPath, [forbidden]: 'x' }).success,
+          false,
+        );
+      }
+    }
+
+    const grokBase = runtimePrewarmInputSchema.parse({
+      provider: 'grok',
+      executable: process.execPath,
+      native_cwd: directory,
+      model: 'grok-4.7',
+      native_controls: { provider: 'grok', permission_mode: 'auto' },
+      runtime: {
+        reasoning_effort: 'medium',
+        native_config: { kind: 'grok', grok_home: grokHome },
+      },
+    });
+    const first = await runtimePrewarmIdentity(grokBase);
+    assert.equal(first.scope, null);
+
+    // Changing model or reasoning_effort before send must NOT invalidate a parked non-Claude prewarm.
+    const differentInference = await runtimePrewarmIdentity({
+      ...grokBase,
+      model: 'composer-2.5',
+      runtime: { ...grokBase.runtime!, reasoning_effort: 'high' },
+    });
+    assert.equal(differentInference.identity, first.identity);
+
+    // Changing permission_mode MUST invalidate.
+    const differentMode = await runtimePrewarmIdentity({
+      ...grokBase,
+      native_controls: { provider: 'grok', permission_mode: 'full_access' },
+    });
+    assert.notEqual(differentMode.identity, first.identity);
+
+    // Real auth.json rewrite MUST invalidate.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await fs.writeFile(authFile, '{"token":"v2-rotated"}\n', 'utf8');
+    const rotated = await runtimePrewarmIdentity(grokBase);
+    assert.notEqual(rotated.identity, first.identity);
+
+    // MiniMax: preserves identity across model/effort changes, invalidates when Windows .cmd sibling `current` switches release.
+    const minimaxBin = path.join(directory, 'minimax-bin');
+    const minimaxData = path.join(directory, 'minimax-data');
+    await fs.mkdir(minimaxBin);
+    await fs.mkdir(minimaxData);
+    const mcodeCmd = path.join(minimaxBin, 'mcode.cmd');
+    const currentFile = path.join(minimaxBin, 'current');
+    await fs.writeFile(mcodeCmd, '@echo off\n', 'utf8');
+    await fs.writeFile(currentFile, '0.8.5\n', 'utf8');
+    await fs.writeFile(path.join(minimaxData, 'config.yaml'), 'region: cn\n', 'utf8');
+
+    const minimaxBase = runtimePrewarmInputSchema.parse({
+      provider: 'minimax',
+      executable: mcodeCmd,
+      native_cwd: directory,
+      model: 'MiniMax-M2.5',
+      runtime: {
+        reasoning_effort: 'medium',
+        native_config: { kind: 'minimax', data_dir: minimaxData, profile: 'default' },
+      },
+    });
+    const mmFirst = await runtimePrewarmIdentity(minimaxBase);
+    assert.equal(mmFirst.scope, null);
+    const mmDifferentInference = await runtimePrewarmIdentity({
+      ...minimaxBase,
+      model: 'MiniMax-M2.5-Highspeed',
+      runtime: { ...minimaxBase.runtime!, reasoning_effort: 'high' },
+    });
+    assert.equal(mmDifferentInference.identity, mmFirst.identity);
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await fs.writeFile(currentFile, '0.8.6-next\n', 'utf8');
+    const mmUpgraded = await runtimePrewarmIdentity(minimaxBase);
+    assert.notEqual(mmUpgraded.identity, mmFirst.identity);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 });

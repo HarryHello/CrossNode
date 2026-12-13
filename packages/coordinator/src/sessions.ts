@@ -32,8 +32,10 @@ import { localAgentExecution, observeMacRuntime } from './local-agent-execution.
 import { claudeNativeInputError, normalizeClaudeEvent } from '../../agent-host/src/claude.ts';
 import { normalizeAntigravityEvent } from '../../agent-host/src/antigravity-events.ts';
 import { normalizeMinimaxEvent } from '../../agent-host/src/minimax-events.ts';
+import { normalizeZcodeEvent } from '../../agent-host/src/zcode-events.ts';
+import { normalizeGrokEvent } from '../../agent-host/src/grok-events.ts';
 import { nativeTitleEvent } from '../../agent-host/src/native-title.ts';
-import {readAntigravityPromptAnchor,readClaudePromptAnchor,readCodexPromptAnchor,readMinimaxPromptAnchor,retainedRuntimeContext,runtimeContextReceiptSchema} from '../../agent-host/src/runtime-context-receipt.ts';
+import {readAntigravityPromptAnchor,readClaudePromptAnchor,readCodexPromptAnchor,readMinimaxPromptAnchor,readZcodePromptAnchor,readGrokPromptAnchor,retainedRuntimeContext,runtimeContextReceiptSchema} from '../../agent-host/src/runtime-context-receipt.ts';
 import { normalizeCodexEvent } from '../../agent-host/src/codex.ts';
 import {codexNativeGoalStateSchema,codexNativeGoalResultSchema} from '../../contracts/src/codex-native-goal.ts';
 import { sessionTimeoutSchema } from '../../agent-host/src/session-time-limit.ts';
@@ -81,6 +83,7 @@ import {
   recordedSessionActivity,
   advanceNativeActivity,
 } from './session-activity.ts';
+import { dshFailureCause } from '../../contracts/src/dsh-failure.ts';
 import type { ActivityHint, SessionActivity, NativeActivityState } from './session-activity.ts';
 import { ApprovalAwareClock } from './approval-clock.ts';
 import { ConversationRuntimes, verifyLocalRuntimeStopped, verifyRemoteRuntimeStopped } from './conversation-runtimes.ts';
@@ -115,6 +118,61 @@ const durableTurnSchema=z.object({
 }).strict();
 export type SessionDurableTurn=z.infer<typeof durableTurnSchema>;
 
+/** Compute an isolated per-conversation DSH home inside the conversation's runtime directory. */
+export function conversationDshHomePath(
+  runtimeDirectory: string,
+  nodeId: string,
+  remotePlatform?: 'linux' | 'windows',
+): string {
+  if (nodeId === 'local') return path.join(runtimeDirectory, 'dsh-home');
+  if (remotePlatform === 'windows') {
+    return runtimeDirectory.includes('\\') && !runtimeDirectory.includes('/')
+      ? path.win32.join(runtimeDirectory, 'dsh-home')
+      : runtimeDirectory.replace(/[\\/]+$/, '') + '/dsh-home';
+  }
+  return path.posix.join(runtimeDirectory, 'dsh-home');
+}
+
+function sameDshHomePath(
+  left: string | undefined,
+  right: string,
+  nodeId: string,
+  remotePlatform?: 'linux' | 'windows',
+): boolean {
+  if (!left) return false;
+  if ((nodeId === 'local' && process.platform === 'win32') || (nodeId !== 'local' && remotePlatform === 'windows'))
+    return path.win32.normalize(left).toLowerCase() === path.win32.normalize(right).toLowerCase();
+  return path.posix.normalize(left) === path.posix.normalize(right);
+}
+
+function withConversationDshHome(
+  snapshot: AgentRuntimeSnapshot,
+  home: string,
+): AgentRuntimeSnapshot {
+  if (snapshot.provider !== 'dsh' || !snapshot.runtime.dsh) return snapshot;
+  if (snapshot.runtime.dsh.home === home) return snapshot;
+  const nextRuntime: AgentRuntimeSnapshot['runtime'] = {
+    ...snapshot.runtime,
+    dsh: { ...snapshot.runtime.dsh, home },
+  };
+  const nextBinding = {
+    provider: snapshot.provider,
+    node_id: snapshot.node_id,
+    node_runtime_hash: snapshot.node_runtime_hash,
+    executable: snapshot.executable,
+    executable_args: snapshot.executable_args,
+    model: snapshot.model,
+    runtime: nextRuntime,
+  };
+  const updated: AgentRuntimeSnapshot = {
+    ...snapshot,
+    runtime: nextRuntime,
+    runtime_hash: hash(canonical(nextBinding)),
+  };
+  updated.resume_compatibility = buildResumeCompatibility(updated);
+  return updated;
+}
+
 /** Persisted candidates only. The runtime separately proves lease ownership and process absence. */
 export function localDshRecoveryDirectories(db: DatabaseSync, home: string): string[] {
   const normalize = (value: unknown): string | null => {
@@ -131,8 +189,9 @@ export function localDshRecoveryDirectories(db: DatabaseSync, home: string): str
   for (const row of rows) {
     try {
       const snapshot = JSON.parse(String(row.agent_profile_json));
+      const effectiveHome = snapshot?.runtime?.swarm?.ephemeral_dsh_home ?? snapshot?.runtime?.dsh?.home;
       if (snapshot?.provider !== 'dsh' || snapshot.node_id !== 'local' ||
-          normalize(snapshot.runtime?.dsh?.home) !== expected) continue;
+          normalize(effectiveHome) !== expected) continue;
       const directory = normalize(row.runtime_directory);
       if (!directory || seen.has(directory)) continue;
       seen.add(directory);
@@ -156,6 +215,7 @@ function compatibilityChanges(fields: string[]) {
       ...new Set(
         fields.map((field) => {
           if (field === 'compatibility') return '会话版本或校验信息';
+          if (field === 'runtime.native_config.config_sha256') return 'Codex 配置版本';
           if (/connection|environment|native_config/.test(field)) return '模型通道或账号配置';
           if (/node/.test(field)) return '运行节点';
           if (/executable/.test(field)) return 'Agent 程序位置';
@@ -219,8 +279,8 @@ export const sessionSchema = z
       .nullable()
       .default(900000),
     idempotency_key: id,
-    extension_ids: z.array(id).max(256).optional(),
-    disabled_extension_ids: z.array(id).max(256).optional(),
+    extension_ids: z.array(id).optional(),
+    disabled_extension_ids: z.array(id).optional(),
     expected_extensions_hash: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/)
@@ -264,6 +324,7 @@ interface Live {
   grant_id: string;
   runtimeDirectory: string;
   last_activity_at: string;
+  localProcessAlive?: () => boolean;
   activityTick: number;
   lastHostEvent: number;
   inactivity_warning: boolean;
@@ -329,6 +390,10 @@ export class Sessions {
   private drainingLeaseHosts = new Map<string, Host>();
   private leaseSweepTimer: ReturnType<typeof setInterval> | undefined;
   private durableNotifications:Array<{id:string;kind:string;payload:unknown}>|undefined;
+  readonly presentationTime = {messages:0,detail:0,lists:0};
+  readonly sendAdmission = new Map<string, {
+    conversation:string; receivedAt:number; started:number; ready:number; admitted:number;
+  }>();
   private readonly eventListeners = new Map<string, Set<() => void>>();
   /** Wake live readers only after the event and conversation projection are durable. */
   subscribe(id: string, listener: () => void): () => void {
@@ -359,6 +424,7 @@ export class Sessions {
   nodes: Nodes;
   profiles?: AgentProfiles;
   extensions?: ManagedExtensions;
+  private attachmentReader?: Artifacts;
   memoryPromptContext?: (input: {
     project_id: string;
     agent_profile_id?: string | null;
@@ -695,6 +761,73 @@ export class Sessions {
   /** An ended turn can still own a resident cloud CLI after a Host restart.
    * Select the latest owner of the directory, never an older settled turn
    * behind a live/uncertain owner. Retirement restores no execution authority. */
+  async prepareHistoryDirectory(conversationId:string,projectId:string,nodeId:string,sessionId:string) {
+    const last = this.db.prepare(`SELECT s.runtime_directory FROM agent_sessions s JOIN conversation_turns t ON t.id=s.id
+      WHERE t.conversation_id=? AND s.id=? AND s.project_id=? AND s.node_id=?`).get(conversationId,sessionId,projectId,nodeId);
+    if (typeof last?.runtime_directory !== 'string') return false;
+    const owner = this.retainedDurableRuntime(conversationId,nodeId,last.runtime_directory);
+    if (!owner) return true;
+    return this.conversationRuntimes.inspectHistoryOwner(owner,()=>this.markOwnedDurableRuntimeStopped(owner.record));
+  }
+
+  /** Select only the successful, visible Codex head. Never speculate across a
+   * fork, maintenance turn, goal, checkout change or hidden later edit. The
+   * regular send path resolves its own boundary independently. */
+  codexStandbyTarget(conversationId:string,projectId:string,profile:AgentRuntimeSnapshot,source:string) {
+    if (profile.provider!=='codex' || profile.runtime.swarm || this.live.has(source)) return;
+    const row=this.db.prepare(`SELECT s.native_session_id,s.runtime_directory,s.node_runtime_hash,
+      s.agent_profile_json,t.sequence FROM conversation_turns t JOIN agent_sessions s ON t.id=s.id
+      JOIN conversations c ON t.conversation_id=c.id
+      WHERE t.id=? AND t.conversation_id=? AND t.kind='message' AND s.project_id=? AND c.project_id=s.project_id
+      AND s.status='succeeded' AND s.provider='codex' AND s.node_id=? AND c.agent_profile_id=?
+      AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.sidecar_of IS NULL
+      AND COALESCE(c.checkout_id,'primary')=COALESCE(t.checkout_id,'primary')
+      AND COALESCE(c.checkout_generation,1)=COALESCE(t.checkout_generation,1)
+      AND json_extract(s.request_json,'$.native_goal') IS NULL AND json_extract(s.request_json,'$.control') IS NULL
+      AND NOT EXISTS(SELECT 1 FROM conversation_goals g WHERE g.conversation_id=c.id AND g.status='active')
+      AND NOT EXISTS(SELECT 1 FROM conversation_turns newer JOIN agent_sessions a ON newer.id=a.id
+        WHERE newer.conversation_id=c.id AND newer.sequence>t.sequence AND a.native_session_id=s.native_session_id)
+      AND NOT EXISTS(SELECT 1 FROM session_durable_turns d WHERE d.session_id=s.id AND d.state<>'retired')`)
+      .get(source,conversationId,projectId,profile.node_id,profile.profile_id);
+    if (!row || !row.agent_profile_json || typeof row.native_session_id!=='string' ||
+        !/^[A-Za-z0-9_-]{1,200}$/.test(row.native_session_id) || typeof row.runtime_directory!=='string' ||
+        (row.node_runtime_hash??null)!==profile.node_runtime_hash) return;
+    if (profile.node_id!=='local') {
+      const saved=this.db.prepare("SELECT record_json,binding_json FROM session_durable_turns WHERE session_id=? AND state='retired'").get(source);
+      if(!saved)return;
+      const record=durableTurnSchema.parse(JSON.parse(String(saved.record_json)));
+      if(record.conversation_id!==conversationId || record.session_id!==source || record.runtime_directory!==row.runtime_directory)return;
+      this.assertDurableBinding(record,saved.binding_json,this.durableBinding(record).binding);
+      if(this.retainedDurableRuntime(conversationId,profile.node_id,record.runtime_directory))return;
+    }
+    const prior=JSON.parse(String(row.agent_profile_json));
+    if(prior.profile_id!==profile.profile_id || prior.profile_revision!==profile.profile_revision ||
+       prior.runtime_hash!==profile.runtime_hash) return;
+    return {source,native:row.native_session_id,directory:row.runtime_directory};
+  }
+
+  /** Only an exact, retired head may be reused for speculative Claude startup.
+   * The native cwd is also the runtime directory and cannot be substituted. */
+  claudeHistoryTarget(conversationId:string,projectId:string,profile:AgentRuntimeSnapshot,sessionId:string) {
+    if (profile.provider!=='claude' || profile.node_id==='local') return;
+    const saved=this.db.prepare("SELECT record_json,binding_json FROM session_durable_turns WHERE session_id=? AND state='retired'").get(sessionId);
+    if (!saved) return;
+    const record=durableTurnSchema.parse(JSON.parse(String(saved.record_json)));
+    if (record.session_id!==sessionId || record.conversation_id!==conversationId ||
+        record.project_id!==projectId || record.node_id!==profile.node_id) return;
+    const {row,binding}=this.durableBinding(record);
+    this.assertDurableBinding(record,saved.binding_json,binding);
+    const previous=JSON.parse(String(row.agent_profile_json));
+    const request=JSON.parse(String(row.request_json));
+    if (row.status!=='succeeded' || row.provider!=='claude' || previous?.profile_id!==profile.profile_id ||
+        !previous?.runtime_hash || previous.runtime_hash!==profile.runtime_hash || request.control || request.fork_from ||
+        request.materialized_fork || request.native_goal || typeof row.native_session_id!=='string' ||
+        !row.native_session_id || row.native_session_id.length>200 || previous.runtime?.swarm ||
+        this.retainedDurableRuntime(conversationId,profile.node_id,record.runtime_directory) ||
+        [...this.live.values()].some(s=>s.runtimeDirectory===record.runtime_directory)) return;
+    return {source:sessionId,native:row.native_session_id,directory:record.runtime_directory};
+  }
+
   retainedDurableRuntime(conversationId:string,nodeId:string,directory:string):RetainedDurableRuntime|undefined {
     const stored=this.db.prepare(`SELECT d.*,s.project_id,s.provider,s.status AS session_status,s.node_runtime_hash,s.native_session_id,
       s.runtime_directory,s.agent_profile_json FROM session_durable_turns d
@@ -941,6 +1074,8 @@ export class Sessions {
              AND json_extract(payload_json,'$.native.error') IS NOT NULL
              AND COALESCE(json_extract(payload_json,'$.native.is_api_error_message'),1)<>0)
             OR json_extract(payload_json,'$.native.type')='rate_limit_event'
+            OR (json_extract(payload_json,'$.native.type')='system'
+                AND json_extract(payload_json,'$.native.subtype')='api_retry')
           ) ORDER BY seq DESC LIMIT 64`)
         .all(sessionId).map(row=>JSON.parse(String(row.payload_json)).native)
       : [];
@@ -1012,7 +1147,7 @@ export class Sessions {
 
   private recordLateNativeTitle(sessionId: string, payload: { title: string; native_session_id: string; native_title_source?: 'provider' }): void {
     const row = this.db.prepare('SELECT provider,native_session_id FROM agent_sessions WHERE id=?').get(sessionId);
-    if (!row || (row.provider !== 'antigravity' && row.provider !== 'codex' && row.provider !== 'minimax') || !row.native_session_id || row.native_session_id !== payload.native_session_id) return;
+    if (!row || (row.provider !== 'antigravity' && row.provider !== 'codex' && row.provider !== 'minimax' && row.provider !== 'zcode' && row.provider !== 'grok') || !row.native_session_id || row.native_session_id !== payload.native_session_id) return;
     const event = nativeTitleEvent(payload.title, payload.native_session_id, payload.native_title_source ?? 'provider');
     if (!event) return;
     this.event(sessionId, 'title', event);
@@ -1121,15 +1256,15 @@ export class Sessions {
           if(accepted&&'turn_id'in accepted&&(native.params?.threadId!==accepted.native_session_id||native.params?.turn?.id!==accepted.turn_id))
             fail('NATIVE_SESSION_MISMATCH','The recovered Codex result belongs to another accepted turn.');
         }
-        const anchor=row.provider==='claude'?readClaudePromptAnchor(native):row.provider==='codex'?readCodexPromptAnchor(native):row.provider==='antigravity'?readAntigravityPromptAnchor(native):row.provider==='minimax'?readMinimaxPromptAnchor(native):undefined;
-        const retained=['claude','codex','antigravity','minimax'].includes(String(row.provider))?retainedRuntimeContext(native,row.provider as 'claude'|'codex'|'antigravity'|'minimax'):undefined;
+        const anchor=row.provider==='claude'?readClaudePromptAnchor(native):row.provider==='codex'?readCodexPromptAnchor(native):row.provider==='antigravity'?readAntigravityPromptAnchor(native):row.provider==='minimax'?readMinimaxPromptAnchor(native):row.provider==='zcode'?readZcodePromptAnchor(native):row.provider==='grok'?readGrokPromptAnchor(native):undefined;
+        const retained=['claude','codex','antigravity','minimax','zcode','grok'].includes(String(row.provider))?retainedRuntimeContext(native,row.provider as 'claude'|'codex'|'antigravity'|'minimax'|'zcode'|'grok'):undefined;
         if(retained&&(retained.command_id!==record.session_id||retained.lease_sha256!==record.lease_sha256))
           fail('NATIVE_SESSION_MISMATCH','The retained native context belongs to another runtime.');
         const context=anchor??retained;
         if(context&&record.expected_prompt_sha256&&context.prompt_sha256!==record.expected_prompt_sha256)
           fail('NATIVE_SESSION_MISMATCH','The native context anchor belongs to another input.');
         const event=context?{kind:'session.context_confirmed',native_session_id:context.native_session_id}:
-          row.provider==='codex'?this.codexSessionEvent(JSON.parse(String(row.request_json)),native):row.provider==='dsh'?normalizeDshEvent(native):row.provider==='antigravity'?normalizeAntigravityEvent(native):row.provider==='minimax'?normalizeMinimaxEvent(native):this.normalizeOwnedClaudeEvent(record.session_id,native);
+          row.provider==='codex'?this.codexSessionEvent(JSON.parse(String(row.request_json)),native):row.provider==='dsh'?normalizeDshEvent(native):row.provider==='antigravity'?normalizeAntigravityEvent(native):row.provider==='minimax'?normalizeMinimaxEvent(native):row.provider==='zcode'?normalizeZcodeEvent(native):row.provider==='grok'?normalizeGrokEvent(native):this.normalizeOwnedClaudeEvent(record.session_id,native);
         if(event.kind!=='title'&&'native_session_id'in event&&event.native_session_id){
           if((record.native_session_id&&record.native_session_id!==event.native_session_id)||
              (row.native_session_id&&row.native_session_id!==event.native_session_id))fail('NATIVE_SESSION_MISMATCH','Durable runtime returned another native context.');
@@ -1144,7 +1279,7 @@ export class Sessions {
           if(!last||!sameActivity(last,projected))this.event(record.session_id,'session.activity',{...projected,updated_at:new Date().toISOString()});
         }
       }else if(frame.type==='crossnode.runtime.native_title'){
-        if((row.provider==='antigravity'||row.provider==='codex'||row.provider==='minimax')&&typeof frame.native_session_id==='string'&&typeof frame.title==='string'&&
+        if((row.provider==='antigravity'||row.provider==='codex'||row.provider==='minimax'||row.provider==='zcode'||row.provider==='grok')&&typeof frame.native_session_id==='string'&&typeof frame.title==='string'&&
            (!row.native_session_id||row.native_session_id===frame.native_session_id)){
           const title=nativeTitleEvent(frame.title,frame.native_session_id,'provider');
           if(title)this.event(record.session_id,'title',title);
@@ -1199,7 +1334,7 @@ export class Sessions {
     const request=JSON.parse(String(row.request_json));
     const prior=request.resume_from?this.db.prepare('SELECT native_session_id FROM agent_sessions WHERE id=?').get(request.resume_from)?.native_session_id:undefined;
     const source=request.fork_from?this.db.prepare('SELECT native_session_id FROM agent_sessions WHERE id=?').get(request.fork_from.session_id)?.native_session_id:undefined;
-    if(!['claude','codex','antigravity','minimax'].includes(String(row.provider))||('provider'in receipt?receipt.provider:'claude')!==row.provider||receipt.command_id!==record.session_id||receipt.lease_sha256!==record.lease_sha256||
+    if(!['claude','codex','antigravity','minimax','zcode','grok'].includes(String(row.provider))||('provider'in receipt?receipt.provider:'claude')!==row.provider||receipt.command_id!==record.session_id||receipt.lease_sha256!==record.lease_sha256||
         receipt.prompt_sha256!==record.expected_prompt_sha256||
         row.native_session_id&&row.native_session_id!==receipt.native_session_id||
         record.native_session_id&&record.native_session_id!==receipt.native_session_id||
@@ -1576,7 +1711,7 @@ export class Sessions {
       extensions:
         row.extension_snapshot_json && this.extensions
           ? this.extensions.summary(
-              JSON.parse(String(row.extension_snapshot_json)),
+              this.extensions.registry.readSnapshot(String(row.extension_snapshot_json)),
               row.extension_changes_json
                 ? (JSON.parse(String(row.extension_changes_json)) as ExtensionChanges)
                 : null,
@@ -1695,7 +1830,7 @@ export class Sessions {
    * this does not establish that compaction or any model work completed.
    */
   private interruptedCompactParent(row: Record<string, unknown>) {
-    if (row.native_session_id || !['claude', 'codex', 'dsh', 'antigravity', 'minimax'].includes(String(row.provider))) return null;
+    if (row.native_session_id || !['claude', 'codex', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok'].includes(String(row.provider))) return null;
     try {
       const request = JSON.parse(String(row.request_json));
       if (request.control !== 'compact' || typeof request.resume_from !== 'string' || request.fork_from)
@@ -1766,13 +1901,14 @@ export class Sessions {
     if (!matchesNode()) return { stopped: false, reason: 'NODE_CONFIG_CHANGED' };
     if (retried === true) return { stopped: true, reason: 'OWNED_RUNTIME_STOPPED' };
     const profile = row.agent_profile_json ? JSON.parse(String(row.agent_profile_json)) : null;
+    const effectiveDshHome = profile?.runtime?.swarm?.ephemeral_dsh_home ?? profile?.runtime?.dsh?.home;
     if (row.node_id !== 'local') {
       const verified = await verifyRemoteRuntimeStopped(this.nodes, { node_id: String(row.node_id), provider: String(row.provider),
-        runtime_directory: String(row.runtime_directory ?? ''), dsh_home: profile?.runtime?.dsh?.home });
+        runtime_directory: String(row.runtime_directory ?? ''), dsh_home: effectiveDshHome });
       return matchesNode() ? verified : { stopped: false, reason: 'NODE_CONFIG_CHANGED' };
     }
     return verifyLocalRuntimeStopped({ node_id: 'local', provider: String(row.provider),
-      runtime_directory: String(row.runtime_directory ?? ''), dsh_home: profile?.runtime?.dsh?.home });
+      runtime_directory: String(row.runtime_directory ?? ''), dsh_home: effectiveDshHome });
   }
 
   private recoveryFacts(id: string, host: Host) {
@@ -2025,7 +2161,8 @@ export class Sessions {
       return { allowed: false, reason: safe.code, message: safe.message };
     }
   }
-  private assertAntigravityAtNativeHead(source: ReturnType<Sessions['get']>) {
+  private assertHeadOnlyAtNativeHead(source: ReturnType<Sessions['get']>) {
+    const label = source.provider === 'grok' ? 'Grok' : 'Antigravity';
     const sourceRow = this.db
       .prepare('SELECT rowid FROM agent_sessions WHERE id=?')
       .get(source.id);
@@ -2035,10 +2172,10 @@ export class Sessions {
     const sameNative = this.db
       .prepare(
         `SELECT rowid, id, status, result_json FROM agent_sessions
-         WHERE project_id=? AND provider='antigravity' AND native_session_id=?
+         WHERE project_id=? AND provider=? AND native_session_id=?
          ORDER BY rowid`,
       )
-      .all(source.project_id, source.native_session_id);
+      .all(source.project_id, source.provider, source.native_session_id);
     const knownIds = new Set<string>([source.id]);
     for (const row of sameNative) {
       const rowId = String(row.id);
@@ -2048,7 +2185,7 @@ export class Sessions {
       if (this.live.has(rowId) || ['accepted', 'preparing', 'running'].includes(status))
         fail('BUSY', '原会话仍有正在执行的轮次，请等待结束后再从最新位置分支。');
       if (status === 'unknown')
-        fail('CONVERSATION_FORK_UNAVAILABLE', '原会话后续轮次结果尚未确认，Antigravity 仅支持从已确认的原生会话最新位置分支。');
+        fail('CONVERSATION_FORK_UNAVAILABLE', `原会话后续轮次结果尚未确认，${label} 仅支持从已确认的原生会话最新位置分支。`);
       let modelStarted: unknown;
       try {
         modelStarted = row.result_json ? JSON.parse(String(row.result_json)).model_started : undefined;
@@ -2058,16 +2195,16 @@ export class Sessions {
       if (modelStarted !== false)
         fail(
           'CONVERSATION_FORK_UNAVAILABLE',
-          'Antigravity 仅支持从当前原生会话的最新一轮之后分支，不支持从历史中间轮次截断分支。',
+          `${label} 仅支持从当前原生会话的最新一轮之后分支，不支持从历史中间轮次截断分支。`,
         );
     }
     const pendingResumes = this.db
       .prepare(
         `SELECT id, status, request_json FROM agent_sessions
-         WHERE project_id=? AND provider='antigravity' AND native_session_id IS NULL
+         WHERE project_id=? AND provider=? AND native_session_id IS NULL
            AND status IN ('accepted', 'preparing', 'running', 'unknown')`,
       )
-      .all(source.project_id);
+      .all(source.project_id, source.provider);
     for (const row of pendingResumes) {
       const rowId = String(row.id);
       if (rowId === source.id) continue;
@@ -2081,21 +2218,26 @@ export class Sessions {
       const status = String(row.status);
       if (this.live.has(rowId) || ['accepted', 'preparing', 'running'].includes(status))
         fail('BUSY', '原会话仍有正在执行的轮次，请等待结束后再从最新位置分支。');
-      fail('CONVERSATION_FORK_UNAVAILABLE', '原会话后续轮次结果尚未确认，Antigravity 仅支持从已确认的原生会话最新位置分支。');
+      fail('CONVERSATION_FORK_UNAVAILABLE', `原会话后续轮次结果尚未确认，${label} 仅支持从已确认的原生会话最新位置分支。`);
     }
   }
   private nativeFork(sessionId: string, boundary?: 'after'): NativeForkSpec {
     const source = this.get(sessionId);
     if (source.provider === 'minimax')
       fail('NATIVE_FORK_UNSUPPORTED', 'MiniMax 暂不支持原生会话分支。');
-    if (source.provider === 'antigravity' && boundary !== 'after')
-      fail('CONVERSATION_FORK_UNAVAILABLE', 'Antigravity 暂不支持回退或截断历史轮次，无法撤回后续已发送的对话；原会话上下文已保留。');
+    if (source.provider === 'zcode')
+      fail('NATIVE_FORK_UNSUPPORTED', 'ZCode 暂不支持原生会话分支。');
+    if ((source.provider === 'antigravity' || source.provider === 'grok') && boundary !== 'after')
+      fail(
+        'CONVERSATION_FORK_UNAVAILABLE',
+        `${source.provider === 'grok' ? 'Grok' : 'Antigravity'} 暂不支持回退或截断历史轮次，无法撤回后续已发送的对话；原会话上下文已保留。`,
+      );
     if (!source.native_session_id || !['succeeded', 'failed', 'cancelled'].includes(source.status))
       fail('CONVERSATION_FORK_UNAVAILABLE', '原会话缺少可确认的原生上下文，无法从这里重新发送。');
     if (this.live.has(sessionId)) fail('BUSY', '原消息仍在执行或清理，请稍后重试。');
-    if (source.provider === 'antigravity') this.assertAntigravityAtNativeHead(source);
+    if (source.provider === 'antigravity' || source.provider === 'grok') this.assertHeadOnlyAtNativeHead(source);
     const row = this.db
-      .prepare('SELECT request_json FROM agent_sessions WHERE id=?')
+      .prepare('SELECT request_json, runtime_directory FROM agent_sessions WHERE id=?')
       .get(sessionId);
     if (!row) fail('NOT_FOUND', 'Source execution not found.');
     const input = JSON.parse(String(row.request_json)) as SessionInput;
@@ -2120,7 +2262,7 @@ export class Sessions {
     const anchor = sessionForkAnchor(
       this.db,
       sessionId,
-      source.provider as 'codex' | 'claude' | 'dsh' | 'antigravity' | 'minimax',
+      source.provider as 'codex' | 'claude' | 'dsh' | 'antigravity' | 'minimax' | 'zcode' | 'grok',
       source.native_session_id,
       prompt,
       boundary,
@@ -2130,7 +2272,18 @@ export class Sessions {
         'CONVERSATION_FORK_UNAVAILABLE',
         '这条历史消息缺少可确认的原生位置，无法安全地编辑重发。',
       );
-    return anchor;
+    const sourceRuntimeDir =
+      typeof row.runtime_directory === 'string' && row.runtime_directory.trim()
+        ? row.runtime_directory.trim()
+        : undefined;
+    const grokUsedRuntimeDir =
+      source.provider === 'grok' &&
+      sourceRuntimeDir &&
+      (source.node_id !== 'local' ||
+        !input.native_controls ||
+        input.native_controls.permission_mode === 'crossnode_read_only' ||
+        input.native_controls.permission_mode === 'read_only');
+    return grokUsedRuntimeDir ? { ...anchor, source_cwd: sourceRuntimeDir } : anchor;
   }
   create(input: unknown, host: Host, requestThreadTitle = false) {
     this.assertNewSession?.();
@@ -2236,7 +2389,7 @@ export class Sessions {
       });
     } else {
       args = requested;
-      if (args.provider === 'dsh' || args.provider === 'antigravity' || args.provider === 'minimax')
+      if (args.provider === 'dsh' || args.provider === 'antigravity' || args.provider === 'minimax' || args.provider === 'zcode' || args.provider === 'grok')
         fail('INVALID_CONFIG', 'This Agent requires a controlled Agent profile.');
     }
     if (requestThreadTitle && args.provider === 'codex') args.request_thread_title = true;
@@ -2254,7 +2407,11 @@ export class Sessions {
               ? config.remote_claude
               : args.provider === 'minimax'
                 ? config.remote_minimax
-                : undefined)
+                : args.provider === 'zcode'
+                  ? config.remote_zcode
+                  : args.provider === 'grok'
+                    ? config.remote_grok
+                    : undefined)
       )
         fail('INVALID_CONFIG', 'This node has no executable configured for the selected Agent.');
     }
@@ -2348,10 +2505,29 @@ export class Sessions {
           randomBytes(6).toString('hex');
     const contextSource =
       args.resume_from ?? args.fork_from?.session_id ?? args.materialized_fork?.source_session_id;
+    const sessionConversationId = this.conversationForSession?.(args.id);
+    const dshRemotePlatform =
+      args.node_id !== 'local'
+        ? (this.nodes.config(args.node_id).remote_platform ?? 'linux')
+        : undefined;
     if (!contextSource && agentProfile && !args.control && !args.native_goal) {
-      const conversationId = this.conversationForSession?.(args.id);
-      if (conversationId) runtimeDirectory = this.conversationRuntimes.freshConversationDirectory(
-        conversationId, agentProfile, args.native_controls) ?? runtimeDirectory;
+      if (sessionConversationId) runtimeDirectory = this.conversationRuntimes.freshConversationDirectory(
+        sessionConversationId, agentProfile, args.native_controls, 'fresh',undefined,args.id) ?? runtimeDirectory;
+    }
+    if (
+      !contextSource &&
+      sessionConversationId &&
+      agentProfile?.provider === 'dsh' &&
+      agentProfile.runtime.dsh &&
+      !agentProfile.runtime.swarm?.ephemeral_dsh_home
+    ) {
+      // Give each DSH conversation its own isolated DSH home under its stable
+      // runtimeDirectory so concurrent conversations on the same profile do not
+      // serialize on the profile's shared dsh.home or evict each other's warm workers.
+      agentProfile = withConversationDshHome(
+        agentProfile,
+        conversationDshHomePath(runtimeDirectory, args.node_id, dshRemotePlatform),
+      );
     }
     if (contextSource) {
       const parent = this.get(contextSource);
@@ -2402,28 +2578,43 @@ export class Sessions {
         }
       }
       const previousProfile = this.resumeSnapshot(contextSource, parent.agent_profile);
-      const currentNode = args.node_id !== 'local' ? this.nodes.config(args.node_id) : undefined;
+      if (
+        !independentFork &&
+        sessionConversationId &&
+        agentProfile?.provider === 'dsh' &&
+        agentProfile.runtime.dsh &&
+        !agentProfile.runtime.swarm?.ephemeral_dsh_home &&
+        previousProfile?.runtime.dsh?.home
+      ) {
+        const savedParentDir = this.db
+          .prepare('SELECT runtime_directory FROM agent_sessions WHERE id=?')
+          .get(contextSource)?.runtime_directory;
+        if (
+          typeof savedParentDir === 'string' &&
+          sameDshHomePath(
+            previousProfile.runtime.dsh.home,
+            conversationDshHomePath(savedParentDir, args.node_id, dshRemotePlatform),
+            args.node_id,
+            dshRemotePlatform,
+          )
+        ) {
+          agentProfile = withConversationDshHome(agentProfile, previousProfile.runtime.dsh.home);
+        }
+      }
+      // Older sessions may only carry the node hash in agent_sessions.
       const binding = args.node_id !== 'local'
         ? this.db.prepare('SELECT node_runtime_hash FROM agent_sessions WHERE id=?').get(contextSource)
         : undefined;
       const recordedNodeHash =
         previousProfile?.node_runtime_hash ??
         (typeof binding?.node_runtime_hash === 'string' ? binding.node_runtime_hash : undefined);
-      const allowHostKeyRotation =
-        args.node_id !== 'local' &&
-        typeof this.nodes.isConfirmedHostKeyRotation === 'function' &&
-        this.nodes.isConfirmedHostKeyRotation(args.node_id, recordedNodeHash, {
-          current: currentNode,
-          provider: args.provider,
-        });
+      const resumeNode = this.resumeNodeBinding(args, parent.node_snapshot, recordedNodeHash);
       resumeProviderChange = explicitDshProviderChange(previousProfile, agentProfile,
         'agent_profile_id' in requested ? requested.runtime_options?.model_provider : undefined);
       const compatibility = compareRuntimeCompatibility(previousProfile, agentProfile, {
         allowInferenceChange: 'agent_profile_id' in requested && inferenceOverride !== undefined,
         allowProviderChange: resumeProviderChange,
-        ...(currentNode ? {
-          nodes: { previous: parent.node_snapshot, current: currentNode, allowHostKeyRotation },
-        } : {}),
+        nodes: resumeNode,
       });
       const allowExecutableUpdate =
         compatibility.reason === 'RUNTIME_CHANGED' &&
@@ -2454,10 +2645,10 @@ export class Sessions {
           'SCOPE_DENIED',
           'Resume requires a known completed session on the same project, provider and node.',
         );
-      if (args.node_id !== 'local' && currentNode) {
+      if (resumeNode) {
         if (!nodeRuntimeMatches(
           { node_id: args.node_id, node_runtime_hash: binding?.node_runtime_hash as string | undefined },
-          parent.node_snapshot, currentNode, args.provider, { allowHostKeyRotation },
+          resumeNode.previous, resumeNode.current, args.provider, { allowHostKeyRotation: resumeNode.allowHostKeyRotation },
         ))
           fail(
             'NODE_CONFIG_CHANGED',
@@ -2479,6 +2670,38 @@ export class Sessions {
       }
       if ([...this.live.values()].some((s) => s.runtimeDirectory === runtimeDirectory))
         fail('BUSY', 'Another turn is using this native session runtime.');
+      if (
+        args.resume_from &&
+        !args.fork_from &&
+        !args.materialized_fork &&
+        agentProfile &&
+        !args.control &&
+        !args.native_goal
+      ) {
+        const conversationId = this.conversationForSession?.(args.id);
+        if (conversationId && !this.conversationRuntimes.hasAliveResident?.(conversationId)) {
+          let hasRetainedDurable = false;
+          if (args.node_id !== 'local') {
+            try {
+              hasRetainedDurable = Boolean(
+                this.retainedDurableRuntime(conversationId, args.node_id, runtimeDirectory),
+              );
+            } catch {
+              hasRetainedDurable = true;
+            }
+          }
+          if (!hasRetainedDurable) {
+            runtimeDirectory =
+              this.conversationRuntimes.freshConversationDirectory(
+                conversationId,
+                agentProfile,
+                args.native_controls,
+                'resume',
+                {source:args.resume_from,native:parent.native_session_id,directory:runtimeDirectory},args.id,
+              ) ?? runtimeDirectory;
+          }
+        }
+      }
     }
     const now = new Date().toISOString();
     this.db
@@ -2518,12 +2741,7 @@ export class Sessions {
       if (args.control === 'compact') extensionChanges = undefined;
       const recordedChanges =
         extensionChanges && hasExtensionChanges(extensionChanges) ? extensionChanges : null;
-      this.db
-        .prepare('UPDATE agent_sessions SET extension_snapshot_json=? WHERE id=?')
-        .run(JSON.stringify(extensionSnapshot), args.id);
-      this.db
-        .prepare('UPDATE agent_sessions SET extension_catalog_json=? WHERE id=?')
-        .run(JSON.stringify(extensionCatalog), args.id);
+      this.extensions!.storeSession(args.id, extensionSnapshot, extensionCatalog);
       if (recordedChanges) {
         this.db
           .prepare('UPDATE agent_sessions SET extension_changes_json=? WHERE id=?')
@@ -2577,7 +2795,15 @@ export class Sessions {
       resumeProviderChange,
     };
     this.live.set(args.id, state);
-    this.event(args.id, 'session.activity', state.activity);
+    const submission = this.sendAdmission.get(args.id);
+    const timing = submission && submission.conversation === sessionConversationId ? {
+      queue_ms: Math.round(submission.started - submission.receivedAt),
+      preflight_ms: Math.round(submission.ready - submission.started),
+      admission_wait_ms: Math.round(submission.admitted - submission.ready),
+      persist_ms: Math.round(performance.now() - submission.admitted),
+      total_ms: Math.round(performance.now() - submission.receivedAt),
+    } : undefined;
+    this.event(args.id, 'session.activity', timing ? {...state.activity, submission:timing} : state.activity);
     const stopHostActivity = host.store.subscribeActivity(args.grant_id, () => {
       if (this.live.get(args.id) === state && !host.closed)
         this.refreshActivity(args.id, state, true);
@@ -2592,7 +2818,9 @@ export class Sessions {
       await done;
     };
     host.shutdownHooks.add(stopWithHost);
-    void this.launch(args, host, state, agentProfile, extensionSnapshot, extensionChanges).finally(() => {
+    void this.launch(args, host, state, agentProfile, extensionSnapshot, extensionChanges).finally(async () => {
+      if (sessionConversationId)
+        await this.conversationRuntimes.releaseUnconsumedReservation?.(sessionConversationId,args.id).catch(()=>{});
       stopHostActivity();
       host.shutdownHooks.delete(stopWithHost);
       this.live.delete(args.id);
@@ -2695,6 +2923,19 @@ export class Sessions {
                 checkout_physical_key: initialCheckoutRecord.physical_key,
                 checkout_access: 'write' as const,
                 tryClaimCheckoutLease: () => {
+                  if (
+                    state.cancelled ||
+                    state.stop_reason ||
+                    host.closed ||
+                    host.store.revoked(args.grant_id)
+                  ) {
+                    state.queueAbort.abort();
+                    return {
+                      ok: false as const,
+                      reason: 'GRANT_REVOKED',
+                      source: 'checkout_fenced' as const,
+                    };
+                  }
                   const latestRecord = host.checkouts.getOptional(boundCheckoutId);
                   if (
                     !latestRecord ||
@@ -2729,14 +2970,32 @@ export class Sessions {
                       },
                     };
                   }
-                  host.checkouts.recordLeaseEpoch(
-                    latestRecord.physical_key,
-                    claimed.lease.lease_epoch,
-                  );
-                  if (turnGrant?.checkout) {
-                    turnGrant.checkout = {
-                      ...turnGrant.checkout,
-                      lease_epoch: claimed.lease.lease_epoch,
+                  try {
+                    if (turnGrant?.checkout) {
+                      host.bindSessionCheckoutLeaseEpoch(
+                        args.grant_id,
+                        args.id,
+                        claimed.lease.lease_epoch,
+                      );
+                    } else {
+                      host.checkouts.recordLeaseEpoch(
+                        latestRecord.physical_key,
+                        claimed.lease.lease_epoch,
+                      );
+                    }
+                  } catch (error) {
+                    this.checkoutLeases!.completeRelease(latestRecord.physical_key, args.id, {
+                      grant_revoked: true,
+                      host_quiescent: true,
+                      worker_stopped_or_reconciled: true,
+                    });
+                    const code = publicError(error).code;
+                    if (!state.stop_reason) state.stop_reason = code.toLowerCase();
+                    state.queueAbort.abort();
+                    return {
+                      ok: false as const,
+                      reason: code,
+                      source: 'checkout_fenced' as const,
                     };
                   }
                   activeCheckoutLease = {
@@ -2866,6 +3125,19 @@ export class Sessions {
     return snapshot;
   }
 
+  private resumeNodeBinding(
+    args: Pick<SessionInput, 'node_id' | 'provider'>,
+    previous: unknown,
+    recordedHash: string | null | undefined,
+  ) {
+    if (args.node_id === 'local') return undefined;
+    const current = this.nodes.config(args.node_id);
+    const allowHostKeyRotation = this.nodes.isConfirmedHostKeyRotation?.(
+      args.node_id, recordedHash, { current, provider: args.provider },
+    ) ?? false;
+    return { previous, current, allowHostKeyRotation };
+  }
+
   private async prepareResumeCompatibility(
     args: SessionInput,
     state: Live,
@@ -2894,9 +3166,8 @@ export class Sessions {
         allowInferenceChange: state.resumeInferenceChange,
         allowProviderChange: state.resumeProviderChange,
         dshEvidence: { previous: evidence.previous, current: evidence.current },
-        ...(args.node_id !== 'local' ? {
-          nodes: { previous: this.get(parentId!).node_snapshot, current: this.nodes.config(args.node_id) },
-        } : {}),
+        // Recheck the confirmed revision chain now, not the pre-read decision.
+        nodes: this.resumeNodeBinding(args, this.get(parentId!).node_snapshot, previous.node_runtime_hash),
       });
       if (!result.compatible)
         fail(
@@ -2958,7 +3229,7 @@ export class Sessions {
       runnerError = false;
     let modelStarted: boolean | undefined;
     let commandError:
-      { code: string; message: string; phase: string; underlying_code?: string; usage_limit?: unknown } | undefined;
+      { code: string; message: string; phase: string; underlying_code?: string; subcode?: string; usage_limit?: unknown } | undefined;
     let runtimeCleanupUnconfirmed = false;
     let transportDiagnostic: ReturnType<typeof readRuntimeTransportDiagnostic>;
     let activeWorkspaceRoot: string | undefined;
@@ -3091,8 +3362,8 @@ export class Sessions {
         }
         if (native.type === 'crossnode.transport_lost' && !transportDiagnostic)
           transportDiagnostic = readRuntimeTransportDiagnostic(native);
-        const anchor=args.provider==='claude'?readClaudePromptAnchor(native):args.provider==='codex'?readCodexPromptAnchor(native):args.provider==='antigravity'?readAntigravityPromptAnchor(native):args.provider==='minimax'?readMinimaxPromptAnchor(native):undefined;
-        const retained=args.provider==='claude'||args.provider==='codex'||args.provider==='antigravity'||args.provider==='minimax'?retainedRuntimeContext(native,args.provider):undefined;
+        const anchor=args.provider==='claude'?readClaudePromptAnchor(native):args.provider==='codex'?readCodexPromptAnchor(native):args.provider==='antigravity'?readAntigravityPromptAnchor(native):args.provider==='minimax'?readMinimaxPromptAnchor(native):args.provider==='zcode'?readZcodePromptAnchor(native):args.provider==='grok'?readGrokPromptAnchor(native):undefined;
+        const retained=args.provider==='claude'||args.provider==='codex'||args.provider==='antigravity'||args.provider==='minimax'||args.provider==='zcode'||args.provider==='grok'?retainedRuntimeContext(native,args.provider):undefined;
         const context=anchor??retained;
         const event = context?{kind:'session.context_confirmed',native_session_id:context.native_session_id}:
           args.provider === 'codex'
@@ -3103,9 +3374,13 @@ export class Sessions {
                 ? normalizeAntigravityEvent(native)
                 : args.provider === 'minimax'
                   ? normalizeMinimaxEvent(native)
-                  : this.normalizeOwnedClaudeEvent(args.id,native);
+                  : args.provider === 'zcode'
+                    ? normalizeZcodeEvent(native)
+                    : args.provider === 'grok'
+                      ? normalizeGrokEvent(native)
+                      : this.normalizeOwnedClaudeEvent(args.id,native);
         if (event.kind !== 'title' && 'native_session_id' in event && event.native_session_id) {
-          if(args.provider==='claude' || args.provider==='codex' || args.provider==='antigravity' || args.provider==='minimax') {
+          if(args.provider==='claude' || args.provider==='codex' || args.provider==='antigravity' || args.provider==='minimax' || args.provider==='zcode' || args.provider==='grok') {
             const saved=this.db.prepare('SELECT native_session_id FROM agent_sessions WHERE id=?').get(args.id)?.native_session_id;
             const prior = args.resume_from
               ? this.db.prepare('SELECT native_session_id FROM agent_sessions WHERE id=?').get(args.resume_from)?.native_session_id
@@ -3129,9 +3404,9 @@ export class Sessions {
         if (event.kind === 'turn.finished') {
           final = event;
           state.responseEnded = true;
-          const terminal = event as { status?: unknown; error?: { code?: unknown; message?: unknown; usage_limit?: unknown } };
+          const terminal = event as { status?: unknown; error?: { code?: unknown; subcode?: unknown; message?: unknown; usage_limit?: unknown } };
           const nativeError = terminal.error?.code;
-          if (((args.provider==='claude'||args.provider==='antigravity'||args.provider==='minimax')&&terminal.status==='failed'||args.provider==='codex'&&['failed','cancelled'].includes(String(terminal.status))) && !commandError &&
+          if (((args.provider==='claude'||args.provider==='antigravity'||args.provider==='minimax'||args.provider==='zcode'||args.provider==='grok')&&terminal.status==='failed'||args.provider==='codex'&&['failed','cancelled'].includes(String(terminal.status))) && !commandError &&
               typeof nativeError === 'string' && typeof terminal.error?.message === 'string')
             commandError = {
               code: nativeError,
@@ -3145,6 +3420,7 @@ export class Sessions {
               (nativeError === 'RATE_LIMIT' || nativeError === 'NATIVE_PROVIDER_FAILED'))
             commandError = {
               code: nativeError,
+              ...(nativeError === 'NATIVE_PROVIDER_FAILED' ? dshFailureCause(terminal.error?.subcode) : {}),
               message: nativeError === 'RATE_LIMIT'
                 ? '当前模型服务达到用量或速率上限。可等待额度恢复，或选择其他可用模型继续；原会话上下文仍保留。'
                 : '模型服务未能完成本轮回复，原会话上下文仍保留，可以重试续聊。',
@@ -3275,13 +3551,20 @@ export class Sessions {
       host.assertSessionAuthority(args.grant_id, args.id);
       monitor = setInterval(tick, 1000);
       this.startup(args.id, state, 'preparing_runtime');
+      const hostStart=performance.now();
+      const loopStart=performance.eventLoopUtilization();
+      const background={...this.presentationTime};
       this.phase(args.id, 'preparing');
+      const projected=performance.now();
       if(args.node_id!=='local'){
         const config=this.nodes.config(args.node_id);
         if(config.remote_platform!=='windows'&&state.runtimeDirectory.startsWith(executionRuntimeRoot(config.remote_root,config.execution_user??config.username)+'/'))
           await this.conversationRuntimes.prepareExecution(args.node_id,state.queueAbort.signal);
       }
-      const artifacts = new Artifacts(this.db);
+      const executionReady=performance.now();
+      // Reuse only the bounded file identity cache. Each turn still verifies
+      // its project, grant, file fingerprint, declared size and image digest.
+      const artifacts = this.attachmentReader ??= new Artifacts(this.db);
       const imageLimits = imageLimitsForProvider(args.provider);
       const attached = validateSessionAttachments(
         (args.attachments ?? []).map((item) => artifacts.get(item.artifact_id, args.project_id)),
@@ -3309,11 +3592,12 @@ export class Sessions {
               if (publicError(error).code === 'VERSION_CONFLICT') throw error;
             }
           }
-          await artifacts.read(host, file.id, 0, 1); // Recheck immutable bytes before exporting a reference.
+          await artifacts.openVerifiedFile(host, file.id); // Recheck immutable bytes before exporting a reference.
         }
       }
       validateSessionAttachments(attached, imageLimits);
       const attachmentPrompt = sessionAttachmentContext(attached, imageLimits);
+      const attachmentsReady=performance.now();
       const activeGrant = () => {
         if (extensionSnapshot) this.extensions!.registry.validateSnapshot(extensionSnapshot);
         if (
@@ -3346,8 +3630,7 @@ export class Sessions {
             'Native full access requires the matching current-turn authorization.',
           );
         if (
-          (turnGrant.permission_mode === 'read_only' ||
-            !turnGrant.modes.some((mode) => mode === 'edit' || mode === 'execute')) &&
+          turnGrant.permission_mode === 'read_only' &&
           !legacyPlan &&
           args.control !== 'compact' &&
           nativeBridgePermission(controls,turnGrant.permission_mode??'read_only') !== 'read_only'
@@ -3404,6 +3687,8 @@ export class Sessions {
         !agentHostIsRemote &&
         args.provider !== 'antigravity' &&
         args.provider !== 'minimax' &&
+        args.provider !== 'zcode' &&
+        args.provider !== 'grok' &&
         Boolean(args.native_controls) &&
         args.native_controls?.permission_mode !== 'crossnode_read_only';
       const permissionContext = turnPermissionContext(turnGrant, {
@@ -3428,13 +3713,17 @@ export class Sessions {
           model_consumption_verified: false,
         });
       const secret = path.join(host.config.state_dir, 'capabilities', args.grant_id + '.token');
-      const token = await fs.readFile(secret);
+      // The conversation transport reads its grant at publication. Avoid
+      // yielding to queued history/list RPCs for an unused duplicate read.
+      const authorityReady=performance.now();
       const address = host.server?.address();
       if (!address || typeof address === 'string')
         fail('STATE_UNKNOWN', 'Project Host is not listening.');
-      const resume = args.resume_from
-        ? String(this.get(args.resume_from).native_session_id)
+      const resumeId = args.resume_from
+        ? this.db.prepare('SELECT native_session_id FROM agent_sessions WHERE id=?').get(args.resume_from)?.native_session_id
         : args.materialized_fork?.native_session_id;
+      if(args.resume_from && (typeof resumeId!=='string'||!resumeId))fail('STATE_UNKNOWN','The confirmed resume identity is unavailable.');
+      const resume=typeof resumeId==='string'?resumeId:undefined;
       const fork = args.fork_from ? this.nativeFork(args.fork_from.session_id, args.fork_from.boundary) : undefined;
       const conversationId = this.conversationForSession?.(args.id);
       // A queued turn may outlive an owner rename or an earlier native title notification.
@@ -3450,11 +3739,10 @@ export class Sessions {
               swarm_role: turnGrant.swarm?.role ?? 'none',
             })
           : '';
-      if (agentProfile && (conversationId || args.native_controls || args.provider === 'antigravity' || args.provider === 'minimax')) {
+      if (agentProfile && (conversationId || args.native_controls || args.provider === 'antigravity' || args.provider === 'minimax' || args.provider === 'zcode' || args.provider === 'grok')) {
         // Native team jobs need the same owned control channel as ordinary chats.
         // A job-only runtime is closed after this run; it never becomes another conversation.
         const runtimeKey = conversationId ?? 'native-session-' + args.id;
-        token.fill(0);
         const runtimeAbort = new AbortController();
         state.stop = () => runtimeAbort.abort();
         const knownSubagents =
@@ -3466,6 +3754,7 @@ export class Sessions {
           agentProfile.runtime.subagent_policy,
           agentProfile.runtime.swarm,
         );
+        const contextReady=performance.now();
         try { await this.conversationRuntimes.run({
           retainOnDisconnect: !!conversationId,
           conversationId: runtimeKey,
@@ -3490,11 +3779,43 @@ export class Sessions {
             state.cancelled || (!!state.stop_reason && state.stop_reason !== 'disconnected'),
           collect,
           validateInterjection: activeGrant,
-          onPreparation: (stage, elapsedMs, progress) => {
+          catalogHint: () => {
+            if (!extensionSnapshot || !this.extensions || !host.scopedToolProfile) return;
+            const scope = host.toolScopeForGrant(turnGrant);
+            const catalog = this.extensions.sessionCatalog(args.id);
+            if (!catalog) return;
+            const assigned = extensionSnapshot.extensions.filter(e => e.definition.kind === 'mcp');
+            if (scope.has_mcp_extensions !== (assigned.length > 0)) return;
+            // The frozen hash covers full tool schemas. Include assignment order
+            // and revocation epochs, but never a grant, secret or session ID.
+            const key = hash(canonical([catalog.catalog_hash, assigned.map(e =>
+              [e.definition.id, e.definition_hash, e.revocation_epoch])]));
+            return { scope, key };
+          },
+          onPreparation: (stage, elapsedMs, progress, transfer, breakdown) => {
             if (state.cancelled || state.stop_reason) return;
+            const now=performance.now();
+            const hostTiming = stage==='runtime_identity_ready' ? {
+              ...breakdown,
+              projection_ms:Math.round(projected-hostStart),
+              execution_ms:Math.round(executionReady-projected),
+              attachments_ms:Math.round(attachmentsReady-executionReady),
+              authority_ms:Math.round(authorityReady-attachmentsReady),
+              context_ms:Math.round(contextReady-authorityReady),
+              runtime_wait_ms:Math.round(Math.max(0,now-contextReady-elapsedMs)),
+              loop_active_ms:Math.round(performance.eventLoopUtilization(loopStart).active),
+              total_ms:Math.round(now-hostStart),
+            } : undefined;
             this.event(args.id, 'session.preparation', {
               stage,
               elapsed_ms: Math.round(elapsedMs),
+              ...(hostTiming ? {host_timing:hostTiming} : {}),
+              ...(stage==='turn_files_ready' || stage==='turn_publication_unconfirmed' ? {overlap_ms:{
+                messages:Math.round(this.presentationTime.messages-background.messages),
+                detail:Math.round(this.presentationTime.detail-background.detail),
+                lists:Math.round(this.presentationTime.lists-background.lists),
+              }} : {}),
+              ...(transfer ? {transfer} : {}),
               ...(progress ? {transferred_bytes:progress.transferred_bytes,total_bytes:progress.total_bytes,
                 reused_files:progress.reused_files,total_files:progress.total_files} : {}),
             });
@@ -3517,6 +3838,7 @@ export class Sessions {
       } else if (args.node_id === 'local') {
         if (fork) fail('SCOPE_DENIED', 'Native forks require an owned conversation runtime.');
         const directory = state.runtimeDirectory;
+        await fs.access(secret,fs.constants.R_OK);
         await fs.mkdir(directory, { recursive: true, mode: 0o700 });
         const bridgeFile = path.join(directory, args.id + '.bridge.json'),
           mcpFile = path.join(directory, args.id + '.mcp.json'),
@@ -3550,6 +3872,8 @@ export class Sessions {
             provider: args.provider,
             executable: args.local_executable,
             executable_args: args.local_executable_args,
+            ...(args.provider === 'codex' && agentProfile && this.conversationRuntimes.codexRoute?.(agentProfile)
+              ? {codex_system_proxy:true} : {}),
             mcp_config: mcpFile,
             native_controls: args.native_controls,
             dsh_control_intent: args.dsh_control_intent,
@@ -3580,7 +3904,6 @@ export class Sessions {
           }),
           { mode: 0o600 },
         );
-        token.fill(0);
         cleanup = async () => {
           await fs.unlink(inputFile).catch(() => {});
         };
@@ -3612,6 +3935,7 @@ export class Sessions {
             : { ...process.env },
           collect,
         );
+        state.localProcessAlive = () => execution.child.exitCode === null && execution.child.signalCode === null;
         state.stop = () => {
           execution.stop();
         };
@@ -3726,8 +4050,10 @@ export class Sessions {
           stage: bundle.reused ? 'components_reused' : 'components_uploaded',
           elapsed_ms: Math.round(performance.now() - componentStarted),
         });
-        await upload(args.id + '.token', token);
-        token.fill(0);
+        activeGrant();
+        const token=await fs.readFile(secret);
+        try { activeGrant(); await upload(args.id + '.token', token); }
+        finally { token.fill(0); }
         await upload(
           args.id + '.bridge.json',
           JSON.stringify({
@@ -3753,7 +4079,7 @@ export class Sessions {
             provider: args.provider,
             executable:
               agentProfile?.executable ??
-              (args.provider === 'codex' ? config.remote_codex : args.provider === 'minimax' ? config.remote_minimax : config.remote_claude),
+              (args.provider === 'codex' ? config.remote_codex : args.provider === 'minimax' ? config.remote_minimax : args.provider === 'zcode' ? config.remote_zcode : args.provider === 'grok' ? config.remote_grok : config.remote_claude),
             executable_args: agentProfile?.executable_args ?? [],
             mcp_config: mcpFile,
             native_controls: args.native_controls,
