@@ -2244,6 +2244,20 @@ export class Backend {
   }
   /** The initial state Host may belong to a project removed before this launch. */
   async initialize(): Promise<void> { await this.startup; }
+  hasActiveWork(): boolean {
+    if (this.updateBlockers().length) return true;
+    if (this.db.prepare("SELECT 1 FROM teams WHERE status='running' LIMIT 1").get()) return true;
+    if (this.db.prepare("SELECT 1 FROM swarm_members WHERE member_state IN ('spawning','queued','working','waiting_for_user','killing') LIMIT 1").get()) return true;
+    if (!this.conversations.isUsageLimitAutoContinueEnabled?.()) return false;
+    for (const row of this.db.prepare(`
+      SELECT id FROM conversations WHERE deleted_at IS NULL AND archived_at IS NULL
+      AND EXISTS (SELECT 1 FROM conversation_turns WHERE conversation_id=conversations.id AND status='failed')
+    `).iterate()) {
+      if (this.conversations.usageLimitContinue.isHolding(String(row.id))) return true;
+    }
+    return false;
+  }
+
   private updateBlockers(): UpdateBlocker[] {
     const blockers: UpdateBlocker[] = [];
     const add = (code: string, count: number, message: string) => { if (count) blockers.push({ code, count, message }); };

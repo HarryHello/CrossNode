@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Host, readConfig } from '../packages/p0-host/src/host.ts';
+import { writeDaemonEndpoint, removeOwnedDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
 import { WorkbenchServer } from '../packages/workbench/server.ts';
 import { BetaActivationGate } from '../packages/workbench/beta-activation-gate.ts';
 import { resolveDefaultWorkbenchConfig } from './workbench-storage.ts';
@@ -42,6 +43,12 @@ const configReady = performance.now();
 const applicationState = path.join(config.state_dir, 'workbench-runtime');
 await fs.mkdir(applicationState, { recursive: true, mode: 0o700 });
 const desktop = process.argv.includes('--desktop');
+const daemon = !desktop && process.argv.includes('--headless-daemon');
+const idleIndex = process.argv.indexOf('--idle-exit-ms');
+const idleExitMs = idleIndex < 0 ? 30_000 : Number(process.argv[idleIndex + 1]);
+if (daemon && (!Number.isFinite(idleExitMs) || idleExitMs < 0))
+  throw new Error('--idle-exit-ms requires a non-negative duration.');
+const mode = desktop ? 'desktop' : 'headless';
 const applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
 const appLockReady = performance.now();
 let host: Host;
@@ -78,13 +85,13 @@ const activationGate = protectedArchive
   : undefined;
 const server = new WorkbenchServer(
   host,
-  previewAssets
+  { mode, ...(previewAssets
     ? { assetsRoot: path.resolve(previewAssets) }
     : protectedArchive
       ? { protectedArchive, ...(activationGate ? { activationGate } : {}) }
       : installed
         ? { assetsRoot: path.join(root, 'dist/workbench') }
-        : {},
+        : {}) },
 );
 serverRef = server;
 const backendReady = performance.now();
@@ -100,6 +107,7 @@ const preferredPort =
         10000)
     : undefined;
 const launch = await server.listen(preferredPort ? { preferredPort } : {});
+let idleTimer: ReturnType<typeof setInterval> | undefined;
 const actualPort = Number(new URL(launch.endpoint).port);
 const serverListenReady = performance.now();
 // Saved server logins restore task transports even when no bridge is registered.
@@ -167,11 +175,13 @@ async function shutdownStep<T>(stage: string, operation: () => Promise<T>): Prom
 server.backend.onShutdownStage = shutdownStage;
 function stop(): Promise<void> {
   return (stopping ??= (async () => {
+    clearInterval(idleTimer);
     shutdownStarted = performance.now();
     shutdownStage('request', 'begin');
     // Cancelling recovery precedes backend teardown; the Host remains available
     // until application-bound bridge workers and owned backend work have stopped.
     const results = await Promise.allSettled([
+      shutdownStep('daemon.remove', () => removeOwnedDaemonEndpoint(config.state_dir, process.pid, server.getTuiToken())),
       shutdownStep('application.release', async () => applicationLease?.close()),
       shutdownStep('workbench.close', () => server.close()),
     ]);
@@ -206,6 +216,21 @@ function stop(): Promise<void> {
     checkExit.unref();
     process.once('exit', () => shutdownStage('process.exit', 'end'));
   })());
+}
+try {
+  await writeDaemonEndpoint(config.state_dir, {
+    version: 1, pid: process.pid, mode, endpoint: launch.endpoint,
+    token: server.getTuiToken(), started_at: new Date().toISOString(),
+  });
+} catch (error) {
+  await stop();
+  throw error;
+}
+if (daemon) {
+  server.idleDurationMs();
+  idleTimer = setInterval(() => {
+    if (server.idleDurationMs() > idleExitMs) void stop();
+  }, 5000);
 }
 process.once('SIGINT', () => void stop());
 void applicationLock.lost?.then(() => void stop());
