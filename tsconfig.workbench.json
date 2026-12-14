@@ -1,8 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "types": [],
-    "tsBuildInfoFile": ".crossnode/tsconfig.workbench.tsbuildinfo"
-  },
-  "include": ["packages/workbench/src/**/*.ts", "packages/workbench/src/**/*.tsx"]
-}
