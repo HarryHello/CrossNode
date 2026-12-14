@@ -469,8 +469,17 @@ async function stageRuntimeSources(runtime: string) {
   // Dynamic subprocess imports retain the same relative layout. No test, UI source,
   // personal script, cache or development toolchain is copied into this runtime.
   await copyTree(path.join(sourceRoot, 'packages'), path.join(runtime, 'packages'), rel =>
-    !rel.startsWith('workbench/src') && !rel.split('/').some(p => ['node_modules', 'target', 'generated'].includes(p)) &&
+    !rel.startsWith('workbench/src') && !rel.startsWith('tui/src') &&
+    !rel.split('/').some(p => ['node_modules', 'target', 'generated'].includes(p)) &&
     (!path.extname(rel) || ['.ts', '.mjs', '.json'].includes(path.extname(rel))));
+  await fs.mkdir(path.join(runtime, 'bin'), { recursive: true });
+  await fs.copyFile(path.join(sourceRoot, 'bin', 'crossnode.mjs'), path.join(runtime, 'bin', 'crossnode.mjs'));
+  if (process.platform !== 'win32') await fs.chmod(path.join(runtime, 'bin', 'crossnode.mjs'), 0o755);
+  await fs.mkdir(path.join(runtime, 'licenses'), { recursive: true });
+  await fs.copyFile(
+    path.join(sourceRoot, 'packages', 'tui', 'THIRD_PARTY_NOTICES.md'),
+    path.join(runtime, 'licenses', 'TUI-THIRD_PARTY-NOTICES.md'),
+  );
   await fs.mkdir(path.join(runtime, 'scripts'), { recursive: true });
   for (const name of ['workbench.ts', 'workbench-storage.ts', 'installed-workbench-storage.ts', 'installed-update-state.ts', 'adopt-workbench.ts', 'fixture.ts', 'connection-service.ts', 'verify-installed-runtime.mjs'])
     await fs.copyFile(path.join(sourceRoot, 'scripts', name), path.join(runtime, 'scripts', name));
@@ -761,6 +770,14 @@ export async function buildInstalledRuntime(
   if (options.useBuild) {
     await copyWorkbenchBuild(path.join(options.useBuild, 'workbench'), path.join(runtime, 'dist/workbench'));
     await copyTree(path.join(options.useBuild, 'remote'), path.join(runtime, 'dist/remote'), rel => !rel.endsWith('.map'));
+    const prebuiltTui = path.join(options.useBuild, 'tui', 'crossnode-tui.mjs');
+    if (await fs.stat(prebuiltTui).then(s => s.isFile(), () => false)) {
+      await fs.mkdir(path.join(runtime, 'dist/tui'), { recursive: true });
+      await fs.copyFile(prebuiltTui, path.join(runtime, 'dist/tui/crossnode-tui.mjs'));
+      if (process.platform !== 'win32') await fs.chmod(path.join(runtime, 'dist/tui/crossnode-tui.mjs'), 0o755);
+    } else {
+      await run(process.execPath, [path.join(sourceRoot, 'scripts', 'build-tui.ts')], sourceRoot, buildEnv);
+    }
     await fs.mkdir(path.join(runtime, 'dist/native'), { recursive: true });
     for (const name of [...target.helpers, 'crossnode-terminal.json'])
       await fs.copyFile(path.join(options.useBuild, 'native', name), path.join(runtime, 'dist/native', name));
@@ -768,7 +785,7 @@ export async function buildInstalledRuntime(
     if (!(process.platform === 'win32' ? /^crossnode-terminal-[a-f0-9]{16}\.exe$/ : /^crossnode-terminal-[a-f0-9]{16}$/).test(terminal.file)) throw new Error('Invalid terminal build manifest.');
     await fs.copyFile(path.join(options.useBuild, 'native', terminal.file), path.join(runtime, 'dist/native', terminal.file));
   } else {
-    for (const script of ['build-native.ts', 'build-remote.ts', 'build-workbench.ts'])
+    for (const script of ['build-native.ts', 'build-remote.ts', 'build-workbench.ts', 'build-tui.ts'])
       await run(process.execPath, [path.join(sourceRoot, 'scripts', script)], sourceRoot, buildEnv);
   }
   await stageRuntimeSources(runtime);

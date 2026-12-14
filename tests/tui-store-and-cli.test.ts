@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict';
+import { once, EventEmitter, on } from 'node:events';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { CrossnodeClient } from '../packages/client/src/index.ts';
+import { writeDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
+import { createTuiStore } from '../packages/tui/src/core/store.ts';
+import {
+  ensureDaemonConnection,
+  findDaemonConnection,
+} from '../packages/tui/src/transport/connection.ts';
+
+function fixture() {
+  const events = new EventEmitter();
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const project = (id: string, root: string) => ({
+    id,
+    name: id,
+    root,
+    open: true,
+    node_id: 'local',
+  });
+  const chat = (id: string, project_id: string, active_session_id: string | null) => ({
+    id,
+    title: id,
+    project_id,
+    revision: 3,
+    agent_profile_id: 'profile',
+    active_session_id,
+    status: active_session_id ? 'running' : 'idle',
+    runtime_options: {},
+  });
+  const chats = [chat('one', 'nested', 'live'), chat('two', 'parent', null)];
+  const swarm = {
+    id: 'sw',
+    title: 'Review',
+    status: 'active',
+    host_conversation_id: 'two',
+    project_id: 'parent',
+    overview: { decisions: ['test'], workstreams: [], goal: 'check' },
+  };
+  const member = { name: 'worker', active_session_id: 'worker-live', member_state: 'working' };
+  async function call(method: string, params: Record<string, unknown>) {
+    calls.push({ method, params });
+    switch (method) {
+      case 'events.state':
+        return { last_sequence: 0 };
+      case 'projects.list':
+        return [project('parent', '/work'), project('nested', '/work/sub')];
+      case 'conversations.list':
+        return chats;
+      case 'conversations.get':
+        return chats.find((c) => c.id === params.conversation_id);
+      case 'conversations.messages':
+        return [{ id: 't', session_id: 'live', text: 'hello', assistant_text: '' }];
+      case 'agent_profiles.list':
+        return [{ id: 'profile', name: 'Local', revision: 2, provider: 'codex', node_id: 'local' }];
+      case 'agent_profiles.models':
+        return { models: [{ id: 'model', name: 'Model', reasoning_efforts: [{ id: 'high' }] }] };
+      case 'questions.list':
+        return params.project_id === 'parent'
+          ? [
+              {
+                id: 'q',
+                conversation_id: 'two',
+                questions: [{ id: 'item', question: 'OK?', secret: true, allow_custom: false }],
+              },
+              {
+                id: 'form',
+                conversation_id: 'two',
+                questions: [],
+                elicitation: {
+                  server_name: 'data',
+                  mode: 'form',
+                  message: 'items',
+                  requested_schema: {
+                    properties: {
+                      count: { type: 'integer' },
+                      tags: { type: 'array', items: { enum: ['x', 'y'] } },
+                    },
+                  },
+                },
+              },
+            ]
+          : [];
+      case 'approvals.list':
+        return params.project_id === 'parent'
+          ? [{ operation_id: 'op', conversation_id: 'two', tool: 'read' }]
+          : [];
+      case 'swarm.list':
+        return { swarms: [swarm] };
+      case 'swarm.snapshot':
+        return { swarm, members: [member], recent_messages: [], landings: [] };
+      case 'swarm.board_read':
+        return { messages: [{ seq: 1, body: 'ready', sender_name: 'worker', mentions: [] }] };
+      case 'swarm.member_sessions':
+        return { sessions: [{ session_id: 'worker-live', assistant_text: 'working' }] };
+      case 'swarm.inspect_evidence':
+        return { operations: [{ op_id: 'op', tool: 'read', changed_paths: ['a'] }] };
+      case 'swarm.land_plan':
+        return { ready: true };
+      default:
+        return [];
+    }
+  }
+  async function* stream(name: string, signal?: AbortSignal) {
+    for await (const [value] of on(events, name, { signal })) {
+      if (value === null) return;
+      yield value;
+    }
+  }
+  const client = {
+    call: call as CrossnodeClient['call'],
+    managementEvents: (_?: number, signal?: AbortSignal) => stream('system', signal),
+    events: (id: string, _?: number, signal?: AbortSignal) => stream(id, signal),
+    sessionEvents: (id: string, _?: number, signal?: AbortSignal) => stream(id, signal),
+    close: () => events.emit('closed'),
+  };
+  return { client, calls, events, chats };
+}
+
+test('deepest cwd match, session delta batching, finish refresh and stream cleanup', async (t) => {
+  const { client, events, chats } = fixture();
+  const store = createTuiStore({ client, cwd: '/work/sub/folder' });
+  t.after(() => store.dispose());
+  await store.start();
+  assert.equal(store.getState().activeProjectId, 'nested');
+  assert.equal(store.getState().activeConversationId, 'one');
+  assert.equal(store.getState().view, 'chat');
+  let updates = 0;
+  const unsubscribe = store.subscribe(() => updates++);
+  for (const text of ['a', 'b', 'c'])
+    events.emit('live', { kind: 'message.delta', payload: { text } });
+  await delay(10);
+  assert.equal(updates, 0);
+  await delay(60);
+  assert.equal(store.getState().streamingText, 'abc');
+  assert.equal(updates, 1);
+  unsubscribe();
+  events.emit('live', {
+    sequence: 4,
+    kind: 'host.tool_result',
+    payload: { tool: 'files_read', result: { data: { status: 'succeeded' } } },
+  });
+  events.emit('live', {
+    sequence: 5,
+    kind: 'stream.event',
+    payload: {
+      native: {
+        event: {
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text: 'd' },
+        },
+      },
+    },
+  });
+  await delay(60);
+  assert.equal(store.getState().streamingText, 'abcd');
+  assert.equal(store.getState().messages.at(-1)?.toolCalls?.[0].name, 'files_read');
+  chats[0].active_session_id = null;
+  events.emit('live', { kind: 'turn.finished' });
+  await delay(250);
+  assert.equal(store.getState().streamingText, '');
+  assert.equal(events.listenerCount('live'), 0);
+  await store.dispose();
+  assert.equal(events.listenerCount('system'), 0);
+  assert.equal(events.listenerCount('nested'), 0);
+});
+
+test('launchpad, background attention, inspector, board, member commands and return', async (t) => {
+  const { client, events, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/work-other' });
+  t.after(() => store.dispose());
+  await store.start();
+  const { actions, getState } = store;
+  assert.equal(getState().view, 'launchpad');
+  assert.equal(getState().activeProjectId, null);
+  assert.equal(getState().backgroundRuns.length, 3);
+  assert.equal(getState().backgroundRuns.find((r) => r.id === 'two')?.attentionCount, 3);
+  assert.equal(store.getExitSummary().hasActiveWork, true);
+  await actions.selectConversation('one');
+  await actions.jumpToBackgroundRun(getState().backgroundRuns.find((r) => r.id === 'sw')!);
+  assert.equal(getState().view, 'swarm_overview');
+  assert.equal(getState().swarmSnapshot?.goal, 'check');
+  await actions.loadSwarmBoard({ sender: 'worker' });
+  assert.equal(getState().boardMessages[0].body, 'ready');
+  await actions.selectInspectorMember('worker');
+  assert.equal(getState().inspectorEvidence[0].opId, 'op');
+  assert.equal(getState().inspectorSessions[0].sessionId, 'worker-live');
+  events.emit('worker-live', { kind: 'message.delta', payload: { text: 'progress' } });
+  await delay(60);
+  assert.equal(getState().inspectorLiveText, 'progress');
+  assert.equal(getState().streamingText, '');
+  actions.setView('chat');
+  assert.equal(events.listenerCount('worker-live'), 0);
+  await actions.sendSwarmMemberMessage('worker', 'review');
+  await actions.cancelSwarmMember('worker');
+  await actions.switchSwarmMemberModel('worker', 'model', 'high');
+  await actions.killSwarmMember('worker');
+  assert.equal(
+    calls.find((c) => c.method === 'swarm.member_message')?.params.member_name,
+    'worker',
+  );
+  assert.equal(
+    calls.find((c) => c.method === 'swarm.member_kill')?.params.worktree_action,
+    'require_landed',
+  );
+  assert.equal(
+    calls.find((c) => c.method === 'swarm.member_switch_model')?.params.reasoning_effort,
+    'high',
+  );
+  assert.match(await actions.runSwarmLandPlan(['worker']), /ready/);
+  await actions.answerQuestion('q', [{ id: 'item', selected: ['yes'] }]);
+  await actions.cancelQuestion('q');
+  assert.equal(getState().pendingQuestions[0].kind, 'question');
+  assert.equal(getState().pendingQuestions[0].items[0].secret, true);
+  assert.equal(getState().pendingQuestions[0].items[0].allowCustom, false);
+  assert.equal(getState().pendingQuestions[1].kind, 'elicitation');
+  assert.equal(getState().pendingQuestions[1].items[1].multiSelect, true);
+  await actions.answerQuestion('form', [
+    { id: 'count', selected: [], custom: '2' },
+    { id: 'tags', selected: ['x'] },
+  ]);
+  assert.deepEqual(calls.find((c) => c.method === 'questions.respond')?.params.response, {
+    action: 'accept',
+    content: { count: 2, tags: ['x'] },
+  });
+  await actions.decideApproval('op', false);
+  assert.equal(calls.find((c) => c.method === 'questions.answer')?.params.project_id, 'parent');
+  assert.equal(calls.find((c) => c.method === 'questions.cancel')?.params.question_id, 'q');
+  assert.equal(calls.find((c) => c.method === 'approvals.decide')?.params.approved, false);
+  await actions.returnToPreviousLocation();
+  assert.equal(getState().activeConversationId, 'one');
+  assert.equal(getState().view, 'chat');
+  assert.equal(events.listenerCount('worker-live'), 0);
+  await actions.interject('continue', 'queue');
+  await actions.interjectionAction('i', 'edit', 'edited');
+  assert.equal(
+    calls.find((c) => c.method === 'conversations.interject')?.params.expected_revision,
+    3,
+  );
+  assert.equal(
+    calls.find((c) => c.method === 'conversations.interjection.edit')?.params.text,
+    'edited',
+  );
+  await actions.loadProfileModels('profile');
+  assert.deepEqual(getState().modelsByProfile.profile[0].reasoningEfforts, ['high']);
+});
+
+test('a new cursor is followed by a snapshot for changes during a stream gap', async (t) => {
+  const { client, events, chats, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/work/sub' });
+  t.after(() => store.dispose());
+  await store.start();
+  events.emit('system', null);
+  await delay(10);
+  assert.equal(events.listenerCount('system'), 0);
+  await store.actions.refreshAll();
+  assert.equal(events.listenerCount('system'), 1);
+  chats[0].active_session_id = null;
+  const before = calls.length;
+  await delay(250);
+  assert.ok(calls.slice(before).some((c) => c.method === 'conversations.get'));
+  assert.equal(store.getState().conversations[0].isRunning, false);
+});
+
+test(
+  'early Host exit reports the subprocess code without the startup timeout',
+  { timeout: 5000 },
+  async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'tui-early-exit-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const workbenchScript = path.join(dir, 'host.mjs');
+    const stateDir = path.join(dir, 'state');
+    await writeFile(path.join(dir, 'host.json'), JSON.stringify({ state_dir: stateDir }));
+    await writeFile(workbenchScript, "process.exit(process.argv.includes('--config') ? 42 : 43)");
+    await assert.rejects(ensureDaemonConnection({ stateDir, workbenchScript }), /退出.*42/);
+  },
+);
+
+test('status and ps discover an existing Host without spawning or exposing its token', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crossnode-tui-status-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  assert.equal(await findDaemonConnection({ stateDir: dir }), null);
+  const token = 'a'.repeat(64);
+  let endpoint = '';
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/api/v1/tui/status');
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    assert.equal(req.headers['x-crossnode-control'], '1');
+    assert.equal(req.headers.origin, undefined);
+    res.end(
+      JSON.stringify({
+        pid: process.pid,
+        endpoint,
+        mode: 'headless',
+        active_clients: 1,
+        active_work: true,
+      }),
+    );
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  endpoint = 'http://127.0.0.1:' + addr.port;
+  await writeDaemonEndpoint(dir, {
+    version: 1,
+    endpoint,
+    token,
+    pid: process.pid,
+    mode: 'headless',
+    started_at: new Date().toISOString(),
+  });
+  const connection = await findDaemonConnection({ stateDir: dir });
+  assert.ok(connection);
+  const { formatStatus, main } = await import(
+    new URL('../packages/tui/src/cli.ts', import.meta.url).href
+  );
+  const original = process.env.CROSSNODE_INSTALLED_DATA;
+  try {
+    process.env.CROSSNODE_INSTALLED_DATA = path.join(dir, 'unused');
+    const output = t.mock.method(console, 'log', () => {});
+    for (const command of ['status', 'ps']) await main([command, '--json']);
+    output.mock.restore();
+    assert.equal(output.mock.calls.length, 2);
+    for (const call of output.mock.calls)
+      assert.equal(JSON.parse(String(call.arguments[0])).running, false);
+    await assert.rejects(stat(process.env.CROSSNODE_INSTALLED_DATA), { code: 'ENOENT' });
+  } finally {
+    if (original === undefined) delete process.env.CROSSNODE_INSTALLED_DATA;
+    else process.env.CROSSNODE_INSTALLED_DATA = original;
+  }
+  const runs = [
+    { projectName: 'demo', title: 'task', kind: 'conversation', id: 'chat', status: 'running' },
+  ];
+  assert.match(formatStatus(connection.status, runs), /demo.*task/);
+  const output = formatStatus(await connection.pollStatus(), runs, true);
+  assert.equal(JSON.parse(output).host.pid, process.pid);
+  assert.equal(output.includes(token), false);
+  assert.equal(JSON.parse(formatStatus(null, [], true)).running, false);
+  connection.close();
+});

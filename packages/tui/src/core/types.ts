@@ -137,12 +137,15 @@ export interface TuiQuestionItem {
   question: string;
   options: Array<{ label: string; description?: string }>;
   multiSelect?: boolean;
+  allowCustom?: boolean;
+  secret?: boolean;
 }
 
 export interface TuiPendingQuestion {
   id: string;
   projectId: string;
   conversationId?: string;
+  kind?: 'question' | 'elicitation';
   title?: string;
   prompt?: string;
   items: TuiQuestionItem[];
