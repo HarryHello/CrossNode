@@ -1,25 +1,35 @@
+import os from 'node:os';
 import { stringWidth, truncateToWidth, type Color } from '../ui-engine.js';
 import type { PrimaryView } from '../core/types.js';
 
 export const THEME = {
   accent: '#E86A33',
-  accentSoft: '#F28C5E',
+  accentSoft: '#F08A5D',
   emerald: '#3FB979',
   amber: '#E5A93C',
   coral: '#E85D5D',
   cyan: '#58B8D8',
   plum: '#A882DD',
   muted: '#8C877E',
-  border: '#55514A',
+  border: '#4B5563',
   borderActive: '#E86A33',
 } as const satisfies Record<string, Color>;
 
-export const VIEW_TABS: ReadonlyArray<{ key: string; view: PrimaryView; label: string }> = [
-  { key: '1', view: 'chat', label: 'Chat' },
-  { key: '2', view: 'swarm_overview', label: 'Overview' },
-  { key: '3', view: 'swarm_board', label: 'Board' },
-  { key: '4', view: 'swarm_inspector', label: 'Inspector' },
+export const SWARM_TABS: ReadonlyArray<{ key: string; view: PrimaryView; label: string }> = [
+  { key: '1', view: 'swarm_overview', label: '总览与成员' },
+  { key: '2', view: 'swarm_board', label: '讨论板' },
+  { key: '3', view: 'swarm_inspector', label: '实时盯屏' },
 ];
+
+export function formatShortPath(fullPath: string): string {
+  if (!fullPath) return '~';
+  const home = os.homedir();
+  if (home && fullPath === home) return '~';
+  if (home && fullPath.startsWith(home + '/')) {
+    return '~' + fullPath.slice(home.length);
+  }
+  return fullPath;
+}
 
 export function fitWidth(text: string, maxWidth: number): string {
   const singleLine = text.replace(/\r?\n/g, ' ').trim();
@@ -58,6 +68,7 @@ export function statusToneColor(status: string | undefined): Color {
   }
   if (
     normalized === 'waiting' ||
+    normalized === 'waiting_for_user' ||
     normalized === 'queued' ||
     normalized === 'pending' ||
     normalized === 'pending_approval' ||
@@ -98,6 +109,7 @@ export function statusDot(status: string | undefined): string {
   }
   if (
     normalized === 'waiting' ||
+    normalized === 'waiting_for_user' ||
     normalized === 'queued' ||
     normalized === 'pending' ||
     normalized === 'pending_approval' ||

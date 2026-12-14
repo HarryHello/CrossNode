@@ -27,6 +27,8 @@ export type PrimaryView =
 export type OverlayKind =
   | null
   | 'command_palette'
+  | 'session_picker'
+  | 'agent_picker'
   | 'background_supervisor'
   | 'quota_dashboard'
   | 'memory_history'
@@ -336,6 +338,9 @@ export interface TuiState {
   pendingApprovals: TuiPendingApproval[];
 
   profiles: TuiAgentProfile[];
+  selectedProfileId: string | null;
+  selectedModel: string | null;
+  selectedReasoningEffort: string | null;
   modelsByProfile: Record<string, TuiModelOption[]>;
   nodes: TuiNode[];
 
@@ -375,6 +380,9 @@ export interface TuiActions {
   registerCwdProject(): Promise<void>;
   selectConversation(conversationId: string, opts?: { rememberReturn?: boolean; targetView?: PrimaryView }): Promise<void>;
   createConversation(opts?: { profileId?: string; title?: string }): Promise<void>;
+  startChatWithMessage(text: string): Promise<void>;
+  selectAgentProfile(profileId: string): Promise<void>;
+  cycleReasoningEffort(): Promise<void>;
   jumpToBackgroundRun(run: TuiBackgroundRun): Promise<void>;
   returnToPreviousLocation(): Promise<void>;
 

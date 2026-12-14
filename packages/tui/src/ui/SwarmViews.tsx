@@ -3,8 +3,8 @@ import { Ansi, Box, ScrollBox, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState, TuiSwarmMember } from '../core/types.js';
 import { renderDiffAnsi, renderMarkdownAnsi } from './markdown.js';
 import {
+  SWARM_TABS,
   THEME,
-  VIEW_TABS,
   clampIndex,
   fitWidth,
   formatClock,
@@ -20,6 +20,7 @@ export interface SwarmViewsProps {
   rows: number;
   isActive: boolean;
   onOpenModelPicker: (memberName?: string) => void;
+  onExitSwarm: () => void;
 }
 
 export function SwarmViews({
@@ -29,6 +30,7 @@ export function SwarmViews({
   rows,
   isActive,
   onOpenModelPicker,
+  onExitSwarm,
 }: SwarmViewsProps): React.JSX.Element {
   const [swarmSelectIdx, setSwarmSelectIdx] = useState(0);
   const [memberIdx, setMemberIdx] = useState(0);
@@ -37,11 +39,9 @@ export function SwarmViews({
   const [boardSenderFilter, setBoardSenderFilter] = useState<string | null>(null);
   const [evidenceExpanded, setEvidenceExpanded] = useState(true);
 
-  // Lightweight member chat prompt
   const [chatTargetMember, setChatTargetMember] = useState<string | null>(null);
   const [chatDraft, setChatDraft] = useState('');
 
-  // Inline kill & land confirmation state
   const [killConfirmMember, setKillConfirmMember] = useState<string | null>(null);
   const [landPending, setLandPending] = useState<{ members: string[]; planText: string } | null>(null);
 
@@ -83,8 +83,7 @@ export function SwarmViews({
     (input, key, event) => {
       if (event.isPasted || key.isPasted) {
         if (chatTargetMember && input) {
-          const normalized = input.replace(/\r\n?/g, ' ');
-          setChatDraft(prev => prev + normalized);
+          setChatDraft(prev => prev + input.replace(/\r\n?/g, ' '));
         }
         return;
       }
@@ -113,7 +112,7 @@ export function SwarmViews({
           });
           return;
         }
-        if (input && !key.ctrl && !key.meta) {
+        if (input) {
           setChatDraft(prev => prev + input);
         }
         return;
@@ -141,11 +140,11 @@ export function SwarmViews({
           void actions
             .runSwarmLandExecute(targets)
             .then(summary => {
-              if (summary) actions.showToast(fitWidth(`Landed: ${summary}`, 64), 'success');
+              if (summary) actions.showToast(fitWidth(`已合入: ${summary}`, 64), 'success');
             })
             .catch(err => {
               const msg = err instanceof Error ? err.message : String(err);
-              actions.showToast(fitWidth(`Land failed: ${msg}`, 64), 'error');
+              actions.showToast(fitWidth(`合入失败: ${msg}`, 64), 'error');
             });
           return;
         }
@@ -155,18 +154,26 @@ export function SwarmViews({
         return;
       }
 
-      // Global non-input view keys
+      if (key.escape) {
+        onExitSwarm();
+        return;
+      }
       if (input === '?') {
         actions.setOverlay('help');
         return;
       }
-      if (input >= '1' && input <= '4') {
-        const target = VIEW_TABS[Number(input) - 1];
+      if (input >= '1' && input <= '3') {
+        const target = SWARM_TABS[Number(input) - 1];
         if (target) actions.setView(target.view);
         return;
       }
+      if (key.tab) {
+        const idx = SWARM_TABS.findIndex(t => t.view === state.view);
+        const next = SWARM_TABS[(idx + 1) % SWARM_TABS.length];
+        if (next) actions.setView(next.view);
+        return;
+      }
 
-      // Empty state swarm picker
       if (!snapshot) {
         if (state.swarms.length > 0) {
           if (key.upArrow || input === 'k') {
@@ -187,7 +194,7 @@ export function SwarmViews({
         return;
       }
 
-      // [2] Swarm Overview & Roster
+      // [1] Swarm Overview & Roster
       if (state.view === 'swarm_overview') {
         if (key.upArrow || input === 'k') {
           if (members.length > 0) setMemberIdx(prev => (prev - 1 + members.length) % members.length);
@@ -229,17 +236,17 @@ export function SwarmViews({
           void actions
             .runSwarmLandPlan(targets)
             .then(planText => {
-              setLandPending({ members: targets, planText: planText || 'Ready to land changes.' });
+              setLandPending({ members: targets, planText: planText || '已生成合入计划。' });
             })
             .catch(err => {
               const msg = err instanceof Error ? err.message : String(err);
-              actions.showToast(fitWidth(`Land plan failed: ${msg}`, 64), 'error');
+              actions.showToast(fitWidth(`合入计划失败: ${msg}`, 64), 'error');
             });
         }
         return;
       }
 
-      // [3] Swarm Board
+      // [2] Swarm Board
       if (state.view === 'swarm_board') {
         if (key.upArrow || input === 'k') {
           if (filteredBoard.length > 0) {
@@ -255,9 +262,7 @@ export function SwarmViews({
         }
         if (input === 'e' || key.return) {
           const msg = filteredBoard[safeBoardIdx];
-          if (msg) {
-            setExpandedBoardSeq(prev => (prev === msg.seq ? null : msg.seq));
-          }
+          if (msg) setExpandedBoardSeq(prev => (prev === msg.seq ? null : msg.seq));
           return;
         }
         if (input === 'f') {
@@ -280,7 +285,7 @@ export function SwarmViews({
         return;
       }
 
-      // [4] Live Inspector
+      // [3] Live Inspector
       if (state.view === 'swarm_inspector') {
         if (key.upArrow || input === 'k' || key.leftArrow) {
           if (members.length > 0) {
@@ -337,61 +342,79 @@ export function SwarmViews({
   const bodyWidth = Math.max(30, columns - 4);
   const splitInspector = columns >= 100;
 
-  if (!snapshot) {
-    return (
-      <Box flexDirection="column" flexGrow={1} paddingX={1} gap={1}>
-        <Box borderStyle="single" borderColor={THEME.border} paddingX={1} paddingY={1} flexDirection="column" gap={1}>
+  return (
+    <Box flexDirection="column" flexGrow={1} paddingX={1} gap={1}>
+      {/* Single minimalist 1-line Swarm nav header */}
+      <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
+        <Box flexDirection="row" gap={1}>
+          <Box onClick={onExitSwarm}>
+            <Text dim={true}>← Esc 返回对话</Text>
+          </Box>
+          <Text dim={true}>·</Text>
           <Text bold={true} color={THEME.plum}>
-            No active Swarm loaded
+            {fitWidth(`◆ Swarm「${snapshot?.title || '蜂群'}」`, Math.max(14, bodyWidth - 46))}
+          </Text>
+        </Box>
+        <Box flexDirection="row" gap={2}>
+          {SWARM_TABS.map(tab => {
+            const active = state.view === tab.view;
+            return (
+              <Box key={tab.view} onClick={() => actions.setView(tab.view)}>
+                <Text bold={active} color={active ? THEME.accent : THEME.muted}>
+                  [{tab.key}] {tab.label}
+                </Text>
+              </Box>
+            );
+          })}
+        </Box>
+      </Box>
+
+      {!snapshot ? (
+        <Box borderStyle="round" borderColor={THEME.border} paddingX={1} paddingY={1} flexDirection="column" gap={1}>
+          <Text bold={true} color={THEME.plum}>
+            当前项目暂无活跃 Swarm
           </Text>
           {state.swarms.length === 0 ? (
-            <Text dim={true}>
-              This project has no active Swarms yet. Press [1] to return to Chat or [^K] to switch sessions.
-            </Text>
+            <Text dim={true}>按 Esc 返回对话页，或按 Ctrl+K 切换其它会话。</Text>
           ) : (
             <Box flexDirection="column">
-              <Text dim={true}>Select a Swarm (↑/↓ · Enter to inspect):</Text>
+              <Text dim={true}>选择一个 Swarm（↑/↓ 选择 · Enter 打开）：</Text>
               {state.swarms.map((sw, idx) => {
                 const selected = idx === clampIndex(swarmSelectIdx, state.swarms.length);
                 return (
-                  <Text key={sw.id} bold={selected} color={selected ? THEME.accent : undefined}>
-                    {fitWidth(
-                      `${selected ? '▸ ' : '  '}${sw.title || sw.id} · ${sw.status} (${sw.workingCount}W/${sw.waitingCount}Q/${sw.failedCount}F)`,
-                      bodyWidth,
-                    )}
-                  </Text>
+                  <Box key={sw.id} onClick={() => void actions.refreshSwarm(sw.id)}>
+                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
+                      {fitWidth(
+                        `${selected ? '▸ ' : '  '}${sw.title || sw.id} · ${sw.status} (${sw.workingCount}运行/${sw.waitingCount}等待/${sw.failedCount}失败)`,
+                        bodyWidth,
+                      )}
+                    </Text>
+                  </Box>
                 );
               })}
             </Box>
           )}
         </Box>
-      </Box>
-    );
-  }
+      ) : null}
 
-  return (
-    <Box flexDirection="column" flexGrow={1} paddingX={1} gap={1}>
-      {state.view === 'swarm_overview' ? (
+      {snapshot && state.view === 'swarm_overview' ? (
         <Box flexDirection="column" flexGrow={1} gap={1}>
-          <Box borderStyle="single" borderColor={THEME.plum} paddingX={1} flexDirection="column">
+          <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">
             <Box flexDirection="row" justifyContent="space-between">
               <Text bold={true} color={THEME.plum}>
-                ⚡ {fitWidth(snapshot.title || 'Swarm Overview', Math.max(16, bodyWidth - 28))}
+                {fitWidth(snapshot.goal || snapshot.title || 'Swarm 总览', Math.max(16, bodyWidth - 32))}
               </Text>
               <Text color={statusToneColor(snapshot.status)}>
                 {statusDot(snapshot.status)} {snapshot.status} · Epoch {snapshot.epoch ?? 0} · Wake{' '}
                 {snapshot.wakeCount ?? 0}/{snapshot.wakeLimit ?? '∞'}
               </Text>
             </Box>
-            {snapshot.goal ? (
-              <Text dim={true}>{fitWidth(`Goal: ${snapshot.goal}`, bodyWidth)}</Text>
-            ) : null}
           </Box>
 
           {snapshot.workstreams.length > 0 ? (
-            <Box borderStyle="single" borderColor={THEME.border} paddingX={1} flexDirection="column">
+            <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">
               <Text bold={true} color={THEME.cyan}>
-                Workstreams ({snapshot.workstreams.length})
+                工作流 Workstreams ({snapshot.workstreams.length})
               </Text>
               {snapshot.workstreams.slice(0, 5).map(ws => (
                 <Box key={ws.id} flexDirection="row" gap={1}>
@@ -407,14 +430,14 @@ export function SwarmViews({
             </Box>
           ) : null}
 
-          <Box borderStyle="single" borderColor={THEME.border} paddingX={1} flexDirection="column" flexGrow={1}>
+          <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column" flexGrow={1}>
             <Box flexDirection="row" justifyContent="space-between">
               <Text bold={true} color={THEME.accent}>
-                Member Telemetry ({members.length})
+                成员状态 ({members.length})
               </Text>
-              <Text dim={true}>Enter inspect · c msg · m model · x cancel · K kill · L land</Text>
+              <Text dim={true}>Enter 盯屏 · c 发消息 · m 切模型 · x 取消 · K 终止 · L 合入</Text>
             </Box>
-            <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(6, rows - 16)}>
+            <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(6, rows - 14)}>
               {members.map((m, idx) => {
                 const selected = idx === safeMemberIdx;
                 const nameCol = padWidth(`${selected ? '▸ ' : '  '}@${m.name}`, 20);
@@ -425,7 +448,15 @@ export function SwarmViews({
                 const branchText = m.branch || m.checkoutId || '—';
                 return (
                   <Box key={m.name} flexDirection="column">
-                    <Box flexDirection="row" gap={1}>
+                    <Box
+                      flexDirection="row"
+                      gap={1}
+                      onClick={() => {
+                        setMemberIdx(idx);
+                        void actions.selectInspectorMember(m.name);
+                        actions.setView('swarm_inspector');
+                      }}
+                    >
                       <Text bold={selected} color={selected ? THEME.accent : undefined}>
                         {nameCol}
                       </Text>
@@ -455,17 +486,17 @@ export function SwarmViews({
         </Box>
       ) : null}
 
-      {state.view === 'swarm_board' ? (
-        <Box borderStyle="single" borderColor={THEME.border} paddingX={1} flexDirection="column" flexGrow={1}>
+      {snapshot && state.view === 'swarm_board' ? (
+        <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column" flexGrow={1}>
           <Box flexDirection="row" justifyContent="space-between">
             <Text bold={true} color={THEME.accent}>
-              Swarm Board ({filteredBoard.length}) · Filter: {boardSenderFilter ? `@${boardSenderFilter}` : 'All'}
+              讨论板 ({filteredBoard.length}) · 过滤: {boardSenderFilter ? `@${boardSenderFilter}` : '全部'}
             </Text>
-            <Text dim={true}>f filter sender · e/Enter expand evidence · r reload</Text>
+            <Text dim={true}>f 切换发送者 · e/Enter 展开证据 · r 刷新</Text>
           </Box>
-          <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 10)}>
+          <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 8)}>
             {filteredBoard.length === 0 ? (
-              <Text dim={true}>No board messages match the current filter.</Text>
+              <Text dim={true}>当前过滤条件下暂无消息。</Text>
             ) : (
               filteredBoard.map((post, idx) => {
                 const selected = idx === safeBoardIdx;
@@ -473,7 +504,14 @@ export function SwarmViews({
                 const mentionsStr = post.mentions.length > 0 ? ` → ${post.mentions.map(m => `@${m}`).join(' ')}` : '';
                 return (
                   <Box key={post.seq} flexDirection="column" marginBottom={expanded ? 1 : 0}>
-                    <Box flexDirection="row" gap={1}>
+                    <Box
+                      flexDirection="row"
+                      gap={1}
+                      onClick={() => {
+                        setBoardIdx(idx);
+                        setExpandedBoardSeq(prev => (prev === post.seq ? null : post.seq));
+                      }}
+                    >
                       <Text bold={selected} color={selected ? THEME.accent : THEME.cyan}>
                         {selected ? '▸' : ' '} #{post.seq} [{post.kind}] @{post.sender}
                       </Text>
@@ -485,12 +523,12 @@ export function SwarmViews({
                         <Ansi>{renderMarkdownAnsi(post.body, Math.max(20, bodyWidth - 6))}</Ansi>
                         {post.evidenceOpIds && post.evidenceOpIds.length > 0 ? (
                           <Text color={THEME.cyan}>
-                            Evidence ops: {post.evidenceOpIds.join(', ')}
+                            引用操作: {post.evidenceOpIds.join(', ')}
                           </Text>
                         ) : null}
                         {post.changedPaths && post.changedPaths.length > 0 ? (
                           <Text color={THEME.emerald}>
-                            Changed: {post.changedPaths.join(', ')}
+                            变更文件: {post.changedPaths.join(', ')}
                           </Text>
                         ) : null}
                       </Box>
@@ -507,18 +545,25 @@ export function SwarmViews({
         </Box>
       ) : null}
 
-      {state.view === 'swarm_inspector' ? (
+      {snapshot && state.view === 'swarm_inspector' ? (
         <Box flexDirection={splitInspector ? 'row' : 'column'} flexGrow={1} gap={1}>
           {splitInspector ? (
-            <Box borderStyle="single" borderColor={THEME.border} width={28} flexDirection="column" paddingX={1}>
+            <Box borderStyle="round" borderColor={THEME.border} width={28} flexDirection="column" paddingX={1}>
               <Text bold={true} color={THEME.accent}>
-                Members ({members.length})
+                成员 ({members.length})
               </Text>
-              <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 10)}>
+              <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 8)}>
                 {members.map((m, idx) => {
                   const selected = idx === inspectorMemberIdx;
                   return (
-                    <Box key={m.name} flexDirection="column">
+                    <Box
+                      key={m.name}
+                      flexDirection="column"
+                      onClick={() => {
+                        setMemberIdx(idx);
+                        void actions.selectInspectorMember(m.name);
+                      }}
+                    >
                       <Text bold={selected} color={selected ? THEME.accent : statusToneColor(m.state)}>
                         {fitWidth(`${selected ? '▸ ' : '  '}${statusDot(m.state)} @${m.name}`, 24)}
                       </Text>
@@ -531,32 +576,41 @@ export function SwarmViews({
               </ScrollBox>
             </Box>
           ) : (
-            <Box borderStyle="single" borderColor={THEME.border} paddingX={1} flexDirection="row" gap={1}>
+            <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="row" gap={1}>
               <Text bold={true} color={THEME.accent}>
-                Member:
+                成员:
               </Text>
               {members.map((m, idx) => (
-                <Text
+                <Box
                   key={m.name}
-                  bold={idx === inspectorMemberIdx}
-                  color={idx === inspectorMemberIdx ? THEME.accent : statusToneColor(m.state)}
+                  onClick={() => {
+                    setMemberIdx(idx);
+                    void actions.selectInspectorMember(m.name);
+                  }}
                 >
-                  {idx === inspectorMemberIdx ? `[${m.name}]` : m.name}
-                </Text>
+                  <Text
+                    bold={idx === inspectorMemberIdx}
+                    color={idx === inspectorMemberIdx ? THEME.accent : statusToneColor(m.state)}
+                  >
+                    {idx === inspectorMemberIdx ? `[${m.name}]` : m.name}
+                  </Text>
+                </Box>
               ))}
             </Box>
           )}
 
-          <Box borderStyle="single" borderColor={THEME.border} flexGrow={1} flexDirection="column" paddingX={1}>
+          <Box borderStyle="round" borderColor={THEME.border} flexGrow={1} flexDirection="column" paddingX={1}>
             <Box flexDirection="row" justifyContent="space-between">
               <Text bold={true} color={THEME.plum}>
                 {activeInspectorMember
                   ? `@${activeInspectorMember.name} · ${activeInspectorMember.provider}${activeInspectorMember.model ? `/${activeInspectorMember.model}` : ''}`
-                  : 'Inspector'}
+                  : '实时盯屏'}
               </Text>
-              <Text color={state.inspectorFollowActive ? THEME.emerald : THEME.muted}>
-                Follow-Active: {state.inspectorFollowActive ? 'ON' : 'OFF'} (F)
-              </Text>
+              <Box onClick={() => actions.toggleInspectorFollowActive()}>
+                <Text color={state.inspectorFollowActive ? THEME.emerald : THEME.muted}>
+                  跟随活跃: {state.inspectorFollowActive ? '开' : '关'} (F)
+                </Text>
+              </Box>
             </Box>
             {activeInspectorMember?.lastError ? (
               <Text bold={true} color={THEME.coral}>
@@ -564,14 +618,14 @@ export function SwarmViews({
                 {fitWidth(activeInspectorMember.lastError.message, Math.max(20, bodyWidth - (splitInspector ? 34 : 6)))}
               </Text>
             ) : null}
-            <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 12)}>
+            <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 10)}>
               {state.inspectorLoading ? (
-                <Text color={THEME.amber}>Loading inspector stream & evidence...</Text>
+                <Text color={THEME.amber}>正在读取成员输出与证据...</Text>
               ) : null}
               {state.inspectorLiveText ? (
                 <Box flexDirection="column" marginBottom={1}>
                   <Text bold={true} color={THEME.cyan}>
-                    Live Output
+                    实时输出
                   </Text>
                   <Ansi>
                     {renderMarkdownAnsi(
@@ -584,7 +638,7 @@ export function SwarmViews({
               {state.inspectorEvents.length > 0 ? (
                 <Box flexDirection="column" marginBottom={1}>
                   <Text bold={true} color={THEME.amber}>
-                    Events ({state.inspectorEvents.length})
+                    事件日志 ({state.inspectorEvents.length})
                   </Text>
                   {state.inspectorEvents.slice(-10).map((ev, i) => (
                     <Text key={i} dim={true}>
@@ -596,7 +650,7 @@ export function SwarmViews({
               {state.inspectorEvidence.length > 0 ? (
                 <Box flexDirection="column">
                   <Text bold={true} color={THEME.emerald}>
-                    Evidence ({state.inspectorEvidence.length}) · e toggle details
+                    操作证据 ({state.inspectorEvidence.length}) · e 折叠/展开
                   </Text>
                   {state.inspectorEvidence.map(ev => (
                     <Box key={ev.opId} flexDirection="column" marginBottom={1}>
@@ -621,45 +675,45 @@ export function SwarmViews({
                   ))}
                 </Box>
               ) : !state.inspectorLiveText && state.inspectorEvents.length === 0 && !state.inspectorLoading ? (
-                <Text dim={true}>No live output or recorded evidence yet. Press [r] to refresh.</Text>
+                <Text dim={true}>暂无实时输出或操作证据，按 [r] 刷新。</Text>
               ) : null}
             </ScrollBox>
-            <Text dim={true}>↑↓/←→ member · F follow · c msg · m model · x cancel · e evidence · r refresh</Text>
+            <Text dim={true}>↑↓/←→ 切成员 · F 跟随活跃 · c 发消息 · m 切模型 · x 取消 · e 证据 · r 刷新</Text>
           </Box>
         </Box>
       ) : null}
 
       {chatTargetMember ? (
-        <Box borderStyle="single" borderColor={THEME.accent} paddingX={1} flexDirection="column">
+        <Box borderStyle="round" borderColor={THEME.accent} paddingX={1} flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between">
             <Text bold={true} color={THEME.accent}>
-              Send message to @{chatTargetMember}
+              给 @{chatTargetMember} 发消息
             </Text>
-            <Text dim={true}>Enter send · Esc cancel</Text>
+            <Text dim={true}>Enter 发送 · Esc 取消</Text>
           </Box>
           <Text>
-            &gt; {chatDraft}
+            ❯ {chatDraft}
             <Text color={THEME.accent}>▌</Text>
           </Text>
         </Box>
       ) : null}
 
       {killConfirmMember ? (
-        <Box borderStyle="single" borderColor={THEME.coral} paddingX={1} flexDirection="row" justifyContent="space-between">
+        <Box borderStyle="round" borderColor={THEME.coral} paddingX={1} flexDirection="row" justifyContent="space-between">
           <Text bold={true} color={THEME.coral}>
-            Terminate @{killConfirmMember}?
+            确认终止成员 @{killConfirmMember}？
           </Text>
-          <Text dim={true}>y/Enter confirm · n/Esc cancel</Text>
+          <Text dim={true}>y/Enter 确认 · n/Esc 取消</Text>
         </Box>
       ) : null}
 
       {landPending ? (
-        <Box borderStyle="single" borderColor={THEME.emerald} paddingX={1} flexDirection="column">
+        <Box borderStyle="round" borderColor={THEME.emerald} paddingX={1} flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between">
             <Text bold={true} color={THEME.emerald}>
-              Land Plan ({landPending.members.map(m => `@${m}`).join(', ')})
+              合入计划 ({landPending.members.map(m => `@${m}`).join(', ')})
             </Text>
-            <Text dim={true}>y/Enter execute land · n/Esc cancel</Text>
+            <Text dim={true}>y/Enter 执行合入 · n/Esc 取消</Text>
           </Box>
           <Text>{fitWidth(landPending.planText, bodyWidth)}</Text>
         </Box>
@@ -667,7 +721,7 @@ export function SwarmViews({
 
       {!modalSubActive ? (
         <Text dim={true}>
-          {fitWidth('1-4 switch views · ? help · ^K switcher · ^G global bg', bodyWidth)}
+          {fitWidth('1-3 / Tab 切子视图 · Esc 返回对话 · Ctrl+K 切换器 · ? 帮助', bodyWidth)}
         </Text>
       ) : null}
     </Box>

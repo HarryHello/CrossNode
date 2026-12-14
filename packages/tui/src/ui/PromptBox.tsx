@@ -1,0 +1,423 @@
+import chalk from 'chalk';
+import React, { useMemo, useState } from 'react';
+import {
+  Ansi,
+  Box,
+  Text,
+  useInput,
+  type Color,
+  type InputEvent,
+  type Key,
+} from '../ui-engine.js';
+import { THEME, clampIndex, fitWidth } from './theme.js';
+
+export interface SlashCommandItem {
+  cmd: string;
+  desc: string;
+  run: () => void;
+}
+
+export interface PromptBoxProps {
+  value: string;
+  onChange: (next: string | ((prev: string) => string)) => void;
+  onSubmit: (trimmedText: string) => void;
+  commands: ReadonlyArray<SlashCommandItem>;
+  popupPosition: 'above' | 'below';
+  width?: number | string;
+  maxWidthColumns?: number;
+  placeholder?: string;
+  borderColor?: Color;
+  isActive: boolean;
+  onEscapeWhenEmpty?: () => void;
+  onClearDraft?: () => void;
+  onPaste?: (text: string) => boolean;
+  onUpAtTopEmpty?: () => void;
+  onDownAtBottom?: () => void;
+  onShiftTab?: () => void;
+  onExtraKey?: (input: string, key: Key, event: InputEvent) => boolean;
+}
+
+function deletePrevCodePoint(text: string, cursor: number): { text: string; cursor: number } {
+  if (cursor <= 0) return { text, cursor: 0 };
+  const chars = Array.from(text.slice(0, cursor));
+  const removed = chars.pop() ?? '';
+  const nextCursor = cursor - removed.length;
+  return {
+    text: text.slice(0, nextCursor) + text.slice(cursor),
+    cursor: nextCursor,
+  };
+}
+
+function deleteNextCodePoint(text: string, cursor: number): { text: string; cursor: number } {
+  if (cursor >= text.length) return { text, cursor };
+  const chars = Array.from(text.slice(cursor));
+  const removed = chars[0] ?? '';
+  return {
+    text: text.slice(0, cursor) + text.slice(cursor + removed.length),
+    cursor,
+  };
+}
+
+function moveCursorHorizontal(text: string, cursor: number, dir: -1 | 1): number {
+  if (dir < 0) {
+    if (cursor <= 0) return 0;
+    const chars = Array.from(text.slice(0, cursor));
+    const last = chars.pop() ?? '';
+    return cursor - last.length;
+  }
+  if (cursor >= text.length) return text.length;
+  const chars = Array.from(text.slice(cursor));
+  const first = chars[0] ?? '';
+  return cursor + first.length;
+}
+
+function getLineCol(text: string, cursor: number): { lines: string[]; lineIdx: number; col: number } {
+  const before = text.slice(0, cursor);
+  const beforeLines = before.split('\n');
+  const lineIdx = beforeLines.length - 1;
+  const col = (beforeLines[lineIdx] ?? '').length;
+  return { lines: text.split('\n'), lineIdx, col };
+}
+
+function cursorFromLineCol(lines: string[], targetLine: number, targetCol: number): number {
+  const clampedLine = Math.max(0, Math.min(lines.length - 1, targetLine));
+  let offset = 0;
+  for (let i = 0; i < clampedLine; i++) {
+    offset += (lines[i]?.length ?? 0) + 1;
+  }
+  const lineLen = lines[clampedLine]?.length ?? 0;
+  return offset + Math.min(targetCol, lineLen);
+}
+
+function fuzzyMatch(query: string, target: string): boolean {
+  if (!query) return true;
+  const q = query.toLowerCase();
+  const t = target.toLowerCase();
+  if (t.includes(q)) return true;
+  let qi = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) qi++;
+  }
+  return qi === q.length;
+}
+
+function renderInputDisplay(
+  value: string,
+  cursor: number,
+  focused: boolean,
+  placeholder: string,
+): string {
+  const promptPrefix = chalk.hex(THEME.accent)('❯ ');
+  if (!value) {
+    return (
+      promptPrefix +
+      (focused ? chalk.hex(THEME.accent)('▌') : '') +
+      chalk.hex(THEME.muted)(placeholder)
+    );
+  }
+  if (!focused) {
+    return value
+      .split('\n')
+      .map((line, i) => (i === 0 ? promptPrefix + line : '  ' + line))
+      .join('\n');
+  }
+  const before = value.slice(0, cursor);
+  const after = value.slice(cursor);
+  const chars = Array.from(after);
+  const currentChar = chars[0];
+  let withCursor: string;
+  if (!currentChar || currentChar === '\n') {
+    withCursor = before + chalk.hex(THEME.accent)('▌') + after;
+  } else {
+    withCursor = before + chalk.inverse(currentChar) + after.slice(currentChar.length);
+  }
+  return withCursor
+    .split('\n')
+    .map((line, i) => (i === 0 ? promptPrefix + line : '  ' + line))
+    .join('\n');
+}
+
+export function PromptBox({
+  value,
+  onChange,
+  onSubmit,
+  commands,
+  popupPosition,
+  width = '100%',
+  maxWidthColumns = 76,
+  placeholder = '说点什么，或输入 / 看命令...',
+  borderColor = THEME.border,
+  isActive,
+  onEscapeWhenEmpty,
+  onClearDraft,
+  onPaste,
+  onUpAtTopEmpty,
+  onDownAtBottom,
+  onShiftTab,
+  onExtraKey,
+}: PromptBoxProps): React.JSX.Element {
+  const [cursor, setCursor] = useState(() => value.length);
+  const [cmdIdx, setCmdIdx] = useState(0);
+  const safeCursor = Math.min(cursor, value.length);
+
+  const slashQuery = useMemo(() => {
+    if (!value.startsWith('/') || value.includes('\n')) return null;
+    const afterSlash = value.slice(1);
+    if (afterSlash.includes(' ')) return null;
+    return afterSlash;
+  }, [value]);
+
+  const matchedCommands = useMemo(() => {
+    if (slashQuery === null) return [];
+    return commands
+      .filter(item => fuzzyMatch(slashQuery, item.cmd.slice(1)) || fuzzyMatch(slashQuery, item.desc))
+      .slice(0, 8);
+  }, [slashQuery, commands]);
+
+  const showPopup = matchedCommands.length > 0;
+  const safeCmdIdx = clampIndex(cmdIdx, matchedCommands.length);
+
+  const runSlashCommand = (item: SlashCommandItem) => {
+    onChange('');
+    setCursor(0);
+    setCmdIdx(0);
+    item.run();
+  };
+
+  useInput(
+    (input, key, event) => {
+      // 1. Bracketed paste ALWAYS inserts text verbatim and never triggers submit/commands.
+      if (event.isPasted || key.isPasted) {
+        if (input) {
+          if (onPaste && onPaste(input)) {
+            return;
+          }
+          const normalized = input.replace(/\r\n?/g, '\n');
+          onChange(prev => {
+            const pos = Math.min(safeCursor, prev.length);
+            return prev.slice(0, pos) + normalized + prev.slice(pos);
+          });
+          setCursor(safeCursor + normalized.length);
+        }
+        return;
+      }
+
+      // 2. Ctrl+C clears non-empty draft before propagating to App exit handler.
+      if (key.ctrl && input === 'c') {
+        if (value.length > 0) {
+          onChange('');
+          setCursor(0);
+          setCmdIdx(0);
+          onClearDraft?.();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+
+      // 3. Shift+Tab cycles reasoning effort (consume before popup Tab completion).
+      if (key.shift && key.tab) {
+        onShiftTab?.();
+        return;
+      }
+
+      // 4. Parent-specific shortcuts (approvals, tools toggle, context toggle, etc.).
+      if (onExtraKey && onExtraKey(input, key, event)) {
+        return;
+      }
+
+      // 5. Real-time '/' slash command popup navigation
+      if (showPopup) {
+        if (key.upArrow) {
+          setCmdIdx(prev => (prev - 1 + matchedCommands.length) % matchedCommands.length);
+          return;
+        }
+        if (key.downArrow) {
+          setCmdIdx(prev => (prev + 1) % matchedCommands.length);
+          return;
+        }
+        if (key.tab) {
+          const picked = matchedCommands[safeCmdIdx];
+          if (picked) {
+            onChange(picked.cmd);
+            setCursor(picked.cmd.length);
+            setCmdIdx(0);
+          }
+          return;
+        }
+        if (key.return && !key.shift && !key.meta) {
+          const picked = matchedCommands[safeCmdIdx];
+          if (picked) {
+            runSlashCommand(picked);
+            return;
+          }
+        }
+        if (key.escape) {
+          onChange('');
+          setCursor(0);
+          setCmdIdx(0);
+          onClearDraft?.();
+          return;
+        }
+      }
+
+      if (key.escape) {
+        if (value.length > 0) {
+          onChange('');
+          setCursor(0);
+          onClearDraft?.();
+          return;
+        }
+        onEscapeWhenEmpty?.();
+        return;
+      }
+
+      // Newline shortcuts: Shift+Enter, Alt+Enter, Ctrl+J
+      if (
+        (key.shift && key.return) ||
+        (key.meta && key.return) ||
+        (key.ctrl && input === 'j')
+      ) {
+        onChange(prev => {
+          const pos = Math.min(safeCursor, prev.length);
+          return prev.slice(0, pos) + '\n' + prev.slice(pos);
+        });
+        setCursor(safeCursor + 1);
+        return;
+      }
+
+      if (key.return) {
+        const trimmed = value.trim();
+        if (!trimmed) return;
+        if (trimmed.startsWith('/')) {
+          const cmdToken = trimmed.split(/\s+/)[0]?.toLowerCase() ?? '';
+          const exact = commands.find(item => item.cmd.toLowerCase() === cmdToken);
+          if (exact) {
+            runSlashCommand(exact);
+            return;
+          }
+        }
+        onSubmit(trimmed);
+        return;
+      }
+
+      if (key.backspace) {
+        const next = deletePrevCodePoint(value, safeCursor);
+        onChange(next.text);
+        setCursor(next.cursor);
+        setCmdIdx(0);
+        return;
+      }
+      if (key.delete) {
+        const next = deleteNextCodePoint(value, safeCursor);
+        onChange(next.text);
+        setCursor(next.cursor);
+        setCmdIdx(0);
+        return;
+      }
+      if (key.leftArrow) {
+        setCursor(moveCursorHorizontal(value, safeCursor, -1));
+        return;
+      }
+      if (key.rightArrow) {
+        setCursor(moveCursorHorizontal(value, safeCursor, 1));
+        return;
+      }
+      if (key.upArrow) {
+        const { lines, lineIdx, col } = getLineCol(value, safeCursor);
+        if (lineIdx > 0) {
+          setCursor(cursorFromLineCol(lines, lineIdx - 1, col));
+          return;
+        }
+        if (value.length === 0) {
+          onUpAtTopEmpty?.();
+        }
+        return;
+      }
+      if (key.downArrow) {
+        const { lines, lineIdx, col } = getLineCol(value, safeCursor);
+        if (lineIdx < lines.length - 1) {
+          setCursor(cursorFromLineCol(lines, lineIdx + 1, col));
+          return;
+        }
+        if (value.length === 0) {
+          onDownAtBottom?.();
+        }
+        return;
+      }
+      if (key.home || (key.ctrl && input === 'a')) {
+        const { lines, lineIdx } = getLineCol(value, safeCursor);
+        setCursor(cursorFromLineCol(lines, lineIdx, 0));
+        return;
+      }
+      if (key.end || (key.ctrl && input === 'e')) {
+        const { lines, lineIdx } = getLineCol(value, safeCursor);
+        setCursor(cursorFromLineCol(lines, lineIdx, lines[lineIdx]?.length ?? 0));
+        return;
+      }
+      if (key.ctrl && input === 'u') {
+        onChange('');
+        setCursor(0);
+        setCmdIdx(0);
+        return;
+      }
+
+      if (input && !key.ctrl && !key.meta) {
+        onChange(prev => {
+          const pos = Math.min(safeCursor, prev.length);
+          return prev.slice(0, pos) + input + prev.slice(pos);
+        });
+        setCursor(safeCursor + input.length);
+        setCmdIdx(0);
+      }
+    },
+    { isActive },
+  );
+
+  const popupNode = showPopup ? (
+    <Box
+      borderStyle="round"
+      borderColor={THEME.border}
+      paddingX={1}
+      flexDirection="column"
+      width="100%"
+    >
+      {matchedCommands.map((item, idx) => {
+        const selected = idx === safeCmdIdx;
+        return (
+          <Box
+            key={item.cmd}
+            flexDirection="row"
+            justifyContent="space-between"
+            onClick={() => runSlashCommand(item)}
+          >
+            <Text bold={selected} color={selected ? THEME.accent : THEME.cyan}>
+              {selected ? '▸ ' : '  '}
+              {item.cmd}
+            </Text>
+            <Text dim={!selected} color={selected ? undefined : undefined}>
+              {fitWidth(item.desc, Math.max(16, maxWidthColumns - 22))}
+            </Text>
+          </Box>
+        );
+      })}
+    </Box>
+  ) : null;
+
+  const display = renderInputDisplay(value, safeCursor, isActive, placeholder);
+
+  return (
+    <Box flexDirection="column" width={width}>
+      {popupPosition === 'above' ? popupNode : null}
+      <Box
+        borderStyle="round"
+        borderColor={isActive ? borderColor : THEME.border}
+        paddingX={1}
+        flexDirection="column"
+        width="100%"
+      >
+        <Ansi>{display}</Ansi>
+      </Box>
+      {popupPosition === 'below' ? popupNode : null}
+    </Box>
+  );
+}

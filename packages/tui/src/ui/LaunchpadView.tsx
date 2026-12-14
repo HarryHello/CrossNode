@@ -1,275 +1,294 @@
-import React, { useMemo, useState } from 'react';
-import { Box, ScrollBox, Text, useInput } from '../ui-engine.js';
+import React, { useMemo, useRef, useState } from 'react';
+import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState } from '../core/types.js';
-import {
-  THEME,
-  VIEW_TABS,
-  clampIndex,
-  fitWidth,
-  formatClock,
-  padWidth,
-  statusDot,
-  statusToneColor,
-} from './theme.js';
-
-type LaunchpadPane = 'projects' | 'conversations';
+import { BrandArt } from './BrandArt.js';
+import { PromptBox, type SlashCommandItem } from './PromptBox.js';
+import { THEME, clampIndex, fitWidth, formatShortPath } from './theme.js';
 
 export interface LaunchpadViewProps {
   state: TuiState;
   actions: TuiActions;
+  commands: ReadonlyArray<SlashCommandItem>;
+  draft: string;
+  setDraft: (next: string | ((prev: string) => string)) => void;
   columns: number;
   rows: number;
   isActive: boolean;
+  onOpenModelPicker: (memberName?: string) => void;
+  onStartFailed?: (submittedText: string) => void;
+}
+
+interface QuickLink {
+  id: string;
+  label: string;
+  highlight?: boolean;
+  run: () => void;
 }
 
 export function LaunchpadView({
   state,
   actions,
+  commands,
+  draft,
+  setDraft,
   columns,
   rows,
   isActive,
+  onOpenModelPicker,
+  onStartFailed,
 }: LaunchpadViewProps): React.JSX.Element {
-  const [pane, setPane] = useState<LaunchpadPane>('projects');
-  const [convIndex, setConvIndex] = useState(0);
+  const [focusZone, setFocusZone] = useState<'input' | 'links'>('input');
+  const [linkIdx, setLinkIdx] = useState(0);
+  const submittingRef = useRef(false);
 
-  const selectedProjectIndex = useMemo(() => {
-    if (state.projects.length === 0) return 0;
-    const idx = state.projects.findIndex(p => p.id === state.activeProjectId);
-    if (idx >= 0) return idx;
-    const cwdIdx = state.projects.findIndex(
-      p => state.cwd === p.root || state.cwd.startsWith(p.root + '/'),
-    );
-    return cwdIdx >= 0 ? cwdIdx : 0;
-  }, [state.projects, state.activeProjectId, state.cwd]);
+  const activeProfile = useMemo(
+    () =>
+      state.profiles.find(p => p.id === state.selectedProfileId) ??
+      state.profiles[0] ??
+      null,
+    [state.profiles, state.selectedProfileId],
+  );
+  const activeProject = useMemo(
+    () =>
+      state.projects.find(p => p.id === state.activeProjectId) ??
+      state.projects.find(p => state.cwd === p.root || state.cwd.startsWith(p.root + '/')) ??
+      null,
+    [state.projects, state.activeProjectId, state.cwd],
+  );
+  const activeNode = useMemo(
+    () => state.nodes.find(n => n.id === activeProject?.nodeId) ?? state.nodes[0] ?? null,
+    [state.nodes, activeProject],
+  );
+  const latestConv = state.conversations[0] ?? null;
 
-  const cwdMatchedProjectId = useMemo(() => {
-    const match = state.projects.find(
-      p => state.cwd === p.root || state.cwd.startsWith(p.root + '/'),
-    );
-    return match?.id ?? null;
-  }, [state.projects, state.cwd]);
+  const modelName = state.selectedModel ?? activeProfile?.model ?? activeProfile?.provider ?? 'default';
+  const effortName = state.selectedReasoningEffort ?? activeProfile?.reasoningEffort ?? 'standard';
+  const nodeName = activeNode?.name ?? '本机';
+  const version = state.daemonStatus?.version ?? '0.4.0';
 
-  const safeConvIndex = clampIndex(convIndex, state.conversations.length);
-  const splitMode = columns >= 96;
-  const listHeight = Math.max(6, rows - 13);
+  const activeSwarmWork = useMemo(
+    () => state.swarms.reduce((sum, s) => sum + s.workingCount + s.waitingCount, 0),
+    [state.swarms],
+  );
+
+  const quickLinks = useMemo<QuickLink[]>(() => {
+    const items: QuickLink[] = [];
+    if (latestConv) {
+      items.push({
+        id: 'continue',
+        label: `继续「${fitWidth(latestConv.title || latestConv.id, 14)}」`,
+        run: () => void actions.selectConversation(latestConv.id, { targetView: 'chat' }),
+      });
+    }
+    items.push({
+      id: 'sessions',
+      label: '会话与项目',
+      run: () => actions.setOverlay('session_picker'),
+    });
+    items.push({
+      id: 'swarm',
+      label: activeSwarmWork > 0 ? `蜂群 Swarm · ${activeSwarmWork}运行中` : '蜂群 Swarm',
+      highlight: activeSwarmWork > 0,
+      run: () => {
+        if (!state.activeSwarmId && state.swarms[0]) {
+          void actions.refreshSwarm(state.swarms[0].id);
+        }
+        actions.setView('swarm_overview');
+      },
+    });
+    items.push({
+      id: 'nodes',
+      label: `节点 · ${fitWidth(nodeName, 12)}`,
+      run: () => actions.setOverlay('node_picker'),
+    });
+    items.push({
+      id: 'agent',
+      label: `内核 · ${fitWidth(activeProfile?.name ?? '未配置', 12)}`,
+      run: () => actions.setOverlay('agent_picker'),
+    });
+    items.push({
+      id: 'quota',
+      label: '额度',
+      run: () => {
+        actions.setOverlay('quota_dashboard');
+        void actions.refreshDashboard(false);
+      },
+    });
+    return items;
+  }, [latestConv, activeSwarmWork, nodeName, activeProfile, actions, state.activeSwarmId, state.swarms]);
+
+  const safeLinkIdx = clampIndex(linkIdx, quickLinks.length);
 
   useInput(
     (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
-      if (input === '?') {
-        actions.setOverlay('help');
+      if (event.isPasted || key.isPasted) {
+        if (input) {
+          const normalized = input.replace(/\r\n?/g, '\n');
+          setFocusZone('input');
+          setDraft(prev => prev + normalized);
+        }
         return;
       }
-      if (key.tab || key.leftArrow || key.rightArrow) {
-        setPane(prev => (prev === 'projects' ? 'conversations' : 'projects'));
+      if (key.ctrl || key.meta) return;
+      if (key.shift && key.tab) return;
+      if (key.upArrow || key.escape) {
+        setFocusZone('input');
         return;
       }
-      if (input === 'n') {
-        void actions.createConversation();
+      if (key.leftArrow) {
+        if (quickLinks.length > 0) {
+          setLinkIdx(prev => (prev - 1 + quickLinks.length) % quickLinks.length);
+        }
         return;
       }
-      if (input === 'r') {
-        void actions.registerCwdProject();
+      if (key.rightArrow) {
+        if (quickLinks.length > 0) {
+          setLinkIdx(prev => (prev + 1) % quickLinks.length);
+        }
         return;
       }
-      if (input >= '1' && input <= '4') {
-        const target = VIEW_TABS[Number(input) - 1];
-        if (target) actions.setView(target.view);
+      if (key.return) {
+        const picked = quickLinks[safeLinkIdx];
+        if (picked) picked.run();
         return;
       }
-
-      if (pane === 'projects') {
-        if (key.upArrow || input === 'k') {
-          if (state.projects.length === 0) return;
-          const nextIdx = (selectedProjectIndex - 1 + state.projects.length) % state.projects.length;
-          const target = state.projects[nextIdx];
-          if (target) void actions.selectProject(target.id);
-          return;
-        }
-        if (key.downArrow || input === 'j') {
-          if (state.projects.length === 0) return;
-          const nextIdx = (selectedProjectIndex + 1) % state.projects.length;
-          const target = state.projects[nextIdx];
-          if (target) void actions.selectProject(target.id);
-          return;
-        }
-        if (key.return) {
-          const proj = state.projects[selectedProjectIndex];
-          if (proj) {
-            void actions.selectProject(proj.id, { openLatestConversation: true });
-          } else {
-            void actions.registerCwdProject();
-          }
-          return;
-        }
-      } else {
-        if (key.upArrow || input === 'k') {
-          if (state.conversations.length === 0) return;
-          setConvIndex(prev => (prev - 1 + state.conversations.length) % state.conversations.length);
-          return;
-        }
-        if (key.downArrow || input === 'j') {
-          if (state.conversations.length === 0) return;
-          setConvIndex(prev => (prev + 1) % state.conversations.length);
-          return;
-        }
-        if (key.return) {
-          const conv = state.conversations[safeConvIndex];
-          if (conv) {
-            void actions.selectConversation(conv.id, { targetView: 'chat' });
-          }
-        }
+      if (input && input.length > 0) {
+        setFocusZone('input');
+        setDraft(prev => prev + input);
       }
     },
-    { isActive },
+    { isActive: isActive && focusZone === 'links' },
   );
 
-  const daemonSummary = state.daemonStatus
-    ? `${state.daemonStatus.headless ? 'headless' : 'desktop'} · pid ${state.daemonStatus.pid ?? '?'} · ${state.daemonStatus.origin}`
-    : state.connectionPhase;
+  const handleSubmitMessage = (trimmed: string) => {
+    if (submittingRef.current || state.isSending) return;
+    const submittedText = draft;
+    submittingRef.current = true;
+    void actions
+      .startChatWithMessage(trimmed)
+      .then(() => {
+        setDraft(prev => (prev === submittedText ? '' : prev));
+      })
+      .catch(() => {
+        onStartFailed?.(submittedText);
+      })
+      .finally(() => {
+        submittingRef.current = false;
+      });
+  };
 
-  const projectColWidth = splitMode ? Math.max(30, Math.floor((columns - 6) * 0.44)) : Math.max(24, columns - 4);
-  const convColWidth = splitMode ? Math.max(32, columns - projectColWidth - 6) : Math.max(24, columns - 4);
+  const inputWidth = Math.max(30, Math.min(columns - 6, 76));
+  const compactHero = columns < 62 || rows < 24;
+  const bottomProfiles = state.profiles.slice(0, 4);
 
   return (
-    <Box flexDirection="column" flexGrow={1} paddingX={1} gap={1}>
-      <Box
-        borderStyle="single"
-        borderColor={THEME.border}
-        paddingX={1}
-        flexDirection="column"
-      >
-        <Box flexDirection="row" justifyContent="space-between">
-          <Text bold={true} color={THEME.accent}>
-            CrossNode Launchpad
-          </Text>
-          <Text color={statusToneColor(state.connectionPhase)}>
-            {statusDot(state.connectionPhase)} {fitWidth(daemonSummary, Math.max(20, columns - 30))}
-          </Text>
-        </Box>
-        <Text dim={true}>
-          {fitWidth(`CWD: ${state.cwd}`, Math.max(20, columns - 6))}
-        </Text>
-      </Box>
+    <Box flexDirection="column" flexGrow={1} width="100%">
+      <Box flexGrow={1} />
 
-      <Box flexDirection={splitMode ? 'row' : 'column'} flexGrow={1} gap={1}>
-        <Box
-          borderStyle="single"
-          borderColor={pane === 'projects' ? THEME.borderActive : THEME.border}
-          width={splitMode ? projectColWidth : '100%'}
-          flexDirection="column"
-          paddingX={1}
-        >
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={pane === 'projects' ? THEME.accent : undefined}>
-              Projects ({state.projects.length})
-            </Text>
-            <Text dim={true}>r register cwd</Text>
-          </Box>
-          <ScrollBox flexDirection="column" flexGrow={1} height={splitMode ? listHeight : Math.max(4, Math.floor(listHeight / 2))}>
-            {state.projects.length === 0 ? (
-              <Text dim={true}>No projects yet. Press [r] to register current directory.</Text>
-            ) : (
-              state.projects.map((proj, idx) => {
-                const selected = idx === selectedProjectIndex;
-                const isCwd = proj.id === cwdMatchedProjectId;
-                const prefix = selected ? '▸ ' : '  ';
-                const badge = isCwd ? ' [CWD]' : '';
-                const maxLine = Math.max(12, projectColWidth - 6);
-                return (
-                  <Box key={proj.id} flexDirection="column">
-                    <Text
-                      bold={selected}
-                      color={selected ? THEME.accent : isCwd ? THEME.emerald : undefined}
-                    >
-                      {fitWidth(`${prefix}${proj.name}${badge}`, maxLine)}
-                    </Text>
-                    <Text dim={true}>
-                      {fitWidth(`  ${proj.root}`, maxLine)}
-                    </Text>
-                  </Box>
-                );
-              })
-            )}
-          </ScrollBox>
-        </Box>
+      <Box flexDirection="column" alignItems="center" width="100%" gap={1}>
+        <BrandArt variant={compactHero ? 'compact' : 'hero'} columns={columns} />
 
-        <Box
-          borderStyle="single"
-          borderColor={pane === 'conversations' ? THEME.borderActive : THEME.border}
-          width={splitMode ? convColWidth : '100%'}
-          flexDirection="column"
-          paddingX={1}
-          flexGrow={1}
-        >
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={pane === 'conversations' ? THEME.accent : undefined}>
-              Recent Conversations ({state.conversations.length})
-            </Text>
-            <Text dim={true}>n new chat · Enter open</Text>
-          </Box>
-          <ScrollBox flexDirection="column" flexGrow={1} height={splitMode ? listHeight : Math.max(4, Math.floor(listHeight / 2))}>
-            {state.conversations.length === 0 ? (
-              <Text dim={true}>No conversations in this project. Press [n] to start one.</Text>
-            ) : (
-              state.conversations.map((conv, idx) => {
-                const selected = pane === 'conversations' && idx === safeConvIndex;
-                const dot = statusDot(conv.isRunning ? 'running' : conv.status);
-                const tone = statusToneColor(conv.isRunning ? 'running' : conv.status);
-                const badges: string[] = [];
-                if (conv.hasSwarm) badges.push('⚡Swarm');
-                if ((conv.pendingQuestionsCount ?? 0) > 0) badges.push(`?${conv.pendingQuestionsCount}`);
-                if ((conv.pendingApprovalsCount ?? 0) > 0) badges.push(`!${conv.pendingApprovalsCount}`);
-                const titleBudget = Math.max(12, convColWidth - 20);
-                const titleStr = padWidth(conv.title || conv.id, titleBudget);
-                return (
-                  <Box key={conv.id} flexDirection="row" gap={1}>
-                    <Text color={tone}>{dot}</Text>
-                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                      {selected ? '▸ ' : '  '}
-                      {titleStr}
-                    </Text>
-                    {badges.length > 0 ? (
-                      <Text color={THEME.amber}>{badges.join(' ')}</Text>
-                    ) : null}
-                    <Text dim={true}>{formatClock(conv.updatedAt)}</Text>
-                  </Box>
-                );
-              })
-            )}
-          </ScrollBox>
-        </Box>
-      </Box>
+        <Box flexDirection="column" alignItems="center" width="100%">
+          <PromptBox
+            value={draft}
+            onChange={setDraft}
+            onSubmit={handleSubmitMessage}
+            commands={commands}
+            popupPosition="below"
+            width={inputWidth}
+            maxWidthColumns={inputWidth}
+            placeholder="说点什么，或输入 / 看命令..."
+            borderColor={THEME.border}
+            isActive={isActive && focusZone === 'input'}
+            onDownAtBottom={() => setFocusZone('links')}
+          />
 
-      {state.backgroundRuns.length > 0 ? (
-        <Box borderStyle="single" borderColor={THEME.border} paddingX={1} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={THEME.amber}>
-              Active Background Runs ({state.backgroundRuns.length})
-            </Text>
-            <Text dim={true}>Ctrl+G open supervisor</Text>
-          </Box>
-          {state.backgroundRuns.slice(0, 3).map(run => (
-            <Box key={run.id} flexDirection="row" gap={1}>
-              <Text color={statusToneColor(run.status)}>{statusDot(run.status)}</Text>
-              <Text>
-                {fitWidth(
-                  `[${run.kind}] ${run.projectName} · ${run.title}${run.summary ? ` — ${run.summary}` : ''}`,
-                  Math.max(20, columns - 10),
-                )}
+          <Box flexDirection="row" justifyContent="center" gap={1}>
+            <Box onClick={() => onOpenModelPicker(undefined)}>
+              <Text bold={true} color={THEME.accentSoft}>
+                {modelName}
               </Text>
             </Box>
-          ))}
+            <Text dim={true}>·</Text>
+            <Box onClick={() => void actions.cycleReasoningEffort()}>
+              <Text>{effortName}</Text>
+            </Box>
+            <Text dim={true}>·</Text>
+            <Box onClick={() => actions.setOverlay('node_picker')}>
+              <Text>{nodeName}</Text>
+            </Box>
+            <Text dim={true}>· 工作区读写</Text>
+            {state.isSending ? (
+              <Text color={THEME.amber}>· 正在创建会话...</Text>
+            ) : null}
+          </Box>
         </Box>
-      ) : null}
 
-      <Box flexDirection="row" justifyContent="space-between">
+        <Box
+          flexDirection="row"
+          justifyContent="center"
+          flexWrap="wrap"
+          gap={2}
+          paddingX={2}
+        >
+          {quickLinks.map((item, idx) => {
+            const focused = focusZone === 'links' && idx === safeLinkIdx;
+            const color = focused ? THEME.accent : item.highlight ? THEME.emerald : THEME.muted;
+            const text = focused ? `▸ ${item.label}` : item.label;
+            return (
+              <Box key={item.id} onClick={item.run}>
+                {focused || item.highlight ? (
+                  <Text bold color={color}>
+                    {text}
+                  </Text>
+                ) : (
+                  <Text color={color}>{text}</Text>
+                )}
+              </Box>
+            );
+          })}
+        </Box>
+
+        <Box flexDirection="row" justifyContent="center" paddingX={2}>
+          <Text color={THEME.amber}>● </Text>
+          <Text bold={true} color={THEME.amber}>
+            Tips:{' '}
+          </Text>
+          <Text dim={true}>
+            {fitWidth(
+              '直接输入回车即开聊，输入 / 打开命令菜单，Shift+Tab 切换思考力度，/swarm 管理蜂群。',
+              Math.max(24, columns - 12),
+            )}
+          </Text>
+        </Box>
+      </Box>
+
+      <Box flexGrow={1} />
+
+      <Box
+        flexDirection="row"
+        justifyContent="space-between"
+        alignItems="flex-end"
+        paddingX={2}
+        width="100%"
+      >
         <Text dim={true}>
-          {fitWidth(
-            'Tab/←→ pane · j/k move · Enter open · n new · r register cwd · 1-4 views · ^K switch · ? help',
-            Math.max(20, columns - 4),
-          )}
+          {fitWidth(formatShortPath(state.cwd), Math.max(16, Math.floor(columns * 0.45)))}
         </Text>
+        <Box flexDirection="column" alignItems="flex-end">
+          <Text dim={true}>crossnode v{version}</Text>
+          {bottomProfiles.map(p => {
+            const selected = activeProfile?.id === p.id;
+            const summary = `${p.name} · ${p.model ?? p.provider}`;
+            return (
+              <Box key={p.id} onClick={() => void actions.selectAgentProfile(p.id)}>
+                <Text color={selected ? THEME.cyan : THEME.muted}>
+                  {selected ? `▸ ${summary}` : `  ${summary}`}
+                </Text>
+              </Box>
+            );
+          })}
+        </Box>
       </Box>
     </Box>
   );

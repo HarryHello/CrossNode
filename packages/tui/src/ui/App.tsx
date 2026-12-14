@@ -8,12 +8,13 @@ import {
   useTerminalSize,
   useTerminalTitle,
 } from '../ui-engine.js';
-import type { PrimaryView, TuiStore } from '../core/types.js';
+import type { TuiStore } from '../core/types.js';
 import { ChatView } from './ChatView.js';
 import { LaunchpadView } from './LaunchpadView.js';
 import { Overlays } from './Overlays.js';
+import type { SlashCommandItem } from './PromptBox.js';
 import { SwarmViews } from './SwarmViews.js';
-import { THEME, VIEW_TABS, fitWidth, statusDot, statusToneColor } from './theme.js';
+import { THEME, fitWidth } from './theme.js';
 
 export function App({
   store,
@@ -25,12 +26,31 @@ export function App({
   const state = useSyncExternalStore(store.subscribe, store.getState);
   const { columns, rows } = useTerminalSize();
   const [modelPickerTargetMember, setModelPickerTargetMember] = useState<string | null>(null);
+  const [homeDraft, setHomeDraft] = useState('');
   const [draftsByConversation, setDraftsByConversation] = useState<Record<string, string>>({});
+  const [editingInterjectionByConv, setEditingInterjectionByConv] = useState<Record<string, string>>(
+    {},
+  );
   const lastCtrlCRef = useRef(0);
 
   const draftKey = state.activeConversationId ?? '__default__';
-  const activeDraft = draftsByConversation[draftKey] ?? '';
-  const setActiveDraft = useCallback(
+  const activeChatDraft = draftsByConversation[draftKey] ?? '';
+  const activeEditingInterjectionId = editingInterjectionByConv[draftKey] ?? null;
+  const setActiveEditingInterjectionId = useCallback(
+    (id: string | null) => {
+      setEditingInterjectionByConv(prev => {
+        if ((prev[draftKey] ?? null) === id) return prev;
+        if (!id) {
+          const copy = { ...prev };
+          delete copy[draftKey];
+          return copy;
+        }
+        return { ...prev, [draftKey]: id };
+      });
+    },
+    [draftKey],
+  );
+  const setActiveChatDraft = useCallback(
     (next: string | ((prev: string) => string)) => {
       setDraftsByConversation(prev => {
         const cur = prev[draftKey] ?? '';
@@ -55,13 +75,9 @@ export function App({
     () => state.conversations.find(c => c.id === state.activeConversationId) ?? null,
     [state.conversations, state.activeConversationId],
   );
-  const activeNode = useMemo(
-    () => state.nodes.find(n => n.id === activeProject?.nodeId) ?? null,
-    [state.nodes, activeProject],
-  );
 
   const terminalTitle = useMemo(() => {
-    if (state.view === 'launchpad') return 'CrossNode · Launchpad';
+    if (state.view === 'launchpad') return 'CrossNode';
     const parts = ['CrossNode'];
     if (activeProject) parts.push(activeProject.name);
     if (activeConv?.title) parts.push(activeConv.title);
@@ -74,7 +90,6 @@ export function App({
     store.actions.showToast(`已复制 ${text.length} 字符`, 'info');
   });
 
-  // Auto-dismiss transient toasts
   useEffect(() => {
     if (!state.toast) return;
     const timer = setTimeout(() => {
@@ -91,17 +106,117 @@ export function App({
     [store.actions],
   );
 
-  const switchViewFromGlobal = useCallback(
-    (view: PrimaryView) => {
-      if (state.overlay !== null) store.actions.setOverlay(null);
-      store.actions.setView(view);
-    },
-    [state.overlay, store.actions],
+  const toggleSwarmView = useCallback(() => {
+    if (state.overlay !== null) store.actions.setOverlay(null);
+    if (
+      state.view === 'swarm_overview' ||
+      state.view === 'swarm_board' ||
+      state.view === 'swarm_inspector'
+    ) {
+      store.actions.setView(state.activeConversationId ? 'chat' : 'launchpad');
+    } else {
+      if (!state.activeSwarmId && state.swarms[0]) {
+        void store.actions.refreshSwarm(state.swarms[0].id);
+      }
+      store.actions.setView('swarm_overview');
+    }
+  }, [state.overlay, state.view, state.activeConversationId, state.activeSwarmId, state.swarms, store.actions]);
+
+  const exitSwarmToPrevious = useCallback(() => {
+    store.actions.setView(state.activeConversationId ? 'chat' : 'launchpad');
+  }, [state.activeConversationId, store.actions]);
+
+  const commands = useMemo<ReadonlyArray<SlashCommandItem>>(
+    () => [
+      {
+        cmd: '/new',
+        desc: '新建对话',
+        run: () => {
+          store.actions.setOverlay(null);
+          void store.actions.createConversation();
+        },
+      },
+      {
+        cmd: '/resume',
+        desc: '切换会话与项目',
+        run: () => store.actions.setOverlay('session_picker'),
+      },
+      {
+        cmd: '/model',
+        desc: '切换模型与思考力度',
+        run: () => handleOpenModelPicker(undefined),
+      },
+      {
+        cmd: '/agent',
+        desc: '切换 Agent 内核/档案',
+        run: () => store.actions.setOverlay('agent_picker'),
+      },
+      {
+        cmd: '/swarm',
+        desc: '打开 Swarm 蜂群面板 (Ctrl+S)',
+        run: () => {
+          store.actions.setOverlay(null);
+          if (!state.activeSwarmId && state.swarms[0]) {
+            void store.actions.refreshSwarm(state.swarms[0].id);
+          }
+          store.actions.setView('swarm_overview');
+        },
+      },
+      {
+        cmd: '/nodes',
+        desc: '管理本地与 SSH 远程节点',
+        run: () => store.actions.setOverlay('node_picker'),
+      },
+      {
+        cmd: '/bg',
+        desc: '全局后台任务监管 (Ctrl+G)',
+        run: () => store.actions.setOverlay('background_supervisor'),
+      },
+      {
+        cmd: '/quota',
+        desc: '各厂商额度面板 (Ctrl+D)',
+        run: () => {
+          store.actions.setOverlay('quota_dashboard');
+          void store.actions.refreshDashboard(false);
+        },
+      },
+      {
+        cmd: '/memory',
+        desc: '搜索记忆与历史 (Ctrl+M)',
+        run: () => store.actions.setOverlay('memory_history'),
+      },
+      {
+        cmd: '/cancel',
+        desc: '取消当前运行中的回复',
+        run: () => {
+          store.actions.setOverlay(null);
+          void store.actions.cancelActiveTurn();
+        },
+      },
+      {
+        cmd: '/home',
+        desc: '返回首页',
+        run: () => {
+          store.actions.setOverlay(null);
+          store.actions.setView('launchpad');
+        },
+      },
+      {
+        cmd: '/help',
+        desc: '快捷键与命令速查',
+        run: () => store.actions.setOverlay('help'),
+      },
+      {
+        cmd: '/quit',
+        desc: '退出 TUI',
+        run: onExit,
+      },
+    ],
+    [store.actions, handleOpenModelPicker, state.activeSwarmId, state.swarms, onExit],
   );
 
   useInput(
-    (input, key, event) => {
-      // Global Ctrl+C x2 exit (when ChatView did not clear a non-empty draft)
+    (input, key) => {
       if (key.ctrl && input === 'c') {
         const now = Date.now();
         if (now - lastCtrlCRef.current <= 2000) {
@@ -112,15 +227,24 @@ export function App({
         const exitSummary = store.getExitSummary();
         const suffix =
           exitSummary.headless && exitSummary.hasActiveWork
-            ? ' (后台任务将在无头守护进程继续运行)'
+            ? ' (后台任务将在守护进程继续运行)'
             : '';
         store.actions.showToast(`再按一次 Ctrl+C 退出${suffix}`, 'warn');
+        return;
+      }
+
+      if (key.shift && key.tab && state.overlay === null) {
+        void store.actions.cycleReasoningEffort();
         return;
       }
 
       if (key.ctrl && !key.meta) {
         if (input === 'k') {
           store.actions.setOverlay(state.overlay === 'command_palette' ? null : 'command_palette');
+          return;
+        }
+        if (input === 's') {
+          toggleSwarmView();
           return;
         }
         if (input === 'g') {
@@ -139,64 +263,14 @@ export function App({
           store.actions.setOverlay(state.overlay === 'memory_history' ? null : 'memory_history');
           return;
         }
-        if (input === 'b') {
-          store.actions.toggleRightRail();
-          return;
-        }
         if (input === 'o') {
           if (state.overlay !== null) store.actions.setOverlay(null);
           void store.actions.returnToPreviousLocation();
-          return;
         }
-      }
-
-      // Alt+1..4 or F1..F4 direct view switching
-      if (key.meta && ['1', '2', '3', '4'].includes(input)) {
-        const target = VIEW_TABS[Number(input) - 1];
-        if (target) switchViewFromGlobal(target.view);
-        return;
-      }
-      const fnName = event.keypress.name;
-      if (fnName === 'f1' || fnName === 'f2' || fnName === 'f3' || fnName === 'f4') {
-        const idx = Number(fnName.slice(1)) - 1;
-        const target = VIEW_TABS[idx];
-        if (target) switchViewFromGlobal(target.view);
       }
     },
     { isActive: true },
   );
-
-  const pendingAttentionCount =
-    state.pendingQuestions.length +
-    state.pendingApprovals.length +
-    state.backgroundRuns.reduce((sum, r) => sum + (r.attentionCount ?? 0), 0);
-
-  const pulseSnapshot = state.swarmSnapshot;
-  const workingCount = pulseSnapshot
-    ? pulseSnapshot.members.filter(m => m.state === 'working').length
-    : 0;
-  const waitingCount = pulseSnapshot
-    ? pulseSnapshot.members.filter(m => m.state === 'waiting' || m.state === 'queued').length
-    : 0;
-  const failedCount = pulseSnapshot
-    ? pulseSnapshot.members.filter(m => m.state === 'failed' || Boolean(m.lastError)).length
-    : 0;
-
-  const connLabel =
-    state.connectionPhase === 'connected'
-      ? state.daemonStatus?.headless
-        ? 'headless'
-        : 'desktop'
-      : state.connectionPhase;
-
-  const compactTop = columns < 100;
-  const leftPulseText = compactTop
-    ? `${activeProject?.name ?? 'Launchpad'}${activeConv ? ` · ${activeConv.model ?? activeConv.provider ?? 'chat'}` : ''}`
-    : `${activeProject?.name ?? 'Launchpad'} [${activeNode?.name ?? 'local'}] · ${
-        activeConv
-          ? `${activeConv.title || activeConv.id} · ${activeConv.provider ?? 'agent'}/${activeConv.model ?? 'default'}${activeConv.reasoningEffort ? `·${activeConv.reasoningEffort}` : ''}`
-          : 'no session'
-      }`;
 
   const toastColor =
     state.toast?.tone === 'error'
@@ -212,118 +286,73 @@ export function App({
   return (
     <AlternateScreen mouseTracking={true}>
       <Box flexDirection="column" height={rows} width={columns}>
-        {/* Layer 1: Top Pulse Strip (1 line) */}
-        <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
-          <Box flexDirection="row" gap={1}>
-            <Text bold={true} color={THEME.accent}>
-              ⚡ CrossNode
-            </Text>
-            <Text>{fitWidth(leftPulseText, Math.max(14, columns - (compactTop ? 34 : 58)))}</Text>
-          </Box>
-          <Box flexDirection="row" gap={1}>
-            {pulseSnapshot ? (
-              <Text color={failedCount > 0 ? THEME.coral : workingCount > 0 ? THEME.emerald : THEME.amber}>
-                {compactTop
-                  ? `⚡${workingCount}W/${waitingCount}Q/${failedCount}F`
-                  : `Swarm: ${workingCount} working · ${waitingCount} waiting · ${failedCount} failed`}
-              </Text>
-            ) : activeConv ? (
-              <Text color={statusToneColor(activeConv.isRunning ? 'running' : activeConv.status)}>
-                {statusDot(activeConv.isRunning ? 'running' : activeConv.status)}{' '}
-                {activeConv.isRunning ? 'running' : activeConv.status}
-              </Text>
-            ) : null}
-            {pendingAttentionCount > 0 ? (
-              <Text bold={true} color={THEME.amber}>
-                [!{pendingAttentionCount}]
-              </Text>
-            ) : null}
-            <Text color={state.backgroundRuns.length > 0 ? THEME.cyan : THEME.muted}>
-              [Bg {state.backgroundRuns.length}]
-            </Text>
-            <Text color={statusToneColor(state.connectionPhase)}>
-              {statusDot(state.connectionPhase)} {connLabel}
-            </Text>
-          </Box>
-        </Box>
-
-        {/* Layer 2 Navigation Strip */}
-        <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
-          <Box flexDirection="row" gap={2}>
-            <Text bold={state.view === 'launchpad'} color={state.view === 'launchpad' ? THEME.accent : THEME.muted}>
-              [0] Launchpad
-            </Text>
-            {VIEW_TABS.map(tab => {
-              const active = state.view === tab.view;
-              return (
-                <Text key={tab.view} bold={active} color={active ? THEME.accent : THEME.muted}>
-                  [{tab.key}] {tab.label}
-                </Text>
-              );
-            })}
-          </Box>
-          {!compactTop ? (
-            <Text dim={true}>^K Switch · ^G Bg · ^D Quota · ^M Memory · ? Help</Text>
-          ) : null}
-        </Box>
-
-        {/* Connection error or transient Toast */}
-        {state.connectionError ? (
-          <Box paddingX={1}>
-            <Text bold={true} color={THEME.coral}>
-              ✕ Connection error: {fitWidth(state.connectionError, Math.max(20, columns - 22))}
-            </Text>
-          </Box>
-        ) : null}
-        {state.toast ? (
-          <Box paddingX={1}>
-            <Text bold={true} color={toastColor}>
-              {fitWidth(`● ${state.toast.text}`, Math.max(20, columns - 4))}
-            </Text>
-          </Box>
-        ) : null}
-
-        {/* Main Body or Modal Overlay */}
         {overlayActive ? (
           <Overlays
             state={state}
             actions={store.actions}
+            commands={commands}
             columns={columns}
-            rows={Math.max(10, rows - 3)}
+            rows={rows}
             modelPickerTargetMember={modelPickerTargetMember}
-            onOpenModelPicker={handleOpenModelPicker}
-            onExitRequested={onExit}
           />
         ) : state.view === 'launchpad' ? (
           <LaunchpadView
             state={state}
             actions={store.actions}
+            commands={commands}
+            draft={homeDraft}
+            setDraft={setHomeDraft}
             columns={columns}
-            rows={Math.max(10, rows - 3)}
+            rows={rows}
             isActive={!overlayActive}
+            onOpenModelPicker={handleOpenModelPicker}
+            onStartFailed={submittedText => {
+              const nextState = store.getState();
+              if (nextState.view === 'chat' && nextState.activeConversationId) {
+                const targetId = nextState.activeConversationId;
+                setDraftsByConversation(prev => (prev[targetId] ? prev : { ...prev, [targetId]: submittedText }));
+                setHomeDraft(prev => (prev === submittedText ? '' : prev));
+              }
+            }}
           />
         ) : state.view === 'chat' ? (
           <ChatView
             state={state}
             actions={store.actions}
+            commands={commands}
+            draft={activeChatDraft}
+            setDraft={setActiveChatDraft}
+            editingInterjectionId={activeEditingInterjectionId}
+            setEditingInterjectionId={setActiveEditingInterjectionId}
             columns={columns}
-            rows={Math.max(10, rows - 3)}
+            rows={rows}
             isActive={!overlayActive}
-            draft={activeDraft}
-            setDraft={setActiveDraft}
-            onOpenModelPicker={handleOpenModelPicker}
-            onExitRequested={onExit}
           />
         ) : (
           <SwarmViews
             state={state}
             actions={store.actions}
             columns={columns}
-            rows={Math.max(10, rows - 3)}
+            rows={rows}
             isActive={!overlayActive}
             onOpenModelPicker={handleOpenModelPicker}
+            onExitSwarm={exitSwarmToPrevious}
           />
         )}
+
+        {state.connectionError ? (
+          <Box paddingX={2}>
+            <Text bold={true} color={THEME.coral}>
+              ✕ {fitWidth(state.connectionError, Math.max(20, columns - 6))}
+            </Text>
+          </Box>
+        ) : state.toast ? (
+          <Box paddingX={2} justifyContent="center">
+            <Text color={toastColor}>
+              {fitWidth(`● ${state.toast.text}`, Math.max(20, columns - 6))}
+            </Text>
+          </Box>
+        ) : null}
       </Box>
     </AlternateScreen>
   );

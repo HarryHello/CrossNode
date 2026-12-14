@@ -24,6 +24,7 @@ function fixture() {
     open: true,
     node_id: 'local',
   });
+  const projects = [project('parent', '/work'), project('nested', '/work/sub')];
   const chat = (id: string, project_id: string, active_session_id: string | null) => ({
     id,
     title: id,
@@ -50,7 +51,37 @@ function fixture() {
       case 'events.state':
         return { last_sequence: 0 };
       case 'projects.list':
-        return [project('parent', '/work'), project('nested', '/work/sub')];
+        return projects;
+      case 'projects.register': {
+        const restored = { ...project('restored', String(params.root)), open: false };
+        projects.push(restored);
+        return restored;
+      }
+      case 'projects.open': {
+        const p = projects.find((v) => v.id === params.project_id)!;
+        p.open = true;
+        return p;
+      }
+      case 'conversations.create': {
+        const created = {
+          ...chat(String(params.id), String(params.project_id), null),
+          agent_profile_id: String(params.agent_profile_id),
+          runtime_options: params.runtime_options ?? {},
+        };
+        chats.unshift(created);
+        return created;
+      }
+      case 'conversations.send': {
+        const c = chats.find((v) => v.id === params.conversation_id)!;
+        c.active_session_id = String(params.id);
+        return { conversation: c };
+      }
+      case 'conversations.update': {
+        const c = chats.find((v) => v.id === params.conversation_id)!;
+        c.runtime_options = params.runtime_options ?? {};
+        c.revision++;
+        return c;
+      }
       case 'conversations.list':
         return chats;
       case 'conversations.get':
@@ -58,8 +89,37 @@ function fixture() {
       case 'conversations.messages':
         return [{ id: 't', session_id: 'live', text: 'hello', assistant_text: '' }];
       case 'agent_profiles.list':
-        return [{ id: 'profile', name: 'Local', revision: 2, provider: 'codex', node_id: 'local' }];
+        return [
+          {
+            id: 'other',
+            name: 'Other',
+            revision: 1,
+            provider: 'claude',
+            node_id: 'local',
+            model: 'alternate',
+            reasoning_effort: 'medium',
+          },
+          {
+            id: 'profile',
+            name: 'Local',
+            revision: 2,
+            provider: 'codex',
+            node_id: 'local',
+            model: 'model',
+            reasoning_effort: 'high',
+          },
+        ];
       case 'agent_profiles.models':
+        if ((params.profile as { id: string }).id === 'other')
+          return {
+            models: [
+              {
+                id: 'alternate',
+                name: 'Alternate',
+                reasoning_efforts: [{ id: 'medium' }, { id: 'max' }],
+              },
+            ],
+          };
         return { models: [{ id: 'model', name: 'Model', reasoning_efforts: [{ id: 'high' }] }] };
       case 'questions.list':
         return params.project_id === 'parent'
@@ -129,6 +189,14 @@ test('deepest cwd match, session delta batching, finish refresh and stream clean
   t.after(() => store.dispose());
   await store.start();
   assert.equal(store.getState().activeProjectId, 'nested');
+  assert.equal(store.getState().view, 'launchpad');
+  assert.equal(store.getState().activeConversationId, null);
+  assert.equal(store.getState().conversations[0].id, 'one');
+  assert.equal(store.getState().selectedProfileId, 'profile');
+  assert.equal(store.getState().selectedModel, 'model');
+  assert.equal(store.getState().selectedReasoningEffort, 'high');
+  assert.equal(events.listenerCount('live'), 0);
+  await store.actions.selectConversation('one');
   assert.equal(store.getState().activeConversationId, 'one');
   assert.equal(store.getState().view, 'chat');
   let updates = 0;
@@ -169,6 +237,100 @@ test('deepest cwd match, session delta batching, finish refresh and stream clean
   await store.dispose();
   assert.equal(events.listenerCount('system'), 0);
   assert.equal(events.listenerCount('nested'), 0);
+});
+
+test('home submit restores a cwd project, opens it and sends exactly once with the selected settings', async (t) => {
+  const { client, calls, events } = fixture();
+  const store = createTuiStore({ client, cwd: '/new/folder' });
+  t.after(() => store.dispose());
+  await store.start();
+  assert.equal(store.getState().selectedProfileId, 'other');
+  assert.equal(
+    calls.some((c) => c.method === 'projects.register'),
+    false,
+  );
+  await store.actions.selectAgentProfile('profile');
+  await store.actions.updateConversationModel('chosen', 'medium');
+  assert.equal(
+    calls.some((c) => c.method === 'conversations.update'),
+    false,
+  );
+  await store.actions.startChatWithMessage('hello');
+  const flow = calls.filter((c) =>
+    ['projects.register', 'projects.open', 'conversations.create', 'conversations.send'].includes(
+      c.method,
+    ),
+  );
+  assert.deepEqual(
+    flow.map((c) => c.method),
+    ['projects.register', 'projects.open', 'conversations.create', 'conversations.send'],
+  );
+  const [register, open, create, send] = flow.map((c) => c.params);
+  assert.equal(register.name, 'folder');
+  assert.equal(register.root, path.resolve('/new/folder'));
+  assert.equal(open.project_id, 'restored');
+  assert.equal(create.project_id, 'restored');
+  assert.equal(create.agent_profile_id, 'profile');
+  assert.equal(create.expected_profile_revision, 2);
+  assert.deepEqual(create.runtime_options, { model: 'chosen', reasoning_effort: 'medium' });
+  assert.equal(send.conversation_id, create.id);
+  assert.equal(send.text, 'hello');
+  assert.equal(send.expected_revision, 3);
+  assert.equal(store.getState().view, 'chat');
+  assert.equal(store.getState().activeConversationId, create.id);
+  assert.equal(events.listenerCount(String(send.id)), 1);
+  assert.equal(store.getState().isSending, false);
+});
+
+test('profile defaults and effort cycling stay local on home and persist in chat', async (t) => {
+  const { client, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/work/sub' });
+  t.after(() => store.dispose());
+  await store.start();
+  const { actions, getState } = store;
+  await actions.cycleReasoningEffort();
+  assert.equal(getState().selectedReasoningEffort, 'max');
+  await actions.cycleReasoningEffort();
+  assert.equal(getState().selectedReasoningEffort, 'low');
+  await actions.selectAgentProfile('other');
+  assert.equal(getState().selectedProfileId, 'other');
+  assert.equal(getState().selectedModel, 'alternate');
+  assert.equal(getState().selectedReasoningEffort, 'medium');
+  assert.deepEqual(getState().modelsByProfile.other[0].reasoningEfforts, ['medium', 'max']);
+  await actions.cycleReasoningEffort();
+  assert.equal(getState().selectedReasoningEffort, 'max');
+  assert.equal(
+    calls.some((c) => c.method === 'conversations.update'),
+    false,
+  );
+  await actions.createConversation();
+  const create = calls.find((c) => c.method === 'conversations.create')!.params;
+  assert.equal(create.agent_profile_id, 'other');
+  assert.deepEqual(create.runtime_options, { model: 'alternate', reasoning_effort: 'max' });
+  await actions.cycleReasoningEffort();
+  const update = calls.find((c) => c.method === 'conversations.update')!.params;
+  assert.equal(update.conversation_id, create.id);
+  assert.deepEqual(update.runtime_options, { model: 'alternate', reasoning_effort: 'medium' });
+  assert.equal(getState().conversations[0].reasoningEffort, 'medium');
+  actions.setView('launchpad');
+  assert.equal(getState().activeConversationId, null);
+  await actions.updateConversationModel('home-only', 'low');
+  assert.equal(getState().selectedModel, 'home-only');
+  assert.equal(calls.filter((c) => c.method === 'conversations.update').length, 1);
+});
+
+test('home submit during startup uses the matching project without resuming its latest session', async (t) => {
+  const { client, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/work/sub/folder' });
+  t.after(() => store.dispose());
+  await Promise.all([store.start(), store.actions.startChatWithMessage('new chat')]);
+  assert.equal(
+    calls.some((c) => c.method === 'projects.register'),
+    false,
+  );
+  assert.equal(calls.find((c) => c.method === 'conversations.create')?.params.project_id, 'nested');
+  assert.notEqual(store.getState().activeConversationId, 'one');
+  assert.equal(store.getState().view, 'chat');
 });
 
 test('launchpad, background attention, inspector, board, member commands and return', async (t) => {
@@ -253,7 +415,7 @@ test('launchpad, background attention, inspector, board, member commands and ret
 
 test('a new cursor is followed by a snapshot for changes during a stream gap', async (t) => {
   const { client, events, chats, calls } = fixture();
-  const store = createTuiStore({ client, cwd: '/work/sub' });
+  const store = createTuiStore({ client, cwd: '/work/sub', conversation: 'one' });
   t.after(() => store.dispose());
   await store.start();
   events.emit('system', null);

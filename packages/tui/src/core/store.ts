@@ -439,6 +439,9 @@ export function createTuiStore(options: Options = {}): TuiStore {
     pendingQuestions: [],
     pendingApprovals: [],
     profiles: [],
+    selectedProfileId: null,
+    selectedModel: null,
+    selectedReasoningEffort: null,
     modelsByProfile: {},
     nodes: [],
     swarms: [],
@@ -454,6 +457,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
   };
   const listeners = new Set<() => void>();
   const lifetime = new AbortController();
+  let startup: Promise<void> | undefined;
   let connection = options.connection;
   let client: Client;
   let activity: Awaited<ReturnType<typeof loadActivity>>;
@@ -772,6 +776,53 @@ export function createTuiStore(options: Options = {}): TuiStore {
       ),
     });
   }
+  function cwdProject() {
+    return state.projects
+      .filter((p) => {
+        const relative = path.relative(p.root, cwd);
+        return (
+          !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)
+        );
+      })
+      .sort((a, b) => b.root.length - a.root.length)[0];
+  }
+
+  function initializeSelection() {
+    if (state.profiles.some((p) => p.id === state.selectedProfileId && p.enabled)) return;
+    const projectId = state.activeProjectId ?? cwdProject()?.id;
+    const recent = options.conversation
+      ? activity.conversations.find((c) => c.id === options.conversation)
+      : activity.conversations.find((c) => c.projectId === projectId);
+    const profile =
+      state.profiles.find((p) => p.enabled && p.id === recent?.agentProfileId) ??
+      state.profiles.find((p) => p.enabled) ??
+      state.profiles[0];
+    const last = profile && profile.id === recent?.agentProfileId ? recent : undefined;
+    patch({
+      selectedProfileId: profile?.id ?? null,
+      selectedModel: last?.model ?? profile?.model ?? null,
+      selectedReasoningEffort: last?.reasoningEffort ?? profile?.reasoningEffort ?? null,
+    });
+  }
+
+  async function createChat(profileId = state.selectedProfileId) {
+    const profile = profileId ? state.profiles.find((p) => p.id === profileId) : state.profiles[0];
+    if (!profile) throw new Error('请先配置 Agent');
+    const selected = profile.id === state.selectedProfileId;
+    const model = selected ? state.selectedModel : profile.model;
+    const effort = selected ? state.selectedReasoningEffort : profile.reasoningEffort;
+    return client.call('conversations.create', {
+      project_id: project(),
+      id: 'chat-' + randomUUID(),
+      agent_profile_id: profile.id,
+      expected_profile_revision: profile.revision,
+      runtime_options: {
+        ...(model && { model }),
+        ...(effort && { reasoning_effort: effort }),
+      },
+    });
+  }
+
   function turn(text: string) {
     const c = active();
     return {
@@ -782,9 +833,29 @@ export function createTuiStore(options: Options = {}): TuiStore {
       idempotency_key: randomUUID(),
     };
   }
+  async function sendTurn(text: string) {
+    const params = turn(text);
+    const result = await client.call('conversations.send', params);
+    if (state.activeConversationId === params.conversation_id) {
+      const chat = conversation(result.conversation);
+      patch({
+        conversations: state.conversations.map((c) => (c.id === chat.id ? chat : c)),
+        streamingText: '',
+      });
+      syncStreams();
+    }
+    // The Host accepted the message. A failed display refresh must not invite a duplicate send.
+    await refresh().catch(report);
+  }
+
   const actions: TuiActions = {
     setView(view) {
-      patch({ view });
+      // Returning home uses the new-chat draft and picker, independent of the last conversation.
+      if (view === 'launchpad') {
+        navigation++;
+        patch({ ...emptyChat, view });
+        if (activity) showProject();
+      } else patch({ view });
       syncStreams();
       if (view === 'swarm_board' && state.activeSwarmId)
         void actions.loadSwarmBoard().catch(report);
@@ -822,15 +893,19 @@ export function createTuiStore(options: Options = {}): TuiStore {
           });
         }),
       ]);
+      initializeSelection();
     },
     async selectProject(id, opts) {
       await navigate(id, undefined, opts?.openLatestConversation);
     },
     async registerCwdProject() {
-      const id = 'project-' + randomUUID();
-      await client.call('projects.register', { id, name: path.basename(cwd) || cwd, root: cwd });
-      await refresh();
-      await navigate(id);
+      const registered = await client.call('projects.register', {
+        id: 'project-' + randomUUID(),
+        name: path.basename(cwd) || cwd,
+        root: cwd,
+      });
+      // A previously removed folder can be restored under its original project id.
+      await navigate(registered.id);
     },
     async selectConversation(id, opts) {
       const projectId =
@@ -840,14 +915,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
       await navigate(projectId, id, false, opts?.targetView);
     },
     async createConversation(opts) {
-      const profile = opts?.profileId ? profiles.find((p) => p.id === opts.profileId) : profiles[0];
-      if (!profile) throw new Error('请先配置 Agent');
-      const created = await client.call('conversations.create', {
-        project_id: project(),
-        id: 'chat-' + randomUUID(),
-        agent_profile_id: profile.id,
-        expected_profile_revision: profile.revision,
-      });
+      const created = await createChat(opts?.profileId);
       if (opts?.title)
         await client.call('conversations.update', {
           conversation_id: created.id,
@@ -856,6 +924,58 @@ export function createTuiStore(options: Options = {}): TuiStore {
         });
       await refresh();
       await actions.selectConversation(created.id);
+    },
+    async startChatWithMessage(text) {
+      await startup;
+      if (!text.trim() || lifetime.signal.aborted) return;
+      if (!state.profiles.length) throw new Error('请先配置 Agent');
+      patch({ isSending: true });
+      try {
+        if (!state.activeProjectId) {
+          const match = cwdProject();
+          if (match) await navigate(match.id);
+          else await actions.registerCwdProject();
+        }
+        const chat = conversation(await createChat());
+        patch({
+          ...emptyChat,
+          view: 'chat',
+          overlay: null,
+          activeConversationId: chat.id,
+          conversations: [chat, ...state.conversations.filter((c) => c.id !== chat.id)],
+          pendingQuestions: [],
+          pendingApprovals: [],
+        });
+        syncStreams();
+        await sendTurn(text);
+      } finally {
+        patch({ isSending: false });
+      }
+    },
+    async selectAgentProfile(profileId) {
+      const profile = state.profiles.find((p) => p.id === profileId);
+      if (!profile) throw new Error('Agent 不存在');
+      patch({
+        selectedProfileId: profile.id,
+        selectedModel: profile.model ?? null,
+        selectedReasoningEffort: profile.reasoningEffort ?? null,
+      });
+      void actions.loadProfileModels(profileId).catch(() => {});
+    },
+    async cycleReasoningEffort() {
+      const chat = state.view === 'chat' && state.activeConversationId ? active() : null;
+      const id = chat?.agentProfileId ?? state.selectedProfileId;
+      const profile = state.profiles.find((p) => p.id === id);
+      const model = (chat ? chat.model : state.selectedModel) ?? profile?.model;
+      const current =
+        (chat ? chat.reasoningEffort : state.selectedReasoningEffort) ?? profile?.reasoningEffort;
+      const choices = id
+        ? state.modelsByProfile[id]?.find((m) => m.id === model)?.reasoningEfforts
+        : undefined;
+      const efforts = choices?.length ? choices : ['low', 'medium', 'high', 'max'];
+      const next = efforts[(efforts.indexOf(current ?? '') + 1) % efforts.length];
+      if (chat) await actions.updateConversationModel(model ?? '', next);
+      else patch({ selectedReasoningEffort: next });
     },
     async jumpToBackgroundRun(run) {
       remember();
@@ -881,19 +1001,9 @@ export function createTuiStore(options: Options = {}): TuiStore {
       patch({ previousLocation: null });
     },
     async sendMessage(text) {
-      const params = turn(text);
       patch({ isSending: true });
       try {
-        const result = await client.call('conversations.send', params);
-        if (state.activeConversationId === params.conversation_id) {
-          const chat = conversation(result.conversation);
-          patch({
-            conversations: state.conversations.map((c) => (c.id === chat.id ? chat : c)),
-            streamingText: '',
-          });
-          syncStreams();
-        }
-        await refresh();
+        await sendTurn(text);
       } finally {
         patch({ isSending: false });
       }
@@ -964,12 +1074,16 @@ export function createTuiStore(options: Options = {}): TuiStore {
       });
     },
     async updateConversationModel(model, reasoning_effort) {
+      if (state.view === 'launchpad') {
+        patch({ selectedModel: model || null, selectedReasoningEffort: reasoning_effort ?? null });
+        return;
+      }
       const c = active();
       const info = await client.call('conversations.get', { conversation_id: c.id });
       await client.call('conversations.update', {
         conversation_id: c.id,
         expected_revision: c.revision,
-        runtime_options: { ...info.runtime_options, model, reasoning_effort },
+        runtime_options: { ...info.runtime_options, model: model || undefined, reasoning_effort },
       });
       await refresh();
     },
@@ -1290,35 +1404,28 @@ export function createTuiStore(options: Options = {}): TuiStore {
         };
       },
     }),
-    async start() {
-      try {
-        if (!options.client)
-          connection ??= await ensureDaemonConnection({
-            signal: lifetime.signal,
-            onPhase: (connectionPhase) => patch({ connectionPhase }),
-          });
-        client = options.client ?? connection!.client;
-        if (lifetime.signal.aborted) return client.close();
-        patch({ connectionPhase: 'connected', daemonStatus: connection?.status ?? null });
-        if (connection) poll = setTimeout(heartbeat, 5000);
-        syncStreams();
-        await actions.refreshAll();
-        if (options.conversation) return await actions.selectConversation(options.conversation);
-        const match = state.projects
-          .filter((p) => {
-            const relative = path.relative(p.root, cwd);
-            return (
-              !path.isAbsolute(relative) &&
-              relative !== '..' &&
-              !relative.startsWith('..' + path.sep)
-            );
-          })
-          .sort((a, b) => b.root.length - a.root.length)[0];
-        if (match) await navigate(match.id, undefined, true);
-      } catch (error) {
-        patch({ connectionPhase: 'error', connectionError: String(error) });
-        throw error;
-      }
+    start() {
+      return (startup ??= (async () => {
+        try {
+          if (!options.client)
+            connection ??= await ensureDaemonConnection({
+              signal: lifetime.signal,
+              onPhase: (connectionPhase) => patch({ connectionPhase }),
+            });
+          client = options.client ?? connection!.client;
+          if (lifetime.signal.aborted) return client.close();
+          patch({ connectionPhase: 'connected', daemonStatus: connection?.status ?? null });
+          if (connection) poll = setTimeout(heartbeat, 5000);
+          syncStreams();
+          await actions.refreshAll();
+          if (options.conversation) return await actions.selectConversation(options.conversation);
+          const match = cwdProject();
+          if (match) await navigate(match.id);
+        } catch (error) {
+          patch({ connectionPhase: 'error', connectionError: String(error) });
+          throw error;
+        }
+      })());
     },
     async dispose() {
       if (lifetime.signal.aborted) return;
