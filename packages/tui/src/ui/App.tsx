@@ -8,7 +8,7 @@ import {
   useTerminalSize,
   useTerminalTitle,
 } from '../ui-engine.js';
-import type { TuiStore } from '../core/types.js';
+import type { OverlayKind, TuiStore } from '../core/types.js';
 import { ChatView } from './ChatView.js';
 import { LaunchpadView } from './LaunchpadView.js';
 import { Overlays } from './Overlays.js';
@@ -19,14 +19,30 @@ import { THEME, fitWidth } from './theme.js';
 export function App({
   store,
   onExit,
+  initialOverlay,
+  initialStagedPrompt,
 }: {
   store: TuiStore;
   onExit: () => void;
+  initialOverlay?: OverlayKind;
+  initialStagedPrompt?: string | null;
 }): React.JSX.Element {
   const state = useSyncExternalStore(store.subscribe, store.getState);
   const { columns, rows } = useTerminalSize();
   const [modelPickerTargetMember, setModelPickerTargetMember] = useState<string | null>(null);
-  const [homeDraft, setHomeDraft] = useState('');
+  const [stagedPrompt, setStagedPrompt] = useState<string | null>(initialStagedPrompt ?? null);
+  const [returnToNewSessionAfterAgents, setReturnToNewSessionAfterAgents] = useState(false);
+  const [homeDraft, setHomeDraft] = useState(initialStagedPrompt ?? '');
+  const appliedInitialOverlayRef = useRef(false);
+
+  useEffect(() => {
+    if (appliedInitialOverlayRef.current || !initialOverlay) return;
+    appliedInitialOverlayRef.current = true;
+    store.actions.setOverlay(initialOverlay);
+    if (initialOverlay === 'quota_dashboard') {
+      void store.actions.refreshDashboard(false);
+    }
+  }, [initialOverlay, store.actions]);
   const [draftsByConversation, setDraftsByConversation] = useState<Record<string, string>>({});
   const [editingInterjectionByConv, setEditingInterjectionByConv] = useState<Record<string, string>>(
     {},
@@ -126,33 +142,103 @@ export function App({
     store.actions.setView(state.activeConversationId ? 'chat' : 'launchpad');
   }, [state.activeConversationId, store.actions]);
 
+  const handleRequestNewSession = useCallback(
+    (stagedText?: string) => {
+      setStagedPrompt(stagedText ?? null);
+      setReturnToNewSessionAfterAgents(false);
+      store.actions.setOverlay('new_session');
+    },
+    [store.actions],
+  );
+
+  const handleCancelNewSession = useCallback(() => {
+    setStagedPrompt(null);
+    setReturnToNewSessionAfterAgents(false);
+    store.actions.setOverlay(null);
+  }, [store.actions]);
+
+  const handleNewSessionSubmitted = useCallback(() => {
+    const sent = stagedPrompt;
+    setStagedPrompt(null);
+    setReturnToNewSessionAfterAgents(false);
+    if (sent) {
+      setHomeDraft(prev => (prev.trim() === sent.trim() ? '' : prev));
+    }
+  }, [stagedPrompt]);
+
+  const handleOpenAgentsFromNewSession = useCallback(() => {
+    setReturnToNewSessionAfterAgents(true);
+    store.actions.setOverlay('agents_manager');
+  }, [store.actions]);
+
+  const handleCloseAgentsManager = useCallback(() => {
+    if (returnToNewSessionAfterAgents) {
+      setReturnToNewSessionAfterAgents(false);
+      store.actions.setOverlay('new_session');
+    } else {
+      store.actions.setOverlay(null);
+    }
+  }, [returnToNewSessionAfterAgents, store.actions]);
+
   const commands = useMemo<ReadonlyArray<SlashCommandItem>>(
     () => [
       {
         cmd: '/new',
-        desc: '新建对话',
-        run: () => {
-          store.actions.setOverlay(null);
-          void store.actions.createConversation();
-        },
+        aliases: ['/chat'],
+        desc: '新建对话（选择主 Agent 与模型）',
+        run: () => handleRequestNewSession(undefined),
       },
       {
         cmd: '/resume',
-        desc: '切换会话与项目',
-        run: () => store.actions.setOverlay('session_picker'),
+        aliases: ['/sessions', '/ls'],
+        desc: '恢复或切换会话',
+        run: (argsText?: string) => {
+          const targetId = argsText?.trim();
+          if (targetId) {
+            store.actions.setOverlay(null);
+            void store.actions.selectConversation(targetId, { targetView: 'chat' });
+            return;
+          }
+          store.actions.setOverlay('session_picker');
+        },
+      },
+      {
+        cmd: '/projects',
+        aliases: ['/project', '/proj'],
+        desc: '管理与注册项目目录',
+        run: (argsText?: string) => {
+          const arg = argsText?.trim();
+          if (arg?.startsWith('add ')) {
+            const targetPath = arg.slice(4).trim();
+            if (targetPath) {
+              store.actions.setOverlay(null);
+              void store.actions.registerProject(targetPath).then(() => {
+                store.actions.showToast(`已注册项目: ${targetPath}`, 'success');
+              });
+              return;
+            }
+          }
+          store.actions.setOverlay('project_manager');
+        },
+      },
+      {
+        cmd: '/agents',
+        aliases: ['/members', '/profiles'],
+        desc: '扫描、注册与管理 Agent 成员',
+        run: () => {
+          setReturnToNewSessionAfterAgents(false);
+          store.actions.setOverlay('agents_manager');
+        },
       },
       {
         cmd: '/model',
-        desc: '切换模型与思考力度',
+        aliases: ['/models', '/effort'],
+        desc: '切换当前会话模型与思考力度',
         run: () => handleOpenModelPicker(undefined),
       },
       {
-        cmd: '/agent',
-        desc: '切换 Agent 内核/档案',
-        run: () => store.actions.setOverlay('agent_picker'),
-      },
-      {
         cmd: '/swarm',
+        aliases: ['/swarms', '/team'],
         desc: '打开 Swarm 蜂群面板 (Ctrl+S)',
         run: () => {
           store.actions.setOverlay(null);
@@ -164,16 +250,19 @@ export function App({
       },
       {
         cmd: '/nodes',
+        aliases: ['/node', '/ssh'],
         desc: '管理本地与 SSH 远程节点',
         run: () => store.actions.setOverlay('node_picker'),
       },
       {
         cmd: '/bg',
+        aliases: ['/background', '/ps', '/tasks'],
         desc: '全局后台任务监管 (Ctrl+G)',
         run: () => store.actions.setOverlay('background_supervisor'),
       },
       {
         cmd: '/quota',
+        aliases: ['/usage', '/dashboard'],
         desc: '各厂商额度面板 (Ctrl+D)',
         run: () => {
           store.actions.setOverlay('quota_dashboard');
@@ -182,11 +271,18 @@ export function App({
       },
       {
         cmd: '/memory',
+        aliases: ['/mem', '/history', '/search'],
         desc: '搜索记忆与历史 (Ctrl+M)',
-        run: () => store.actions.setOverlay('memory_history'),
+        run: (argsText?: string) => {
+          store.actions.setOverlay('memory_history');
+          if (argsText?.trim()) {
+            void store.actions.searchMemoryAndHistory(argsText.trim());
+          }
+        },
       },
       {
         cmd: '/cancel',
+        aliases: ['/stop', '/abort'],
         desc: '取消当前运行中的回复',
         run: () => {
           store.actions.setOverlay(null);
@@ -195,7 +291,8 @@ export function App({
       },
       {
         cmd: '/home',
-        desc: '返回首页',
+        aliases: ['/clear'],
+        desc: '返回启动首页',
         run: () => {
           store.actions.setOverlay(null);
           store.actions.setView('launchpad');
@@ -203,16 +300,25 @@ export function App({
       },
       {
         cmd: '/help',
+        aliases: ['/?', '/keys'],
         desc: '快捷键与命令速查',
         run: () => store.actions.setOverlay('help'),
       },
       {
         cmd: '/quit',
-        desc: '退出 TUI',
+        aliases: ['/exit', '/q'],
+        desc: '退出 TUI（后台任务继续运行）',
         run: onExit,
       },
     ],
-    [store.actions, handleOpenModelPicker, state.activeSwarmId, state.swarms, onExit],
+    [
+      handleRequestNewSession,
+      store.actions,
+      handleOpenModelPicker,
+      state.activeSwarmId,
+      state.swarms,
+      onExit,
+    ],
   );
 
   useInput(
@@ -233,7 +339,7 @@ export function App({
         return;
       }
 
-      if (key.shift && key.tab && state.overlay === null) {
+      if (key.shift && key.tab && state.overlay === null && state.view === 'chat') {
         void store.actions.cycleReasoningEffort();
         return;
       }
@@ -294,6 +400,12 @@ export function App({
             columns={columns}
             rows={rows}
             modelPickerTargetMember={modelPickerTargetMember}
+            stagedPrompt={stagedPrompt}
+            onCancelNewSession={handleCancelNewSession}
+            onNewSessionSubmitted={handleNewSessionSubmitted}
+            onOpenNewSession={() => handleRequestNewSession(undefined)}
+            onOpenAgentsFromNewSession={handleOpenAgentsFromNewSession}
+            onCloseAgentsManager={handleCloseAgentsManager}
           />
         ) : state.view === 'launchpad' ? (
           <LaunchpadView
@@ -305,15 +417,7 @@ export function App({
             columns={columns}
             rows={rows}
             isActive={!overlayActive}
-            onOpenModelPicker={handleOpenModelPicker}
-            onStartFailed={submittedText => {
-              const nextState = store.getState();
-              if (nextState.view === 'chat' && nextState.activeConversationId) {
-                const targetId = nextState.activeConversationId;
-                setDraftsByConversation(prev => (prev[targetId] ? prev : { ...prev, [targetId]: submittedText }));
-                setHomeDraft(prev => (prev === submittedText ? '' : prev));
-              }
-            }}
+            onRequestNewSession={handleRequestNewSession}
           />
         ) : state.view === 'chat' ? (
           <ChatView
@@ -327,6 +431,7 @@ export function App({
             columns={columns}
             rows={rows}
             isActive={!overlayActive}
+            onRequestNewSession={handleRequestNewSession}
           />
         ) : (
           <SwarmViews

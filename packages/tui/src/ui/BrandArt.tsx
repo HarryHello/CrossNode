@@ -3,27 +3,30 @@ import React, { useMemo } from 'react';
 import { Ansi, Box, Text } from '../ui-engine.js';
 import { THEME } from './theme.js';
 
-const MASCOT_PIXELS = [
-  '....oo....oo....',
-  '...oCCo..oCCo...',
-  '...oPPooooPPo...',
-  '..oPPPPPPPPPPo..',
-  '.oPPCCCCCCCCPPo.',
-  '.oPPCWWCCWWCPPo.',
-  '.oPPCWWCCWWCPPo.',
-  '.oPPCCCCCCCCPPo.',
-  '.oPPPPPPPPPPPPo.',
-  '..oPPDDDDDDPPo..',
-  '...ooDDDDDDoo...',
-  '.....oooooo.....',
+// Matches the official CrossNode icon: rounded chartreuse-lime tile with
+// charcoal interlocking dual-node loop glyph.
+const ICON_PIXELS = [
+  '..HHHHHHHHHH..',
+  '.HLLLLLLLLLLH.',
+  'LLLLLLLLLLLLLL',
+  'LLLLLLLLLLLLLL',
+  'LLLKKKKLLLLLLL',
+  'LLLKKKKKKKLLLL',
+  'LLLKKKKLLKLLLL',
+  'LLLLKLLLLKLLLL',
+  'LLLLKLLKKKKLLL',
+  'LLLLKKKKKKKLLL',
+  'LLLLLLLKKKKLLL',
+  'LLLLLLLLLLLLLL',
+  '.SLLLLLLLLLLS.',
+  '..SSSSSSSSSS..',
 ];
 
-const MASCOT_PALETTE: Record<string, string> = {
-  o: '#9E3D19',
-  D: '#C64F22',
-  P: '#E86A33',
-  C: '#F08A5D',
-  W: '#FFF2E8',
+const ICON_PALETTE: Record<string, string> = {
+  H: '#E7FF8C',
+  L: '#D6FA65',
+  S: '#BBE645',
+  K: '#1A211C',
 };
 
 const BLOCK_GLYPHS: Record<string, [string, string, string, string]> = {
@@ -36,7 +39,7 @@ const BLOCK_GLYPHS: Record<string, [string, string, string, string]> = {
   E: ['█████', '████ ', '█▌   ', '█████'],
 };
 
-const WORDMARK_ROW_COLORS = ['#F2986F', '#E86A33', '#D45728', '#AD421B'] as const;
+const WORDMARK_ROW_COLORS = ['#E7FF8C', '#D6FA65', '#B9E63E', '#8FBD24'] as const;
 
 function renderPixelGrid(grid: string[], palette: Record<string, string>): string {
   const lines: string[] = [];
@@ -94,7 +97,7 @@ export interface BrandArtProps {
 }
 
 export function BrandArt({ variant, columns = 100 }: BrandArtProps): React.JSX.Element {
-  const mascotAnsi = useMemo(() => renderPixelGrid(MASCOT_PIXELS, MASCOT_PALETTE), []);
+  const mascotAnsi = useMemo(() => renderPixelGrid(ICON_PIXELS, ICON_PALETTE), []);
   const wordmarkFullAnsi = useMemo(() => renderWordmark('CROSSNODE', false), []);
   const wordmarkCompactAnsi = useMemo(() => renderWordmark('CROSSNODE', true), []);
 

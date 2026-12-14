@@ -8,23 +8,33 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CrossnodeClient } from '../packages/client/src/index.ts';
 import { writeDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
-import { createTuiStore } from '../packages/tui/src/core/store.ts';
+import { createTuiStore, resolveCwdProjects } from '../packages/tui/src/core/store.ts';
+import { isModifiedKey } from '../packages/tui/src/core/keys.ts';
+import type { TuiProject } from '../packages/tui/src/core/types.ts';
 import {
   ensureDaemonConnection,
   findDaemonConnection,
+  type DaemonConnection,
 } from '../packages/tui/src/transport/connection.ts';
 
 function fixture() {
   const events = new EventEmitter();
   const calls: { method: string; params: Record<string, unknown> }[] = [];
-  const project = (id: string, root: string) => ({
+  const project = (id: string, root: string, extra: Record<string, unknown> = {}) => ({
     id,
     name: id,
     root,
     open: true,
     node_id: 'local',
+    no_folder: false,
+    active_worktree_count: 0,
+    ...extra,
   });
-  const projects = [project('parent', '/work'), project('nested', '/work/sub')];
+  const projects = [
+    project('parent', '/work'),
+    project('nested', '/work/sub'),
+    project('solo', '/solo'),
+  ];
   const chat = (id: string, project_id: string, active_session_id: string | null) => ({
     id,
     title: id,
@@ -35,7 +45,30 @@ function fixture() {
     status: active_session_id ? 'running' : 'idle',
     runtime_options: {},
   });
-  const chats = [chat('one', 'nested', 'live'), chat('two', 'parent', null)];
+  const chats = [
+    chat('one', 'solo', 'live'),
+    chat('two', 'parent', null),
+  ];
+  const agentProfiles: Array<Record<string, unknown>> = [
+    {
+      id: 'other',
+      name: 'Other',
+      revision: 1,
+      provider: 'claude',
+      node_id: 'local',
+      model: 'alternate',
+      reasoning_effort: 'medium',
+    },
+    {
+      id: 'profile',
+      name: 'Local',
+      revision: 2,
+      provider: 'codex',
+      node_id: 'local',
+      model: 'model',
+      reasoning_effort: 'high',
+    },
+  ];
   const swarm = {
     id: 'sw',
     title: 'Review',
@@ -53,9 +86,22 @@ function fixture() {
       case 'projects.list':
         return projects;
       case 'projects.register': {
-        const restored = { ...project('restored', String(params.root)), open: false };
+        const restored = { ...project('restored', String(params.root)), name: String(params.name ?? 'restored'), open: false };
         projects.push(restored);
         return restored;
+      }
+      case 'projects.ensure_scratch': {
+        let scratch = projects.find((v) => v.id === 'no-folder');
+        if (!scratch) {
+          scratch = project('no-folder', '/scratch', { name: 'No folder', no_folder: true });
+          projects.push(scratch);
+        }
+        return scratch;
+      }
+      case 'projects.remove': {
+        const idx = projects.findIndex((v) => v.id === params.project_id);
+        if (idx >= 0) projects.splice(idx, 1);
+        return { removed: true };
       }
       case 'projects.open': {
         const p = projects.find((v) => v.id === params.project_id)!;
@@ -89,26 +135,47 @@ function fixture() {
       case 'conversations.messages':
         return [{ id: 't', session_id: 'live', text: 'hello', assistant_text: '' }];
       case 'agent_profiles.list':
-        return [
-          {
-            id: 'other',
-            name: 'Other',
-            revision: 1,
-            provider: 'claude',
-            node_id: 'local',
-            model: 'alternate',
-            reasoning_effort: 'medium',
-          },
-          {
-            id: 'profile',
-            name: 'Local',
-            revision: 2,
-            provider: 'codex',
-            node_id: 'local',
-            model: 'model',
-            reasoning_effort: 'high',
-          },
-        ];
+        return agentProfiles;
+      case 'agent_profiles.discover':
+        return {
+          candidates: [
+            {
+              candidate_id: 'cand-codex',
+              name: 'Codex CLI',
+              provider: 'codex',
+              node_id: String(params.node_id ?? 'local'),
+              executable: '/opt/homebrew/bin/codex',
+              executable_args: [],
+              version: '0.1.0',
+              supported: true,
+              adoptable: true,
+              requires_configuration: [],
+              profile_draft: {
+                name: 'Codex CLI',
+                provider: 'codex',
+                node_id: 'local',
+                executable: '/opt/homebrew/bin/codex',
+                executable_args: [],
+              },
+            },
+          ],
+        };
+      case 'agent_profiles.create': {
+        const created = {
+          ...params,
+          revision: 1,
+          archived_at: null,
+        };
+        agentProfiles.push(created);
+        return created;
+      }
+      case 'agent_profiles.delete': {
+        const idx = agentProfiles.findIndex((p) => p.id === params.id);
+        if (idx >= 0) agentProfiles.splice(idx, 1);
+        return { deleted: true };
+      }
+      case 'agent_profiles.probe':
+        return { ready: true, cli_version: '1.2.3', message: 'ok' };
       case 'agent_profiles.models':
         if ((params.profile as { id: string }).id === 'other')
           return {
@@ -163,6 +230,51 @@ function fixture() {
         return { operations: [{ op_id: 'op', tool: 'read', changed_paths: ['a'] }] };
       case 'swarm.land_plan':
         return { ready: true };
+      case 'nodes.list':
+        return [
+          {
+            id: 'ssh-dev',
+            name: 'Dev Box',
+            host: 'dev.example.com',
+            connected: false,
+            lifecycle: { state: 'disconnected' },
+            remote_platform: 'linux',
+          },
+        ];
+      case 'nodes.connect':
+      case 'nodes.disconnect':
+        return { ok: true };
+      case 'dashboard.profile_quota':
+        return {
+          quota: {
+            status: 'ok',
+            windows: [{ id: '5h', label: '5h', used_percent: 25 }],
+          },
+        };
+      case 'memory.list':
+        return [
+          {
+            scope_kind: 'project',
+            scope_id: 'solo',
+            slug: 'guide',
+            title: 'Guide',
+            summary: 'Project notes',
+          },
+        ];
+      case 'history.search':
+        return {
+          hits: [
+            {
+              doc_id: 'conv:one',
+              project_id: 'solo',
+              conversation_id: 'one',
+              source_kind: 'conversation',
+              title: 'Session One',
+              snippet: 'matched snippet',
+              created_at: '2026-12-14T00:00:00Z',
+            },
+          ],
+        };
       default:
         return [];
     }
@@ -183,12 +295,13 @@ function fixture() {
   return { client, calls, events, chats };
 }
 
-test('deepest cwd match, session delta batching, finish refresh and stream cleanup', async (t) => {
+test('exact single cwd match auto-binds, session delta batching, finish refresh and stream cleanup', async (t) => {
   const { client, events, chats } = fixture();
-  const store = createTuiStore({ client, cwd: '/work/sub/folder' });
+  const store = createTuiStore({ client, cwd: '/solo' });
   t.after(() => store.dispose());
   await store.start();
-  assert.equal(store.getState().activeProjectId, 'nested');
+  assert.equal(store.getState().activeProjectId, 'solo');
+  assert.equal(store.getState().cwdResolution.kind, 'exact_single');
   assert.equal(store.getState().view, 'launchpad');
   assert.equal(store.getState().activeConversationId, null);
   assert.equal(store.getState().conversations[0].id, 'one');
@@ -236,7 +349,7 @@ test('deepest cwd match, session delta batching, finish refresh and stream clean
   assert.equal(events.listenerCount('live'), 0);
   await store.dispose();
   assert.equal(events.listenerCount('system'), 0);
-  assert.equal(events.listenerCount('nested'), 0);
+  assert.equal(events.listenerCount('solo'), 0);
 });
 
 test('home submit restores a cwd project, opens it and sends exactly once with the selected settings', async (t) => {
@@ -284,7 +397,7 @@ test('home submit restores a cwd project, opens it and sends exactly once with t
 
 test('profile defaults and effort cycling stay local on home and persist in chat', async (t) => {
   const { client, calls } = fixture();
-  const store = createTuiStore({ client, cwd: '/work/sub' });
+  const store = createTuiStore({ client, cwd: '/solo' });
   t.after(() => store.dispose());
   await store.start();
   const { actions, getState } = store;
@@ -319,16 +432,16 @@ test('profile defaults and effort cycling stay local on home and persist in chat
   assert.equal(calls.filter((c) => c.method === 'conversations.update').length, 1);
 });
 
-test('home submit during startup uses the matching project without resuming its latest session', async (t) => {
+test('home submit during startup uses the exact matching project without resuming its latest session', async (t) => {
   const { client, calls } = fixture();
-  const store = createTuiStore({ client, cwd: '/work/sub/folder' });
+  const store = createTuiStore({ client, cwd: '/solo' });
   t.after(() => store.dispose());
   await Promise.all([store.start(), store.actions.startChatWithMessage('new chat')]);
   assert.equal(
     calls.some((c) => c.method === 'projects.register'),
     false,
   );
-  assert.equal(calls.find((c) => c.method === 'conversations.create')?.params.project_id, 'nested');
+  assert.equal(calls.find((c) => c.method === 'conversations.create')?.params.project_id, 'solo');
   assert.notEqual(store.getState().activeConversationId, 'one');
   assert.equal(store.getState().view, 'chat');
 });
@@ -509,4 +622,247 @@ test('status and ps discover an existing Host without spawning or exposing its t
   assert.equal(output.includes(token), false);
   assert.equal(JSON.parse(formatStatus(null, [], true)).running, false);
   connection.close();
+});
+
+test('isModifiedKey never treats bare Esc (meta=true, escape=true) as modified', () => {
+  assert.equal(isModifiedKey({ escape: true, meta: true, ctrl: false } as never), false);
+  assert.equal(isModifiedKey({ escape: false, meta: true, ctrl: false } as never), true);
+  assert.equal(isModifiedKey({ escape: false, meta: false, ctrl: true } as never), true);
+  assert.equal(isModifiedKey({ escape: false, meta: false, ctrl: false } as never), false);
+});
+
+test('resolveCwdProjects distinguishes none, exact_single, and ambiguous cases', () => {
+  const projects: TuiProject[] = [
+    { id: 'p-solo', name: 'Solo', root: '/repo/solo', nodeId: 'local' },
+    { id: 'p-multi', name: 'Multi', root: '/repo/multi', nodeId: 'local', activeWorktreeCount: 2 },
+    { id: 'p-parent', name: 'Parent', root: '/repo/monorepo', nodeId: 'local' },
+    { id: 'p-child', name: 'Child', root: '/repo/monorepo/pkg', nodeId: 'local' },
+    { id: 'no-folder', name: 'No folder', root: '/tmp/scratch', nodeId: 'local', noFolder: true },
+  ];
+
+  // Unregistered directory -> none
+  const noneRes = resolveCwdProjects('/repo/brand-new', projects);
+  assert.equal(noneRes.kind, 'none');
+  assert.equal(noneRes.exactProject, null);
+  assert.equal(noneRes.matchingProjects.length, 0);
+
+  // Exact single root with no worktree/overlap ambiguity -> exact_single
+  const exactRes = resolveCwdProjects('/repo/solo', projects);
+  assert.equal(exactRes.kind, 'exact_single');
+  assert.equal(exactRes.exactProject?.id, 'p-solo');
+
+  // Subdirectory of single parent -> ambiguous (must ask user!)
+  const subRes = resolveCwdProjects('/repo/solo/src', projects);
+  assert.equal(subRes.kind, 'ambiguous');
+  assert.equal(subRes.exactProject, null);
+  assert.deepEqual(
+    subRes.matchingProjects.map((p) => p.id),
+    ['p-solo'],
+  );
+
+  // Directory contained by multiple projects -> ambiguous
+  const overlapRes = resolveCwdProjects('/repo/monorepo/pkg', projects);
+  assert.equal(overlapRes.kind, 'ambiguous');
+  assert.equal(overlapRes.matchingProjects.length, 2);
+
+  // Multi-worktree project -> ambiguous
+  const multiRes = resolveCwdProjects('/repo/multi', projects);
+  assert.equal(multiRes.kind, 'ambiguous');
+  assert.deepEqual(
+    multiRes.matchingProjects.map((p) => p.id),
+    ['p-multi'],
+  );
+
+  // No-folder project root is ignored for directory matching
+  const scratchRes = resolveCwdProjects('/tmp/scratch', projects);
+  assert.equal(scratchRes.kind, 'none');
+});
+
+test('store agent member management, project scratch/remove, and createConversation options', async (t) => {
+  const { client, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/work/sub' });
+  t.after(() => store.dispose());
+  await store.start();
+
+  // Ambiguous cwd does NOT auto-select activeProjectId
+  assert.equal(store.getState().cwdResolution.kind, 'ambiguous');
+  assert.equal(store.getState().activeProjectId, null);
+
+  // Discover, register, probe, and delete agent profile
+  await store.actions.discoverAgents('local');
+  assert.equal(store.getState().discoveredAgents.length, 1);
+  assert.equal(store.getState().discoveredAgents[0].provider, 'codex');
+
+  const createdAgent = await store.actions.registerAgentProfile({
+    name: 'My Claude',
+    provider: 'claude',
+    nodeId: 'local',
+    model: 'claude-sonnet',
+    reasoningEffort: 'high',
+  });
+  assert.equal(createdAgent.name, 'My Claude');
+  assert.ok(store.getState().profiles.some((p) => p.id === createdAgent.id));
+
+  const probeSummary = await store.actions.probeAgentProfile(createdAgent.id);
+  assert.match(probeSummary, /可用/);
+
+  // Create conversation explicitly targeting No folder + newly created agent + initialText
+  await store.actions.createConversation({
+    useNoFolder: true,
+    profileId: createdAgent.id,
+    model: 'claude-sonnet',
+    reasoningEffort: 'high',
+    initialText: 'staged hello',
+  });
+  assert.equal(store.getState().activeProjectId, 'no-folder');
+  assert.equal(store.getState().view, 'chat');
+  const sendCall = calls.find((c) => c.method === 'conversations.send');
+  assert.equal(sendCall?.params.text, 'staged hello');
+
+  // Delete agent and remove project
+  await store.actions.deleteAgentProfile(createdAgent.id);
+  assert.equal(store.getState().profiles.some((p) => p.id === createdAgent.id), false);
+
+  await store.actions.removeProject('no-folder');
+  assert.equal(store.getState().activeProjectId, null);
+  assert.equal(store.getState().projects.some((p) => p.id === 'no-folder'), false);
+});
+
+test('symmetric CLI subcommands and aliases work end-to-end with injected daemon', async () => {
+  const { resolveCliCommand, main } = await import(
+    new URL('../packages/tui/src/cli.ts', import.meta.url).href
+  );
+
+  // Alias table checks
+  assert.equal(resolveCliCommand('chat'), 'new');
+  assert.equal(resolveCliCommand('ls'), 'sessions');
+  assert.equal(resolveCliCommand('proj'), 'projects');
+  assert.equal(resolveCliCommand('members'), 'agents');
+  assert.equal(resolveCliCommand('profiles'), 'agents');
+  assert.equal(resolveCliCommand('effort'), 'model');
+  assert.equal(resolveCliCommand('team'), 'swarm');
+  assert.equal(resolveCliCommand('ssh'), 'nodes');
+  assert.equal(resolveCliCommand('usage'), 'quota');
+  assert.equal(resolveCliCommand('mem'), 'memory');
+  assert.equal(resolveCliCommand('search'), 'history');
+  assert.equal(resolveCliCommand('bg'), 'status');
+  assert.equal(resolveCliCommand('unknown-cmd'), null);
+
+  const { client } = fixture();
+  const mockConn: DaemonConnection = {
+    client: client as unknown as CrossnodeClient,
+    endpoint: { origin: 'http://127.0.0.1:1', tuiToken: 'tok' },
+    status: {
+      origin: 'http://127.0.0.1:1',
+      pid: 123,
+      headless: true,
+      version: '0.4.0',
+      activeClients: 1,
+      hasActiveWork: false,
+      idleDurationMs: 0,
+      idleExitMs: 30000,
+    },
+    pollStatus: async () => mockConn.status,
+    reconnect: async () => mockConn,
+    close: () => {},
+  };
+
+  const runCli = async (argv: string[], opts: { cwd?: string; isTTY?: boolean } = {}) => {
+    const lines: string[] = [];
+    const launched: Array<Record<string, unknown>> = [];
+    await main(argv, {
+      findDaemon: async () => mockConn,
+      ensureDaemon: async () => mockConn,
+      launchTui: async (o: Record<string, unknown>) => {
+        launched.push(o);
+      },
+      cwd: opts.cwd ?? '/solo',
+      isTTY: opts.isTTY ?? false,
+      log: (line: string) => lines.push(line),
+    });
+    return { output: lines.join('\n'), launched };
+  };
+
+  // projects list / add / scratch / remove (via alias 'proj')
+  const projList = JSON.parse((await runCli(['proj', 'list', '--json'])).output);
+  assert.equal(projList.resolution, 'exact_single');
+  assert.equal(projList.exactProjectId, 'solo');
+
+  const scratch = JSON.parse((await runCli(['projects', 'scratch', '--json'])).output);
+  assert.equal(scratch.id, 'no-folder');
+
+  // agents list / discover / add / probe / remove (via alias 'members')
+  const disc = JSON.parse((await runCli(['members', 'discover', '--json'])).output);
+  assert.equal(disc.candidates.length, 1);
+
+  const addedAgent = JSON.parse(
+    (
+      await runCli([
+        'agents',
+        'add',
+        '--provider',
+        'claude',
+        '--name',
+        'CLI Claude',
+        '--model',
+        'sonnet',
+        '--json',
+      ])
+    ).output,
+  );
+  assert.equal(addedAgent.name, 'CLI Claude');
+
+  const probed = JSON.parse((await runCli(['agents', 'probe', 'CLI Claude', '--json'])).output);
+  assert.equal(probed.ready, true);
+
+  // interactive `crossnode new` opens TUI on new_session modal with staged prompt
+  const interactiveNew = await runCli(['new', '--message', 'draft via cli'], { isTTY: true });
+  assert.equal(interactiveNew.launched.length, 1);
+  assert.equal(interactiveNew.launched[0].initialOverlay, 'new_session');
+  assert.equal(interactiveNew.launched[0].initialStagedPrompt, 'draft via cli');
+
+  // interactive `crossnode resume` opens session_picker; `resume one` opens conversation directly
+  const interactiveResume = await runCli(['resume'], { isTTY: true });
+  assert.equal(interactiveResume.launched[0].initialOverlay, 'session_picker');
+  const directResume = await runCli(['resume', 'one'], { isTTY: true });
+  assert.equal(directResume.launched[0].conversation, 'one');
+
+  // headless `crossnode new` refuses ambiguous cwd unless --project or --no-folder is passed
+  await assert.rejects(
+    () => runCli(['new', '--agent', 'profile', '--json'], { cwd: '/work/sub' }),
+    /--project|--no-folder/,
+  );
+
+  // headless `crossnode new --agent profile --message hi --json` succeeds on exact cwd
+  const createdConv = JSON.parse(
+    (await runCli(['new', '--agent', 'profile', '--message', 'hi', '--json'], { cwd: '/solo' }))
+      .output,
+  );
+  assert.equal(createdConv.projectId, 'solo');
+  assert.equal(createdConv.sentInitialMessage, true);
+
+  // sessions / model / swarm / nodes / quota / memory / history / bg
+  const sess = JSON.parse((await runCli(['ls', '--all', '--json'])).output);
+  assert.ok(sess.sessions.length >= 2);
+
+  const models = JSON.parse((await runCli(['models', '--agent', 'other', '--json'])).output);
+  assert.equal(models.models[0].id, 'alternate');
+
+  const swarms = JSON.parse((await runCli(['team', 'list', '--json'])).output);
+  assert.equal(swarms.swarms[0].id, 'sw');
+
+  const nodes = JSON.parse((await runCli(['ssh', 'list', '--json'])).output);
+  assert.equal(nodes.nodes[0].id, 'ssh-dev');
+
+  const quota = JSON.parse((await runCli(['usage', '--json'])).output);
+  assert.ok(quota.quota.length >= 2);
+
+  const mem = JSON.parse((await runCli(['mem', 'list', '--json'])).output);
+  assert.equal(mem.memories[0].slug, 'guide');
+
+  const hist = JSON.parse((await runCli(['search', 'hello', '--json'])).output);
+  assert.equal(hist.hits[0].doc_id, 'conv:one');
+
+  const bg = JSON.parse((await runCli(['bg', '--json'])).output);
+  assert.equal(bg.running, true);
 });

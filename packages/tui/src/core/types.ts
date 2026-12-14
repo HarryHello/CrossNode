@@ -27,14 +27,25 @@ export type PrimaryView =
 export type OverlayKind =
   | null
   | 'command_palette'
+  | 'new_session'
   | 'session_picker'
-  | 'agent_picker'
+  | 'project_manager'
+  | 'agents_manager'
   | 'background_supervisor'
   | 'quota_dashboard'
   | 'memory_history'
   | 'model_picker'
   | 'node_picker'
   | 'help';
+
+export type TuiAgentProvider =
+  | 'claude'
+  | 'codex'
+  | 'dsh'
+  | 'antigravity'
+  | 'minimax'
+  | 'zcode'
+  | 'grok';
 
 export interface TuiToast {
   id: number;
@@ -47,18 +58,73 @@ export interface TuiProject {
   name: string;
   root: string;
   nodeId: string;
+  noFolder?: boolean;
+  open?: boolean;
+  activeWorktreeCount?: number;
   permissionMode?: string;
   updatedAt?: string;
+}
+
+export interface TuiCwdResolution {
+  kind: 'exact_single' | 'none' | 'ambiguous';
+  exactProject: TuiProject | null;
+  matchingProjects: TuiProject[];
+  reason: string;
 }
 
 export interface TuiAgentProfile {
   id: string;
   name: string;
   provider: string;
+  nodeId?: string;
+  executable?: string;
   model?: string;
   reasoningEffort?: string;
   revision: number;
   enabled?: boolean;
+}
+
+export interface TuiDiscoveredAgent {
+  candidateId: string;
+  name: string;
+  provider: TuiAgentProvider;
+  nodeId: string;
+  executable: string | null;
+  executableArgs: string[];
+  version: string | null;
+  supported: boolean;
+  adoptable: boolean;
+  requiresConfiguration: string[];
+  profileDraft: {
+    name: string;
+    node_id: string;
+    provider: TuiAgentProvider;
+    executable: string;
+    executable_args: string[];
+    environment_keys: string[];
+    web_search: 'disabled';
+  } | null;
+}
+
+export interface TuiCreateConversationOptions {
+  projectId?: string;
+  createCwdProject?: boolean;
+  useNoFolder?: boolean;
+  profileId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  title?: string;
+  initialText?: string;
+}
+
+export interface TuiRegisterAgentInput {
+  name: string;
+  provider: TuiAgentProvider;
+  nodeId?: string;
+  executable?: string;
+  executableArgs?: string[];
+  model?: string;
+  reasoningEffort?: string;
 }
 
 export interface TuiModelOption {
@@ -324,8 +390,10 @@ export interface TuiState {
   previousLocation: TuiReturnLocation | null;
 
   projects: TuiProject[];
+  cwdResolution: TuiCwdResolution;
   activeProjectId: string | null;
   conversations: TuiConversation[];
+  allConversations: TuiConversation[];
   activeConversationId: string | null;
 
   messages: TuiTurnMessage[];
@@ -338,6 +406,8 @@ export interface TuiState {
   pendingApprovals: TuiPendingApproval[];
 
   profiles: TuiAgentProfile[];
+  discoveredAgents: TuiDiscoveredAgent[];
+  discoveringAgents: boolean;
   selectedProfileId: string | null;
   selectedModel: string | null;
   selectedReasoningEffort: string | null;
@@ -378,10 +448,17 @@ export interface TuiActions {
   refreshAll(): Promise<void>;
   selectProject(projectId: string, opts?: { openLatestConversation?: boolean }): Promise<void>;
   registerCwdProject(): Promise<void>;
+  registerProject(rootPath: string, name?: string): Promise<string>;
+  ensureNoFolderProject(): Promise<string>;
+  removeProject(projectId: string): Promise<void>;
   selectConversation(conversationId: string, opts?: { rememberReturn?: boolean; targetView?: PrimaryView }): Promise<void>;
-  createConversation(opts?: { profileId?: string; title?: string }): Promise<void>;
+  createConversation(opts?: TuiCreateConversationOptions): Promise<void>;
   startChatWithMessage(text: string): Promise<void>;
   selectAgentProfile(profileId: string): Promise<void>;
+  discoverAgents(nodeId?: string): Promise<void>;
+  registerAgentProfile(input: TuiRegisterAgentInput): Promise<TuiAgentProfile>;
+  deleteAgentProfile(profileId: string): Promise<void>;
+  probeAgentProfile(profileId: string): Promise<string>;
   cycleReasoningEffort(): Promise<void>;
   jumpToBackgroundRun(run: TuiBackgroundRun): Promise<void>;
   returnToPreviousLocation(): Promise<void>;

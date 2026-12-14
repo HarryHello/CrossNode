@@ -9,12 +9,13 @@ import {
   type InputEvent,
   type Key,
 } from '../ui-engine.js';
-import { THEME, clampIndex, fitWidth } from './theme.js';
+import { THEME, clampIndex, fitWidth, isModifiedKey } from './theme.js';
 
 export interface SlashCommandItem {
   cmd: string;
+  aliases?: readonly string[];
   desc: string;
-  run: () => void;
+  run: (argsText?: string) => void;
 }
 
 export interface PromptBoxProps {
@@ -170,18 +171,23 @@ export function PromptBox({
   const matchedCommands = useMemo(() => {
     if (slashQuery === null) return [];
     return commands
-      .filter(item => fuzzyMatch(slashQuery, item.cmd.slice(1)) || fuzzyMatch(slashQuery, item.desc))
-      .slice(0, 8);
+      .filter(
+        item =>
+          fuzzyMatch(slashQuery, item.cmd.slice(1)) ||
+          (item.aliases?.some(alias => fuzzyMatch(slashQuery, alias.slice(1))) ?? false) ||
+          fuzzyMatch(slashQuery, item.desc),
+      )
+      .slice(0, 9);
   }, [slashQuery, commands]);
 
   const showPopup = matchedCommands.length > 0;
   const safeCmdIdx = clampIndex(cmdIdx, matchedCommands.length);
 
-  const runSlashCommand = (item: SlashCommandItem) => {
+  const runSlashCommand = (item: SlashCommandItem, argsText?: string) => {
     onChange('');
     setCursor(0);
     setCmdIdx(0);
-    item.run();
+    item.run(argsText);
   };
 
   useInput(
@@ -289,10 +295,16 @@ export function PromptBox({
         const trimmed = value.trim();
         if (!trimmed) return;
         if (trimmed.startsWith('/')) {
-          const cmdToken = trimmed.split(/\s+/)[0]?.toLowerCase() ?? '';
-          const exact = commands.find(item => item.cmd.toLowerCase() === cmdToken);
+          const spaceIdx = trimmed.search(/\s/);
+          const cmdToken = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
+          const argsText = spaceIdx >= 0 ? trimmed.slice(spaceIdx).trim() : '';
+          const exact = commands.find(
+            item =>
+              item.cmd.toLowerCase() === cmdToken ||
+              (item.aliases?.some(alias => alias.toLowerCase() === cmdToken) ?? false),
+          );
           if (exact) {
-            runSlashCommand(exact);
+            runSlashCommand(exact, argsText || undefined);
             return;
           }
         }
@@ -361,7 +373,7 @@ export function PromptBox({
         return;
       }
 
-      if (input && !key.ctrl && !key.meta) {
+      if (input && !isModifiedKey(key) && !key.escape) {
         onChange(prev => {
           const pos = Math.min(safeCursor, prev.length);
           return prev.slice(0, pos) + input + prev.slice(pos);
@@ -383,6 +395,8 @@ export function PromptBox({
     >
       {matchedCommands.map((item, idx) => {
         const selected = idx === safeCmdIdx;
+        const aliasTag =
+          item.aliases && item.aliases.length > 0 ? ` (${item.aliases.slice(0, 2).join(', ')})` : '';
         return (
           <Box
             key={item.cmd}
@@ -390,12 +404,15 @@ export function PromptBox({
             justifyContent="space-between"
             onClick={() => runSlashCommand(item)}
           >
-            <Text bold={selected} color={selected ? THEME.accent : THEME.cyan}>
-              {selected ? '▸ ' : '  '}
-              {item.cmd}
-            </Text>
-            <Text dim={!selected} color={selected ? undefined : undefined}>
-              {fitWidth(item.desc, Math.max(16, maxWidthColumns - 22))}
+            <Box flexDirection="row">
+              <Text bold={selected} color={selected ? THEME.accent : THEME.cyan}>
+                {selected ? '▸ ' : '  '}
+                {item.cmd}
+              </Text>
+              {aliasTag ? <Text dim={true}>{aliasTag}</Text> : null}
+            </Box>
+            <Text dim={!selected}>
+              {fitWidth(item.desc, Math.max(16, maxWidthColumns - 30))}
             </Text>
           </Box>
         );

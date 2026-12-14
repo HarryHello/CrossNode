@@ -1,18 +1,19 @@
 import os from 'node:os';
 import { stringWidth, truncateToWidth, type Color } from '../ui-engine.js';
 import type { PrimaryView } from '../core/types.js';
+export { isModifiedKey } from '../core/keys.js';
 
 export const THEME = {
-  accent: '#E86A33',
-  accentSoft: '#F08A5D',
-  emerald: '#3FB979',
-  amber: '#E5A93C',
-  coral: '#E85D5D',
-  cyan: '#58B8D8',
-  plum: '#A882DD',
-  muted: '#8C877E',
-  border: '#4B5563',
-  borderActive: '#E86A33',
+  accent: '#D6FA65',
+  accentSoft: '#B9E63E',
+  emerald: '#45C982',
+  amber: '#E8B84B',
+  coral: '#EB6565',
+  cyan: '#66C7D8',
+  plum: '#B492E8',
+  muted: '#8B948E',
+  border: '#444E48',
+  borderActive: '#D6FA65',
 } as const satisfies Record<string, Color>;
 
 export const SWARM_TABS: ReadonlyArray<{ key: string; view: PrimaryView; label: string }> = [

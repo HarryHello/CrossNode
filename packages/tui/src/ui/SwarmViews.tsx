@@ -8,6 +8,7 @@ import {
   clampIndex,
   fitWidth,
   formatClock,
+  isModifiedKey,
   padWidth,
   statusDot,
   statusToneColor,
@@ -87,7 +88,7 @@ export function SwarmViews({
         }
         return;
       }
-      if (key.ctrl || key.meta) return;
+      if (isModifiedKey(key)) return;
 
       // 1. Lightweight member chat modal
       if (chatTargetMember) {

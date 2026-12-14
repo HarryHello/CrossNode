@@ -3,12 +3,15 @@ import { Ansi, Box, ScrollBox, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState } from '../core/types.js';
 import type { SlashCommandItem } from './PromptBox.js';
 import { renderMarkdownAnsi } from './markdown.js';
+import { AgentsManagerOverlay, ProjectManagerOverlay } from './ManagersOverlays.js';
+import { NewSessionModal } from './NewSessionModal.js';
 import {
   THEME,
   clampIndex,
   fitWidth,
   formatClock,
   formatShortPath,
+  isModifiedKey,
   progressBar,
   statusDot,
   statusToneColor,
@@ -21,6 +24,12 @@ export interface OverlaysProps {
   columns: number;
   rows: number;
   modelPickerTargetMember: string | null;
+  stagedPrompt: string | null;
+  onCancelNewSession: () => void;
+  onNewSessionSubmitted: () => void;
+  onOpenNewSession: () => void;
+  onOpenAgentsFromNewSession: () => void;
+  onCloseAgentsManager: () => void;
 }
 
 interface PaletteEntry {
@@ -37,13 +46,18 @@ export function Overlays({
   columns,
   rows,
   modelPickerTargetMember,
+  stagedPrompt,
+  onCancelNewSession,
+  onNewSessionSubmitted,
+  onOpenNewSession,
+  onOpenAgentsFromNewSession,
+  onCloseAgentsManager,
 }: OverlaysProps): React.JSX.Element | null {
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIdx, setPaletteIdx] = useState(0);
   const [sessionTab, setSessionTab] = useState<'conversations' | 'projects'>('conversations');
   const [sessionQuery, setSessionQuery] = useState('');
   const [sessionIdx, setSessionIdx] = useState(0);
-  const [agentIdx, setAgentIdx] = useState(0);
   const [bgIdx, setBgIdx] = useState(0);
   const [memQuery, setMemQuery] = useState('');
   const [memFocus, setMemFocus] = useState<'input' | 'list'>('input');
@@ -61,8 +75,6 @@ export function Overlays({
     () => state.conversations.find(c => c.id === state.activeConversationId) ?? null,
     [state.conversations, state.activeConversationId],
   );
-  const activeProfileId =
-    activeConv?.agentProfileId ?? state.selectedProfileId ?? state.profiles[0]?.id ?? null;
 
   const targetMember = useMemo(
     () =>
@@ -99,18 +111,15 @@ export function Overlays({
     } else if (overlay === 'session_picker') {
       setSessionQuery('');
       setSessionIdx(0);
-    } else if (overlay === 'agent_picker') {
-      const curIdx = state.profiles.findIndex(p => p.id === activeProfileId);
-      setAgentIdx(curIdx >= 0 ? curIdx : 0);
     }
-  }, [overlay, activeProfileId, state.profiles]);
+  }, [overlay]);
 
   const paletteEntries = useMemo<PaletteEntry[]>(() => {
     const entries: PaletteEntry[] = commands.map(c => ({
       id: `cmd:${c.cmd}`,
-      label: `${c.cmd} — ${c.desc}`,
+      label: `${c.cmd}${c.aliases?.length ? ` (${c.aliases.join(', ')})` : ''} — ${c.desc}`,
       detail: '命令',
-      run: c.run,
+      run: () => c.run(),
     }));
     for (const p of state.projects) {
       entries.push({
@@ -153,16 +162,21 @@ export function Overlays({
     );
   }, [commands, paletteQuery, state.projects, state.conversations, state.swarms, actions]);
 
+  const visibleConversations = useMemo(
+    () => (state.conversations.length > 0 ? state.conversations : state.allConversations),
+    [state.conversations, state.allConversations],
+  );
+
   const filteredConversations = useMemo(() => {
     const q = sessionQuery.trim().toLowerCase();
-    if (!q) return state.conversations;
-    return state.conversations.filter(
+    if (!q) return visibleConversations;
+    return visibleConversations.filter(
       c =>
         (c.title || c.id).toLowerCase().includes(q) ||
         (c.model ?? '').toLowerCase().includes(q) ||
         (c.provider ?? '').toLowerCase().includes(q),
     );
-  }, [state.conversations, sessionQuery]);
+  }, [visibleConversations, sessionQuery]);
 
   const filteredProjects = useMemo(() => {
     const q = sessionQuery.trim().toLowerCase();
@@ -204,7 +218,6 @@ export function Overlays({
     sessionIdx,
     sessionTab === 'conversations' ? filteredConversations.length : filteredProjects.length,
   );
-  const safeAgentIdx = clampIndex(agentIdx, state.profiles.length);
   const safeBgIdx = clampIndex(bgIdx, state.backgroundRuns.length);
   const safeMemIdx = clampIndex(memIdx, combinedMemoryItems.length);
   const safeModelIdx = clampIndex(modelIdx, modelOptions.length);
@@ -223,11 +236,11 @@ export function Overlays({
         }
         return;
       }
-      if (key.ctrl || key.meta) return;
       if (key.escape) {
         actions.setOverlay(null);
         return;
       }
+      if (isModifiedKey(key)) return;
       if (key.upArrow) {
         if (paletteEntries.length > 0) {
           setPaletteIdx(prev => (prev - 1 + paletteEntries.length) % paletteEntries.length);
@@ -272,10 +285,13 @@ export function Overlays({
         }
         return;
       }
+      if (key.escape) {
+        actions.setOverlay(null);
+        return;
+      }
       if (key.ctrl && !key.meta) {
         if (input === 'n') {
-          actions.setOverlay(null);
-          void actions.createConversation();
+          onOpenNewSession();
           return;
         }
         if (input === 'r') {
@@ -284,11 +300,7 @@ export function Overlays({
         }
         return;
       }
-      if (key.meta) return;
-      if (key.escape) {
-        actions.setOverlay(null);
-        return;
-      }
+      if (isModifiedKey(key)) return;
       if (key.tab || key.leftArrow || key.rightArrow) {
         setSessionTab(prev => (prev === 'conversations' ? 'projects' : 'conversations'));
         setSessionIdx(0);
@@ -337,42 +349,15 @@ export function Overlays({
     { isActive: overlay === 'session_picker' },
   );
 
-  // Agent picker input
-  useInput(
-    (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
-      if (key.escape) {
-        actions.setOverlay(null);
-        return;
-      }
-      if (state.profiles.length === 0) return;
-      if (key.upArrow || input === 'k') {
-        setAgentIdx(prev => (prev - 1 + state.profiles.length) % state.profiles.length);
-        return;
-      }
-      if (key.downArrow || input === 'j') {
-        setAgentIdx(prev => (prev + 1) % state.profiles.length);
-        return;
-      }
-      if (key.return) {
-        const profile = state.profiles[safeAgentIdx];
-        if (profile) {
-          actions.setOverlay(null);
-          void actions.selectAgentProfile(profile.id);
-        }
-      }
-    },
-    { isActive: overlay === 'agent_picker' },
-  );
-
   // Background supervisor input
   useInput(
     (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
+      if (event.isPasted || key.isPasted) return;
       if (key.escape) {
         actions.setOverlay(null);
         return;
       }
+      if (isModifiedKey(key)) return;
       if (input === 'r') {
         void actions.refreshDashboard(false);
         return;
@@ -400,8 +385,13 @@ export function Overlays({
   // Quota dashboard input
   useInput(
     (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
-      if (key.escape || input === 'q') {
+      if (event.isPasted || key.isPasted) return;
+      if (key.escape) {
+        actions.setOverlay(null);
+        return;
+      }
+      if (isModifiedKey(key)) return;
+      if (input === 'q') {
         actions.setOverlay(null);
         return;
       }
@@ -421,11 +411,11 @@ export function Overlays({
         }
         return;
       }
-      if (key.ctrl || key.meta) return;
       if (key.escape) {
         actions.setOverlay(null);
         return;
       }
+      if (isModifiedKey(key)) return;
       if (key.tab) {
         setMemFocus(prev => (prev === 'input' ? 'list' : 'input'));
         return;
@@ -478,11 +468,12 @@ export function Overlays({
   // Model picker input
   useInput(
     (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
+      if (event.isPasted || key.isPasted) return;
       if (key.escape) {
         actions.setOverlay(null);
         return;
       }
+      if (isModifiedKey(key)) return;
       if (input === 'r' && targetProfile) {
         void actions.loadProfileModels(targetProfile.id, true);
         return;
@@ -519,11 +510,12 @@ export function Overlays({
   // Node picker input
   useInput(
     (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
+      if (event.isPasted || key.isPasted) return;
       if (key.escape) {
         actions.setOverlay(null);
         return;
       }
+      if (isModifiedKey(key)) return;
       if (input === 'r') {
         void actions.refreshAll();
         return;
@@ -553,8 +545,13 @@ export function Overlays({
   // Help input
   useInput(
     (input, key, event) => {
-      if (event.isPasted || key.isPasted || key.ctrl || key.meta) return;
-      if (key.escape || key.return || input === '?' || input === 'q') {
+      if (event.isPasted || key.isPasted) return;
+      if (key.escape) {
+        actions.setOverlay(null);
+        return;
+      }
+      if (isModifiedKey(key)) return;
+      if (key.return || input === '?' || input === 'q') {
         actions.setOverlay(null);
       }
     },
@@ -562,6 +559,48 @@ export function Overlays({
   );
 
   if (!overlay) return null;
+
+  if (overlay === 'new_session') {
+    return (
+      <NewSessionModal
+        state={state}
+        actions={actions}
+        stagedPrompt={stagedPrompt}
+        columns={columns}
+        rows={rows}
+        isActive={true}
+        onCancel={onCancelNewSession}
+        onSubmitted={onNewSessionSubmitted}
+        onOpenRegisterAgent={onOpenAgentsFromNewSession}
+      />
+    );
+  }
+
+  if (overlay === 'agents_manager') {
+    return (
+      <AgentsManagerOverlay
+        state={state}
+        actions={actions}
+        columns={columns}
+        rows={rows}
+        isActive={true}
+        onClose={onCloseAgentsManager}
+      />
+    );
+  }
+
+  if (overlay === 'project_manager') {
+    return (
+      <ProjectManagerOverlay
+        state={state}
+        actions={actions}
+        columns={columns}
+        rows={rows}
+        isActive={true}
+        onClose={() => actions.setOverlay(null)}
+      />
+    );
+  }
 
   return (
     <Box flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center" paddingX={1}>
@@ -693,57 +732,14 @@ export function Overlays({
               )}
             </ScrollBox>
             <Box flexDirection="row" justifyContent="space-between">
-              <Box onClick={() => { actions.setOverlay(null); void actions.createConversation(); }}>
+              <Box onClick={onOpenNewSession}>
                 <Text color={THEME.cyan}>[+ 新建对话 Ctrl+N]</Text>
               </Box>
-              <Box onClick={() => void actions.registerCwdProject()}>
-                <Text color={THEME.cyan}>[+ 注册当前目录 Ctrl+R]</Text>
+              <Box onClick={() => actions.setOverlay('project_manager')}>
+                <Text color={THEME.cyan}>[项目管理 /projects]</Text>
               </Box>
               <Text dim={true}>Esc 关闭</Text>
             </Box>
-          </Box>
-        ) : null}
-
-        {overlay === 'agent_picker' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.accent}>
-                切换 Agent 内核与档案
-              </Text>
-              <Text dim={true}>↑↓ 选择 · Enter 切换 · Esc 关闭</Text>
-            </Box>
-            <ScrollBox flexDirection="column" height={listHeight}>
-              {state.profiles.length === 0 ? (
-                <Text dim={true}>暂无可用的 Agent 档案。</Text>
-              ) : (
-                state.profiles.map((p, idx) => {
-                  const selected = idx === safeAgentIdx;
-                  const current = p.id === activeProfileId;
-                  return (
-                    <Box
-                      key={p.id}
-                      flexDirection="row"
-                      justifyContent="space-between"
-                      onClick={() => {
-                        actions.setOverlay(null);
-                        void actions.selectAgentProfile(p.id);
-                      }}
-                    >
-                      <Text bold={selected} color={selected ? THEME.accent : current ? THEME.cyan : undefined}>
-                        {selected ? '▸ ' : '  '}
-                        {p.name} ({p.provider}) {current ? '· 当前' : ''}
-                      </Text>
-                      <Text dim={true}>
-                        {fitWidth(
-                          `${p.model ?? 'default'}${p.reasoningEffort ? ` · ${p.reasoningEffort}` : ''}${p.enabled === false ? ' [已停用]' : ''}`,
-                          Math.floor(innerWidth * 0.46),
-                        )}
-                      </Text>
-                    </Box>
-                  );
-                })
-              )}
-            </ScrollBox>
           </Box>
         ) : null}
 
@@ -1048,29 +1044,23 @@ export function Overlays({
               <Text dim={true}>Esc / ? / q 关闭</Text>
             </Box>
             <Box flexDirection="column">
-              <Text bold={true} color={THEME.cyan}>全局操作</Text>
-              <Text>  直接输入回车    首页直接开聊 / 对话页发送或排队插话</Text>
-              <Text>  / 命令菜单      实时过滤执行 /new /resume /model /agent /swarm /nodes 等</Text>
-              <Text>  Shift+Tab       循环切换思考力度（reasoning effort）</Text>
-              <Text>  Ctrl+K          打开命令与会话/项目切换器</Text>
-              <Text>  Ctrl+S          进入 / 退出 Swarm 蜂群面板</Text>
-              <Text>  Ctrl+G / Ctrl+O 打开全局后台任务监管 / 跳转后一键返回</Text>
-              <Text>  Ctrl+D / Ctrl+M 打开额度面板 / 检索记忆与历史</Text>
-              <Text>  Ctrl+C × 2      有草稿先清空，连按两次退出（后台任务继续运行）</Text>
+              <Text bold={true} color={THEME.cyan}>常用指令（TUI 斜杠指令 / CLI 同名子命令）</Text>
+              <Text>  /new (/chat)                新建会话（先选主 Agent、模型与思考力度）</Text>
+              <Text>  /resume (/sessions)         恢复或切换会话（CLI: crossnode sessions|resume）</Text>
+              <Text>  /projects (/project /proj)  管理与注册项目目录（CLI: crossnode projects）</Text>
+              <Text>  /agents (/members)          扫描发现、注册与测试 Agent 成员（CLI: crossnode agents）</Text>
+              <Text>  /model (/effort)            调整当前会话模型与思考力度（Shift+Tab 快切）</Text>
+              <Text>  /swarm (/team) · Ctrl+S     打开 / 退出 Swarm 蜂群面板</Text>
+              <Text>  /nodes (/ssh)               管理本地与 SSH 远程节点（CLI: crossnode nodes）</Text>
+              <Text>  /bg (/ps) · Ctrl+G/O        全局后台任务监管与跳转返回</Text>
+              <Text>  /quota · /memory · /home    额度面板(Ctrl+D) / 记忆搜索(Ctrl+M) / 返回首页</Text>
             </Box>
             <Box flexDirection="column">
-              <Text bold={true} color={THEME.cyan}>对话页快捷键</Text>
-              <Text>  Shift+Enter / Alt+Enter / Ctrl+J  换行</Text>
-              <Text>  Ctrl+P / Ctrl+T                   展开上下文 / 展开工具与 Diff</Text>
-              <Text>  Ctrl+Y / Ctrl+N                   批准 / 拒绝待确认工具审批</Text>
-              <Text>  1-9 / c / Esc                     回答多选/自填问题或取消</Text>
-              <Text>  ↑ (空输入框) / Ctrl+X / Esc×2     编辑末条插话 / 取消插话 / 终止本轮回复</Text>
-            </Box>
-            <Box flexDirection="column">
-              <Text bold={true} color={THEME.cyan}>蜂群面板 (Swarm)</Text>
-              <Text>  1-3 / Tab / Esc  切换 总览·讨论板·盯屏 / 返回对话</Text>
-              <Text>  j/k / Enter      选择成员并进入实时盯屏</Text>
-              <Text>  c / m / x / K / L  发消息 / 切模型 / 取消轮次 / 终止 / 合入</Text>
+              <Text bold={true} color={THEME.cyan}>对话与安全快捷键</Text>
+              <Text>  首页直接输入回车            暂存草稿并弹窗选择主 Agent 后发送（Esc 取消保留原稿）</Text>
+              <Text>  Ctrl+P / Ctrl+T             展开上下文 / 展开工具与 Diff</Text>
+              <Text>  Ctrl+Y / Ctrl+N             批准 / 拒绝待确认工具审批（Esc 关闭任意浮层）</Text>
+              <Text>  ↑(空框) / Esc×2 / Ctrl+C×2  编辑末条插话 / 取消回复 / 退出（后台任务继续运行）</Text>
             </Box>
           </Box>
         ) : null}

@@ -1,9 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState } from '../core/types.js';
 import { BrandArt } from './BrandArt.js';
 import { PromptBox, type SlashCommandItem } from './PromptBox.js';
-import { THEME, clampIndex, fitWidth, formatShortPath } from './theme.js';
+import { THEME, clampIndex, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
 
 export interface LaunchpadViewProps {
   state: TuiState;
@@ -14,14 +14,14 @@ export interface LaunchpadViewProps {
   columns: number;
   rows: number;
   isActive: boolean;
-  onOpenModelPicker: (memberName?: string) => void;
-  onStartFailed?: (submittedText: string) => void;
+  onRequestNewSession: (stagedText?: string) => void;
 }
 
 interface QuickLink {
   id: string;
   label: string;
   highlight?: boolean;
+  warn?: boolean;
   run: () => void;
 }
 
@@ -34,37 +34,22 @@ export function LaunchpadView({
   columns,
   rows,
   isActive,
-  onOpenModelPicker,
-  onStartFailed,
+  onRequestNewSession,
 }: LaunchpadViewProps): React.JSX.Element {
   const [focusZone, setFocusZone] = useState<'input' | 'links'>('input');
   const [linkIdx, setLinkIdx] = useState(0);
-  const submittingRef = useRef(false);
 
-  const activeProfile = useMemo(
-    () =>
-      state.profiles.find(p => p.id === state.selectedProfileId) ??
-      state.profiles[0] ??
-      null,
-    [state.profiles, state.selectedProfileId],
-  );
-  const activeProject = useMemo(
-    () =>
-      state.projects.find(p => p.id === state.activeProjectId) ??
-      state.projects.find(p => state.cwd === p.root || state.cwd.startsWith(p.root + '/')) ??
-      null,
-    [state.projects, state.activeProjectId, state.cwd],
-  );
-  const activeNode = useMemo(
-    () => state.nodes.find(n => n.id === activeProject?.nodeId) ?? state.nodes[0] ?? null,
-    [state.nodes, activeProject],
-  );
-  const latestConv = state.conversations[0] ?? null;
+  const latestConv = useMemo(() => {
+    if (state.conversations.length > 0) return state.conversations[0] ?? null;
+    const matchIds = new Set(state.cwdResolution.matchingProjects.map(p => p.id));
+    if (matchIds.size > 0) {
+      return state.allConversations.find(c => matchIds.has(c.projectId)) ?? null;
+    }
+    return state.allConversations[0] ?? null;
+  }, [state.conversations, state.allConversations, state.cwdResolution.matchingProjects]);
 
-  const modelName = state.selectedModel ?? activeProfile?.model ?? activeProfile?.provider ?? 'default';
-  const effortName = state.selectedReasoningEffort ?? activeProfile?.reasoningEffort ?? 'standard';
-  const nodeName = activeNode?.name ?? '本机';
   const version = state.daemonStatus?.version ?? '0.4.0';
+  const enabledCount = state.profiles.filter(p => p.enabled !== false).length;
 
   const activeSwarmWork = useMemo(
     () => state.swarms.reduce((sum, s) => sum + s.workingCount + s.waitingCount, 0),
@@ -81,13 +66,29 @@ export function LaunchpadView({
       });
     }
     items.push({
+      id: 'new',
+      label: '新建会话 /new',
+      run: () => onRequestNewSession(undefined),
+    });
+    items.push({
       id: 'sessions',
-      label: '会话与项目',
+      label: '会话 /sessions',
       run: () => actions.setOverlay('session_picker'),
     });
     items.push({
+      id: 'projects',
+      label: '项目 /projects',
+      run: () => actions.setOverlay('project_manager'),
+    });
+    items.push({
+      id: 'agents',
+      label: enabledCount === 0 ? '注册成员 /agents' : `成员 /agents (${enabledCount})`,
+      warn: enabledCount === 0,
+      run: () => actions.setOverlay('agents_manager'),
+    });
+    items.push({
       id: 'swarm',
-      label: activeSwarmWork > 0 ? `蜂群 Swarm · ${activeSwarmWork}运行中` : '蜂群 Swarm',
+      label: activeSwarmWork > 0 ? `蜂群 · ${activeSwarmWork}运行中` : '蜂群 /swarm',
       highlight: activeSwarmWork > 0,
       run: () => {
         if (!state.activeSwarmId && state.swarms[0]) {
@@ -98,24 +99,19 @@ export function LaunchpadView({
     });
     items.push({
       id: 'nodes',
-      label: `节点 · ${fitWidth(nodeName, 12)}`,
+      label: '节点 /nodes',
       run: () => actions.setOverlay('node_picker'),
     });
-    items.push({
-      id: 'agent',
-      label: `内核 · ${fitWidth(activeProfile?.name ?? '未配置', 12)}`,
-      run: () => actions.setOverlay('agent_picker'),
-    });
-    items.push({
-      id: 'quota',
-      label: '额度',
-      run: () => {
-        actions.setOverlay('quota_dashboard');
-        void actions.refreshDashboard(false);
-      },
-    });
     return items;
-  }, [latestConv, activeSwarmWork, nodeName, activeProfile, actions, state.activeSwarmId, state.swarms]);
+  }, [
+    latestConv,
+    onRequestNewSession,
+    actions,
+    enabledCount,
+    activeSwarmWork,
+    state.activeSwarmId,
+    state.swarms,
+  ]);
 
   const safeLinkIdx = clampIndex(linkIdx, quickLinks.length);
 
@@ -129,12 +125,12 @@ export function LaunchpadView({
         }
         return;
       }
-      if (key.ctrl || key.meta) return;
-      if (key.shift && key.tab) return;
-      if (key.upArrow || key.escape) {
+      // Esc ALWAYS handled before modifier checks
+      if (key.escape || key.upArrow) {
         setFocusZone('input');
         return;
       }
+      if (isModifiedKey(key)) return;
       if (key.leftArrow) {
         if (quickLinks.length > 0) {
           setLinkIdx(prev => (prev - 1 + quickLinks.length) % quickLinks.length);
@@ -161,25 +157,25 @@ export function LaunchpadView({
   );
 
   const handleSubmitMessage = (trimmed: string) => {
-    if (submittingRef.current || state.isSending) return;
-    const submittedText = draft;
-    submittingRef.current = true;
-    void actions
-      .startChatWithMessage(trimmed)
-      .then(() => {
-        setDraft(prev => (prev === submittedText ? '' : prev));
-      })
-      .catch(() => {
-        onStartFailed?.(submittedText);
-      })
-      .finally(() => {
-        submittingRef.current = false;
-      });
+    if (!trimmed) return;
+    // Preserve draft in staging and open Desktop-consistent Main Agent picker
+    onRequestNewSession(trimmed);
   };
 
   const inputWidth = Math.max(30, Math.min(columns - 6, 76));
   const compactHero = columns < 62 || rows < 24;
-  const bottomProfiles = state.profiles.slice(0, 4);
+  const cwdHintColor =
+    state.cwdResolution.kind === 'exact_single'
+      ? THEME.accent
+      : state.cwdResolution.kind === 'ambiguous'
+        ? THEME.amber
+        : THEME.muted;
+  const cwdHintDot =
+    state.cwdResolution.kind === 'exact_single'
+      ? '● '
+      : state.cwdResolution.kind === 'ambiguous'
+        ? '◐ '
+        : '○ ';
 
   return (
     <Box flexDirection="column" flexGrow={1} width="100%">
@@ -203,24 +199,16 @@ export function LaunchpadView({
             onDownAtBottom={() => setFocusZone('links')}
           />
 
-          <Box flexDirection="row" justifyContent="center" gap={1}>
-            <Box onClick={() => onOpenModelPicker(undefined)}>
-              <Text bold={true} color={THEME.accentSoft}>
-                {modelName}
-              </Text>
-            </Box>
-            <Text dim={true}>·</Text>
-            <Box onClick={() => void actions.cycleReasoningEffort()}>
-              <Text>{effortName}</Text>
-            </Box>
-            <Text dim={true}>·</Text>
-            <Box onClick={() => actions.setOverlay('node_picker')}>
-              <Text>{nodeName}</Text>
-            </Box>
-            <Text dim={true}>· 工作区读写</Text>
-            {state.isSending ? (
-              <Text color={THEME.amber}>· 正在创建会话...</Text>
-            ) : null}
+          <Box
+            flexDirection="row"
+            justifyContent="center"
+            paddingX={2}
+            onClick={() => actions.setOverlay('project_manager')}
+          >
+            <Text color={cwdHintColor}>{cwdHintDot}</Text>
+            <Text dim={state.cwdResolution.kind === 'none'} color={state.cwdResolution.kind === 'none' ? undefined : cwdHintColor}>
+              {fitWidth(state.cwdResolution.reason, Math.max(24, columns - 10))}
+            </Text>
           </Box>
         </Box>
 
@@ -233,11 +221,17 @@ export function LaunchpadView({
         >
           {quickLinks.map((item, idx) => {
             const focused = focusZone === 'links' && idx === safeLinkIdx;
-            const color = focused ? THEME.accent : item.highlight ? THEME.emerald : THEME.muted;
+            const color = focused
+              ? THEME.accent
+              : item.warn
+                ? THEME.amber
+                : item.highlight
+                  ? THEME.emerald
+                  : THEME.muted;
             const text = focused ? `▸ ${item.label}` : item.label;
             return (
               <Box key={item.id} onClick={item.run}>
-                {focused || item.highlight ? (
+                {focused || item.highlight || item.warn ? (
                   <Text bold color={color}>
                     {text}
                   </Text>
@@ -250,13 +244,13 @@ export function LaunchpadView({
         </Box>
 
         <Box flexDirection="row" justifyContent="center" paddingX={2}>
-          <Text color={THEME.amber}>● </Text>
-          <Text bold={true} color={THEME.amber}>
+          <Text color={THEME.accent}>● </Text>
+          <Text bold={true} color={THEME.accent}>
             Tips:{' '}
           </Text>
           <Text dim={true}>
             {fitWidth(
-              '直接输入回车即开聊，输入 / 打开命令菜单，Shift+Tab 切换思考力度，/swarm 管理蜂群。',
+              '直接输入回车将暂存草稿并弹窗选择主 Agent 与模型；输入 / 查看全部命令（支持 /sessions /projects /agents）。',
               Math.max(24, columns - 12),
             )}
           </Text>
@@ -277,17 +271,13 @@ export function LaunchpadView({
         </Text>
         <Box flexDirection="column" alignItems="flex-end">
           <Text dim={true}>crossnode v{version}</Text>
-          {bottomProfiles.map(p => {
-            const selected = activeProfile?.id === p.id;
-            const summary = `${p.name} · ${p.model ?? p.provider}`;
-            return (
-              <Box key={p.id} onClick={() => void actions.selectAgentProfile(p.id)}>
-                <Text color={selected ? THEME.cyan : THEME.muted}>
-                  {selected ? `▸ ${summary}` : `  ${summary}`}
-                </Text>
-              </Box>
-            );
-          })}
+          <Box onClick={() => actions.setOverlay('agents_manager')}>
+            <Text color={enabledCount === 0 ? THEME.amber : THEME.muted}>
+              {enabledCount === 0
+                ? '未注册成员 · /agents 扫描或添加'
+                : `已注册 ${enabledCount} 个成员 · /agents 管理`}
+            </Text>
+          </Box>
         </Box>
       </Box>
     </Box>

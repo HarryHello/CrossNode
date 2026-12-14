@@ -23,6 +23,7 @@ import {
   clampIndex,
   fitWidth,
   formatShortPath,
+  isModifiedKey,
   statusDot,
   statusToneColor,
 } from './theme.js';
@@ -38,6 +39,7 @@ export interface ChatViewProps {
   columns: number;
   rows: number;
   isActive: boolean;
+  onRequestNewSession: (stagedText?: string) => void;
 }
 
 export function ChatView({
@@ -51,6 +53,7 @@ export function ChatView({
   columns,
   rows,
   isActive,
+  onRequestNewSession,
 }: ChatViewProps): React.JSX.Element {
   const scrollRef = useRef<ScrollBoxHandle>(null);
   const [contextExpanded, setContextExpanded] = useState(false);
@@ -248,7 +251,7 @@ export function ChatView({
           });
           return true;
         }
-        if (input && !key.ctrl && !key.meta) {
+        if (input && !isModifiedKey(key) && !key.escape) {
           setQuestionCustomInputs(prev => ({
             ...prev,
             [currentCustomKey]: (prev[currentCustomKey] ?? '') + input,
@@ -268,7 +271,7 @@ export function ChatView({
       }
       if (currentQuestionItem) {
         const optCount = currentQuestionItem.options.length;
-        if (optCount > 0 && !key.ctrl && !key.meta) {
+        if (optCount > 0 && !isModifiedKey(key) && !key.escape) {
           if (input >= '1' && input <= '9') {
             const numIdx = Number(input) - 1;
             const opt = currentQuestionItem.options[numIdx];
@@ -316,7 +319,7 @@ export function ChatView({
             return true;
           }
         }
-        if (input === 'c' && !key.ctrl && !key.meta && customAllowed) {
+        if (input === 'c' && !isModifiedKey(key) && !key.escape && customAllowed) {
           setQuestionCustomMode(true);
           return true;
         }
@@ -387,13 +390,14 @@ export function ChatView({
       return;
     }
 
+    if (!isRunning && !activeConv) {
+      onRequestNewSession(trimmed);
+      return;
+    }
+
     const submittedText = draft;
     submittingRef.current = true;
-    const promise = isRunning
-      ? actions.interject(trimmed, 'auto')
-      : activeConv
-        ? actions.sendMessage(trimmed)
-        : actions.startChatWithMessage(trimmed);
+    const promise = isRunning ? actions.interject(trimmed, 'auto') : actions.sendMessage(trimmed);
     void promise
       .then(() => {
         setDraft(prev => (prev === submittedText ? '' : prev));
@@ -426,22 +430,25 @@ export function ChatView({
             <Box flexDirection="row" gap={3} marginBottom={1}>
               <Box flexDirection="column" alignItems="center">
                 <BrandArt variant="chat-logo" columns={columns} />
-                <Text color={THEME.cyan}>多智能体接力编队！</Text>
+                <Text color={THEME.accentSoft}>多智能体接力编队</Text>
               </Box>
               <Box flexDirection="column">
-                <Text color={THEME.accentSoft}>◆ CrossNode v{version}</Text>
+                <Text color={THEME.accent}>◆ CrossNode v{version}</Text>
                 <BrandArt variant="chat-wordmark" columns={columns} />
                 <Text dim={true}>
+                  {activeProfile ? `${activeProfile.name} · ` : ''}
                   {modelName} · {effortName} effort
                 </Text>
                 <Text dim={true}>{formatShortPath(activeProject?.root ?? state.cwd)}</Text>
-                <Text dim={true}>提示: / 命令菜单 · Ctrl+S 蜂群 · Ctrl+K 切换会话</Text>
+                <Text dim={true}>
+                  提示: / 命令 (/new · /agents · /projects) · Shift+Tab 思考强度 · Ctrl+S 蜂群
+                </Text>
               </Box>
             </Box>
           ) : (
             <Box flexDirection="column" marginBottom={1}>
               <Text bold={true} color={THEME.accent}>
-                ◆ CrossNode v{version} · {modelName} ({effortName})
+                ◆ CrossNode v{version} · {activeProfile?.name ?? 'Agent'} · {modelName} ({effortName})
               </Text>
               <Text dim={true}>{formatShortPath(activeProject?.root ?? state.cwd)}</Text>
             </Box>
@@ -451,7 +458,7 @@ export function ChatView({
           <Box flexDirection="column" onClick={() => setContextExpanded(prev => !prev)}>
             <Text dim={true}>
               {fitWidth(
-                `${contextExpanded ? '▾ (Ctrl+P 收起)' : '▸ (Ctrl+P 展开)'} 项目 ${activeProject?.name ?? '未绑定'} · 节点 ${nodeName} · Agent ${activeProfile?.name ?? '默认'} · Swarm ${swarmStats ? `${swarmStats.working}运行/${swarmStats.total}成员` : '无'}`,
+                `${contextExpanded ? '▾ (Ctrl+P 收起)' : '▸ (Ctrl+P 展开)'} 项目 ${activeProject?.name ?? '未绑定'} · 节点 ${nodeName} · 主 Agent ${activeProfile?.name ?? '未选择'} · Swarm ${swarmStats ? `${swarmStats.working}运行/${swarmStats.total}成员` : '无'}`,
                 contentWidth,
               )}
             </Text>
@@ -461,7 +468,7 @@ export function ChatView({
                   路径：{formatShortPath(activeProject?.root ?? state.cwd)} · 会话：{activeConv?.title || '未命名'}
                 </Text>
                 <Text dim={true}>
-                  内核：{activeProfile?.provider ?? '—'} · 模型：{modelName} ({effortName}) · 节点状态：{activeNode?.status ?? 'connected'}
+                  主 Agent：{activeProfile?.name ?? '—'} ({activeProfile?.provider ?? '—'}) · 模型：{modelName} ({effortName}) · 节点：{activeNode?.status ?? 'connected'}
                 </Text>
                 <Text dim={true}>
                   蜂群：{swarmStats ? `${swarmStats.title} (${swarmStats.working} 运行 · ${swarmStats.waiting} 等待 · ${swarmStats.failed} 失败)` : '当前无活跃 Swarm'} · 后台任务：{state.backgroundRuns.length}
@@ -702,7 +709,7 @@ export function ChatView({
         <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
           <Text dim={true}>
             {fitWidth(
-              `${modelName} · ${effortName} · ${formatShortPath(activeProject?.root ?? state.cwd)}`,
+              `${activeProfile ? `${activeProfile.name} · ` : ''}${modelName} · ${effortName} · ${formatShortPath(activeProject?.root ?? state.cwd)}`,
               Math.max(16, Math.floor(columns * 0.55)),
             )}
           </Text>

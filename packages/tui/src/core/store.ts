@@ -12,6 +12,12 @@ import type {
   TuiActions,
   TuiState,
   TuiStore,
+  TuiProject,
+  TuiCwdResolution,
+  TuiAgentProfile,
+  TuiDiscoveredAgent,
+  TuiCreateConversationOptions,
+  TuiRegisterAgentInput,
   TuiConversation,
   TuiSwarmSummary,
   TuiBackgroundRun,
@@ -419,6 +425,63 @@ const emptyChat = {
   ...inspector,
 };
 
+export function resolveCwdProjects(cwd: string, projects: TuiProject[]): TuiCwdResolution {
+  const normalizedCwd = path.resolve(cwd);
+  const folderProjects = projects.filter((p) => !p.noFolder);
+  const matchingProjects = folderProjects
+    .filter((p) => {
+      const rel = path.relative(path.resolve(p.root), normalizedCwd);
+      return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+    })
+    .sort((a, b) => {
+      const aExact = path.relative(path.resolve(a.root), normalizedCwd) === '' ? 1 : 0;
+      const bExact = path.relative(path.resolve(b.root), normalizedCwd) === '' ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      return b.root.length - a.root.length;
+    });
+
+  if (matchingProjects.length === 0) {
+    const dirName = path.basename(normalizedCwd) || normalizedCwd;
+    return {
+      kind: 'none',
+      exactProject: null,
+      matchingProjects: [],
+      reason: `未关联项目 · 直接对话将以当前目录「${dirName}」新建项目`,
+    };
+  }
+
+  const exactMatches = matchingProjects.filter(
+    (p) => path.relative(path.resolve(p.root), normalizedCwd) === '',
+  );
+  const single = matchingProjects[0]!;
+  if (
+    matchingProjects.length === 1 &&
+    exactMatches.length === 1 &&
+    (single.activeWorktreeCount ?? 0) === 0
+  ) {
+    return {
+      kind: 'exact_single',
+      exactProject: single,
+      matchingProjects,
+      reason: `当前目录已匹配项目「${single.name}」· 直接对话将在此项目下新建会话`,
+    };
+  }
+
+  const reason =
+    matchingProjects.length > 1
+      ? `当前目录归属 ${matchingProjects.length} 个项目 · 发送时将交互提醒选择项目`
+      : (single.activeWorktreeCount ?? 0) > 0
+        ? `项目「${single.name}」包含多个工作区目录 · 发送时将交互提醒确认项目`
+        : `当前目录位于项目「${single.name}」子目录 · 发送时将交互提醒选择项目或新建`;
+
+  return {
+    kind: 'ambiguous',
+    exactProject: exactMatches[0] ?? null,
+    matchingProjects,
+    reason,
+  };
+}
+
 export function createTuiStore(options: Options = {}): TuiStore {
   const cwd = path.resolve(options.project ?? options.cwd ?? process.cwd());
   let state: TuiState = {
@@ -432,13 +495,17 @@ export function createTuiStore(options: Options = {}): TuiStore {
     toast: null,
     previousLocation: null,
     projects: [],
+    cwdResolution: resolveCwdProjects(cwd, []),
     activeProjectId: null,
     conversations: [],
+    allConversations: [],
     ...emptyChat,
     isSending: false,
     pendingQuestions: [],
     pendingApprovals: [],
     profiles: [],
+    discoveredAgents: [],
+    discoveringAgents: false,
     selectedProfileId: null,
     selectedModel: null,
     selectedReasoningEffort: null,
@@ -642,8 +709,9 @@ export function createTuiStore(options: Options = {}): TuiStore {
         !v.conversationId ||
         v.conversationId === state.activeConversationId);
     patch({
-      conversations: activity.conversations.filter((c) => c.projectId === id),
-      swarms: activity.swarms.filter((s) => s.projectId === id),
+      conversations: id ? activity.conversations.filter((c) => c.projectId === id) : [],
+      allConversations: activity.conversations,
+      swarms: id ? activity.swarms.filter((s) => s.projectId === id) : activity.swarms,
       pendingQuestions: activity.questions.filter(visible),
       pendingApprovals: activity.approvals.filter(visible),
     });
@@ -654,14 +722,19 @@ export function createTuiStore(options: Options = {}): TuiStore {
     const next = await loadActivity(client);
     if (request !== generation || lifetime.signal.aborted) return;
     activity = next;
+    const mappedProjects: TuiProject[] = next.projects.map((p) => ({
+      id: p.id,
+      root: p.root,
+      name: p.name,
+      nodeId: p.node_id,
+      noFolder: p.no_folder,
+      open: p.open,
+      activeWorktreeCount: p.active_worktree_count,
+    }));
     patch({
       backgroundRuns: next.backgroundRuns,
-      projects: next.projects.map((p) => ({
-        id: p.id,
-        root: p.root,
-        name: p.name,
-        nodeId: p.node_id,
-      })),
+      projects: mappedProjects,
+      cwdResolution: resolveCwdProjects(cwd, mappedProjects),
     });
     showProject();
     syncStreams();
@@ -777,14 +850,8 @@ export function createTuiStore(options: Options = {}): TuiStore {
     });
   }
   function cwdProject() {
-    return state.projects
-      .filter((p) => {
-        const relative = path.relative(p.root, cwd);
-        return (
-          !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)
-        );
-      })
-      .sort((a, b) => b.root.length - a.root.length)[0];
+    const res = resolveCwdProjects(cwd, state.projects);
+    return res.kind === 'exact_single' ? res.exactProject : undefined;
   }
 
   function initializeSelection() {
@@ -805,14 +872,19 @@ export function createTuiStore(options: Options = {}): TuiStore {
     });
   }
 
-  async function createChat(profileId = state.selectedProfileId) {
+  async function createChat(
+    profileId = state.selectedProfileId,
+    overrides?: { projectId?: string; model?: string; reasoningEffort?: string },
+  ) {
     const profile = profileId ? state.profiles.find((p) => p.id === profileId) : state.profiles[0];
-    if (!profile) throw new Error('请先配置 Agent');
+    if (!profile) throw new Error('请先注册 Agent 成员（输入 /agents）');
     const selected = profile.id === state.selectedProfileId;
-    const model = selected ? state.selectedModel : profile.model;
-    const effort = selected ? state.selectedReasoningEffort : profile.reasoningEffort;
+    const model = overrides?.model ?? (selected ? state.selectedModel : profile.model);
+    const effort =
+      overrides?.reasoningEffort ??
+      (selected ? state.selectedReasoningEffort : profile.reasoningEffort);
     return client.call('conversations.create', {
-      project_id: project(),
+      project_id: overrides?.projectId ?? project(),
       id: 'chat-' + randomUUID(),
       agent_profile_id: profile.id,
       expected_profile_revision: profile.revision,
@@ -886,6 +958,8 @@ export function createTuiStore(options: Options = {}): TuiStore {
               name: p.name,
               revision: p.revision,
               provider: p.provider,
+              nodeId: p.node_id,
+              executable: p.executable,
               model: p.model,
               reasoningEffort: p.reasoning_effort,
               enabled: !p.archived_at,
@@ -899,13 +973,31 @@ export function createTuiStore(options: Options = {}): TuiStore {
       await navigate(id, undefined, opts?.openLatestConversation);
     },
     async registerCwdProject() {
+      await actions.registerProject(cwd);
+    },
+    async registerProject(rootPath, name) {
+      const resolved = path.resolve(rootPath);
       const registered = await client.call('projects.register', {
         id: 'project-' + randomUUID(),
-        name: path.basename(cwd) || cwd,
-        root: cwd,
+        name: (name?.trim() || path.basename(resolved) || resolved).slice(0, 100),
+        root: resolved,
       });
-      // A previously removed folder can be restored under its original project id.
+      await refresh();
       await navigate(registered.id);
+      return registered.id;
+    },
+    async ensureNoFolderProject() {
+      const scratch = await client.call('projects.ensure_scratch', {});
+      await refresh();
+      await navigate(scratch.id);
+      return scratch.id;
+    },
+    async removeProject(projectId) {
+      await client.call('projects.remove', { project_id: projectId });
+      if (state.activeProjectId === projectId) {
+        patch({ ...emptyChat, activeProjectId: null, view: 'launchpad' });
+      }
+      await refresh();
     },
     async selectConversation(id, opts) {
       const projectId =
@@ -914,31 +1006,51 @@ export function createTuiStore(options: Options = {}): TuiStore {
       if (opts?.rememberReturn) remember();
       await navigate(projectId, id, false, opts?.targetView);
     },
-    async createConversation(opts) {
-      const created = await createChat(opts?.profileId);
-      if (opts?.title)
-        await client.call('conversations.update', {
-          conversation_id: created.id,
-          expected_revision: created.revision,
-          title: opts.title,
-        });
-      await refresh();
-      await actions.selectConversation(created.id);
-    },
-    async startChatWithMessage(text) {
+    async createConversation(opts?: TuiCreateConversationOptions) {
       await startup;
-      if (!text.trim() || lifetime.signal.aborted) return;
-      if (!state.profiles.length) throw new Error('请先配置 Agent');
-      patch({ isSending: true });
+      if (lifetime.signal.aborted) return;
+      patch({ isSending: Boolean(opts?.initialText?.trim()) });
       try {
-        if (!state.activeProjectId) {
-          const match = cwdProject();
-          if (match) await navigate(match.id);
-          else await actions.registerCwdProject();
+        let targetProjectId = opts?.projectId;
+        if (!targetProjectId) {
+          if (opts?.useNoFolder) {
+            targetProjectId = await actions.ensureNoFolderProject();
+          } else if (opts?.createCwdProject) {
+            targetProjectId = await actions.registerProject(cwd);
+          } else if (state.activeProjectId) {
+            targetProjectId = state.activeProjectId;
+          } else {
+            const exact = cwdProject();
+            targetProjectId = exact ? exact.id : await actions.registerProject(cwd);
+          }
         }
-        const chat = conversation(await createChat());
+        const targetObj = activity?.projects.find((p) => p.id === targetProjectId);
+        if (!targetObj?.open) {
+          await client.call('projects.open', { project_id: targetProjectId });
+        }
+        const created = await createChat(opts?.profileId, {
+          projectId: targetProjectId,
+          model: opts?.model,
+          reasoningEffort: opts?.reasoningEffort,
+        });
+        if (opts?.title) {
+          await client.call('conversations.update', {
+            conversation_id: created.id,
+            expected_revision: created.revision,
+            title: opts.title,
+          });
+        }
+        const chat = conversation(created);
+        if (opts?.profileId) {
+          patch({
+            selectedProfileId: opts.profileId,
+            ...(opts.model ? { selectedModel: opts.model } : {}),
+            ...(opts.reasoningEffort ? { selectedReasoningEffort: opts.reasoningEffort } : {}),
+          });
+        }
         patch({
           ...emptyChat,
+          activeProjectId: targetProjectId,
           view: 'chat',
           overlay: null,
           activeConversationId: chat.id,
@@ -947,10 +1059,23 @@ export function createTuiStore(options: Options = {}): TuiStore {
           pendingApprovals: [],
         });
         syncStreams();
-        await sendTurn(text);
+        if (opts?.initialText?.trim()) {
+          await sendTurn(opts.initialText.trim());
+        } else {
+          await refresh();
+          await loadChat(chat.id);
+        }
       } finally {
         patch({ isSending: false });
       }
+    },
+    async startChatWithMessage(text) {
+      await actions.createConversation({
+        initialText: text,
+        profileId: state.selectedProfileId ?? undefined,
+        model: state.selectedModel ?? undefined,
+        reasoningEffort: state.selectedReasoningEffort ?? undefined,
+      });
     },
     async selectAgentProfile(profileId) {
       const profile = state.profiles.find((p) => p.id === profileId);
@@ -960,7 +1085,77 @@ export function createTuiStore(options: Options = {}): TuiStore {
         selectedModel: profile.model ?? null,
         selectedReasoningEffort: profile.reasoningEffort ?? null,
       });
-      void actions.loadProfileModels(profileId).catch(() => {});
+      await actions.loadProfileModels(profileId).catch(() => {});
+    },
+    async discoverAgents(nodeId = 'local') {
+      patch({ discoveringAgents: true });
+      try {
+        const report = await client.call('agent_profiles.discover', { node_id: nodeId });
+        const list: TuiDiscoveredAgent[] = report.candidates.map((c) => ({
+          candidateId: c.candidate_id,
+          name: c.name,
+          provider: c.provider,
+          nodeId: c.node_id,
+          executable: c.executable,
+          executableArgs: c.executable_args,
+          version: c.version,
+          supported: c.supported,
+          adoptable: c.adoptable,
+          requiresConfiguration: c.requires_configuration,
+          profileDraft: c.profile_draft,
+        }));
+        patch({ discoveredAgents: list });
+      } finally {
+        patch({ discoveringAgents: false });
+      }
+    },
+    async registerAgentProfile(input: TuiRegisterAgentInput): Promise<TuiAgentProfile> {
+      const created = await client.call('agent_profiles.create', {
+        id: 'agent-' + randomUUID().slice(0, 8),
+        name: input.name.trim(),
+        node_id: input.nodeId?.trim() || 'local',
+        provider: input.provider,
+        ...(input.executable?.trim() ? { executable: input.executable.trim() } : {}),
+        executable_args: input.executableArgs ?? [],
+        ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        ...(input.reasoningEffort?.trim()
+          ? { reasoning_effort: input.reasoningEffort.trim() }
+          : {}),
+        web_search: 'disabled',
+        environment_keys: [],
+      });
+      await actions.refreshAll();
+      const mapped: TuiAgentProfile = {
+        id: created.id,
+        name: created.name,
+        provider: created.provider,
+        nodeId: created.node_id,
+        executable: created.executable,
+        model: created.model,
+        reasoningEffort: created.reasoning_effort,
+        revision: created.revision,
+        enabled: !created.archived_at,
+      };
+      return mapped;
+    },
+    async deleteAgentProfile(profileId) {
+      const found = profiles.find((p) => p.id === profileId);
+      if (!found) throw new Error('Agent 不存在');
+      await client.call('agent_profiles.delete', {
+        id: found.id,
+        expected_revision: found.revision,
+      });
+      await actions.refreshAll();
+    },
+    async probeAgentProfile(profileId) {
+      const report = await client.call('agent_profiles.probe', { id: profileId });
+      const rec = object(report);
+      const ok = rec.ready === true || rec.ok === true || rec.available === true;
+      const ver = typeof rec.cli_version === 'string' ? rec.cli_version : typeof rec.version === 'string' ? rec.version : '';
+      const msg = typeof rec.message === 'string' ? rec.message : typeof rec.reason === 'string' ? rec.reason : '';
+      const summary = [ok ? '可用' : '需检查', ver, msg].filter(Boolean).join(' · ');
+      actions.showToast(`成员检测: ${summary || '已完成'}`, ok ? 'success' : 'warn');
+      return summary;
     },
     async cycleReasoningEffort() {
       const chat = state.view === 'chat' && state.activeConversationId ? active() : null;
