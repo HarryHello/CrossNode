@@ -5,12 +5,13 @@ import {
   Box,
   Text,
   stringWidth,
+  wrapAnsi,
   useInput,
   type Color,
   type InputEvent,
   type Key,
 } from '../ui-engine.js';
-import { THEME, clampIndex, fitWidth, isModifiedKey } from './theme.js';
+import { THEME, visibleRows, clampIndex, fitWidth, isModifiedKey } from './theme.js';
 
 export interface SlashCommandItem {
   cmd: string;
@@ -25,8 +26,8 @@ export interface PromptBoxProps {
   onSubmit: (trimmedText: string) => void;
   commands: ReadonlyArray<SlashCommandItem>;
   popupPosition: 'above' | 'below';
-  width?: number | string;
-  maxWidthColumns?: number;
+  width: number;
+  maxRows: number;
   placeholder?: string;
   borderColor?: Color;
   isActive: boolean;
@@ -145,8 +146,8 @@ export function PromptBox({
   onSubmit,
   commands,
   popupPosition,
-  width = '100%',
-  maxWidthColumns = 76,
+  width,
+  maxRows,
   placeholder = '说点什么，或输入 / 看命令...',
   borderColor = THEME.border,
   isActive,
@@ -177,11 +178,27 @@ export function PromptBox({
           fuzzyMatch(slashQuery, item.cmd.slice(1)) ||
           (item.aliases?.some(alias => fuzzyMatch(slashQuery, alias.slice(1))) ?? false) ||
           fuzzyMatch(slashQuery, item.desc),
-      )
-      .slice(0, 9);
+      );
   }, [slashQuery, commands]);
 
-  const showPopup = matchedCommands.length > 0;
+  // Reserve two border rows. Keep the caret visible across soft wraps and explicit newlines.
+  const innerWidth = Math.max(1, width - 4);
+  const display = useMemo(() => {
+    if (!value) return [renderInputDisplay('', 0, isActive, fitWidth(placeholder, Math.max(1, innerWidth - 3)))];
+    const options = { hard: true, wordWrap: false, trim: false };
+    const wrapped = (text: string) =>
+      wrapAnsi(renderInputDisplay(text, safeCursor, isActive, placeholder), innerWidth, options).split('\n');
+    const lines = wrapped(value);
+    const limit = Math.max(1, Math.min(5, maxRows - 2));
+    if (lines.length <= limit) return lines;
+    const next = String.fromCodePoint(value.codePointAt(safeCursor) ?? 10);
+    const caret = safeCursor === value.length ? lines.length - 1 :
+      wrapped(value.slice(0, safeCursor + (next === '\n' ? 0 : next.length))).length - 1;
+    const start = Math.max(0, caret - limit + 1);
+    return lines.slice(start, start + limit);
+  }, [value, safeCursor, isActive, placeholder, innerWidth, maxRows]);
+  const popupRows = Math.min(9, maxRows - 4 - display.length);
+  const showPopup = matchedCommands.length > 0 && popupRows > 0;
   const safeCmdIdx = clampIndex(cmdIdx, matchedCommands.length);
 
   const runSlashCommand = (item: SlashCommandItem, argsText?: string) => {
@@ -393,11 +410,11 @@ export function PromptBox({
       paddingX={1}
       flexDirection="column"
     >
-      {matchedCommands.map((item, idx) => {
+      {visibleRows(matchedCommands, safeCmdIdx, popupRows).map(({ item, idx }) => {
         const selected = idx === safeCmdIdx;
         const aliasTag =
           item.aliases && item.aliases.length > 0 ? ` (${item.aliases.slice(0, 2).join(', ')})` : '';
-        const popupInner = Math.max(20, maxWidthColumns - 4);
+        const popupInner = innerWidth;
         const cmdW = stringWidth(`${selected ? '▸ ' : '  '}${item.cmd}${aliasTag}`);
         const descMax = Math.max(8, popupInner - cmdW - 2);
         return (
@@ -424,10 +441,8 @@ export function PromptBox({
     </Box>
   ) : null;
 
-  const display = renderInputDisplay(value, safeCursor, isActive, placeholder);
-
   return (
-    <Box flexDirection="column" width={width}>
+    <Box flexDirection="column" flexShrink={0} width={width}>
       {popupPosition === 'above' ? popupNode : null}
       <Box
         borderStyle="round"
@@ -435,7 +450,7 @@ export function PromptBox({
         paddingX={1}
         flexDirection="column"
       >
-        <Ansi>{display}</Ansi>
+        <Ansi>{display.join('\n')}</Ansi>
       </Box>
       {popupPosition === 'below' ? popupNode : null}
     </Box>

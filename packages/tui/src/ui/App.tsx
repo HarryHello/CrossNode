@@ -387,6 +387,7 @@ export function App({
           ? THEME.emerald
           : THEME.cyan;
 
+  const viewRows = Math.max(1, rows - (state.connectionError || state.toast ? 1 : 0));
   const overlayActive = state.overlay !== null;
 
   return (
@@ -398,7 +399,7 @@ export function App({
             actions={store.actions}
             commands={commands}
             columns={columns}
-            rows={rows}
+            rows={viewRows}
             modelPickerTargetMember={modelPickerTargetMember}
             stagedPrompt={stagedPrompt}
             onCancelNewSession={handleCancelNewSession}
@@ -415,7 +416,7 @@ export function App({
             draft={homeDraft}
             setDraft={setHomeDraft}
             columns={columns}
-            rows={rows}
+            rows={viewRows}
             isActive={!overlayActive}
             onRequestNewSession={handleRequestNewSession}
           />
@@ -429,7 +430,7 @@ export function App({
             editingInterjectionId={activeEditingInterjectionId}
             setEditingInterjectionId={setActiveEditingInterjectionId}
             columns={columns}
-            rows={rows}
+            rows={viewRows}
             isActive={!overlayActive}
             onRequestNewSession={handleRequestNewSession}
           />
@@ -438,7 +439,7 @@ export function App({
             state={state}
             actions={store.actions}
             columns={columns}
-            rows={rows}
+            rows={viewRows}
             isActive={!overlayActive}
             onOpenModelPicker={handleOpenModelPicker}
             onExitSwarm={exitSwarmToPrevious}
@@ -446,15 +447,15 @@ export function App({
         )}
 
         {state.connectionError ? (
-          <Box paddingX={2}>
+          <Box flexShrink={0} height={1} paddingX={2}>
             <Text bold={true} color={THEME.coral}>
-              ✕ {fitWidth(state.connectionError, Math.max(20, columns - 6))}
+              ✕ {fitWidth(state.connectionError, Math.max(1, columns - 6))}
             </Text>
           </Box>
         ) : state.toast ? (
-          <Box paddingX={2} justifyContent="center">
+          <Box flexShrink={0} height={1} paddingX={2} justifyContent="center">
             <Text color={toastColor}>
-              {fitWidth(`● ${state.toast.text}`, Math.max(20, columns - 6))}
+              {fitWidth(`● ${state.toast.text}`, Math.max(1, columns - 6))}
             </Text>
           </Box>
         ) : null}

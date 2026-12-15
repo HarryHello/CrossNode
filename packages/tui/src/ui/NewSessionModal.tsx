@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiProject, TuiState } from '../core/types.js';
-import { THEME, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
+import { THEME, visibleRows, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
 
 type ProjectChoice =
   | { kind: 'project'; project: TuiProject; label: string; detail: string }
@@ -306,9 +306,9 @@ export function NewSessionModal({
     { isActive },
   );
 
-  const boxWidth = Math.max(46, Math.min(columns - 6, 84));
-  const innerWidth = boxWidth - 4;
-  const maxListRows = Math.max(5, Math.min(10, rows - 14));
+  const boxWidth = Math.max(1, Math.min(columns - 6, 84));
+  const innerWidth = Math.max(1, boxWidth - 4);
+  const maxListRows = Math.max(1, Math.min(10, rows - 14));
   const safeProjIdx = clampIndex(projectChoiceIdx, projectChoices.length);
   const projectSummary = chosenProject
     ? `${chosenProject.label} (${chosenProject.detail})`
@@ -374,7 +374,7 @@ export function NewSessionModal({
           <Box flexDirection="column" marginTop={1}>
             <Text dim={true}>{fitWidth(state.cwdResolution.reason, innerWidth)}</Text>
             <Box flexDirection="column" marginTop={1}>
-              {projectChoices.slice(0, maxListRows).map((choice, idx) => {
+              {visibleRows(projectChoices, safeProjIdx, maxListRows).map(({ item: choice, idx }) => {
                 const selected = idx === safeProjIdx;
                 return (
                   <Box
@@ -419,7 +419,7 @@ export function NewSessionModal({
                   尚未注册任何 Agent 成员，请回车进入 /agents 扫描或手动注册。
                 </Text>
               ) : null}
-              {enabledProfiles.slice(0, maxListRows).map((profile, idx) => {
+              {visibleRows(enabledProfiles, safeAgentIdx, maxListRows).map(({ item: profile, idx }) => {
                 const selected = idx === safeAgentIdx;
                 return (
                   <Box

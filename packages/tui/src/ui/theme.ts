@@ -182,3 +182,9 @@ export function progressBar(pct: number | null | undefined, width = 14): string 
   const filled = Math.round((clamped / 100) * safeWidth);
   return '█'.repeat(filled) + '░'.repeat(safeWidth - filled);
 }
+
+/** Preserve absolute indexes for keyboard selection and click handlers. */
+export function visibleRows<T>(items: readonly T[], selected: number, limit: number) {
+  const start = Math.max(0, selected - limit + 1);
+  return items.slice(start, start + limit).map((item, i) => ({ item, idx: start + i }));
+}

@@ -162,8 +162,10 @@ export function LaunchpadView({
     onRequestNewSession(trimmed);
   };
 
-  const inputWidth = Math.max(30, Math.min(columns - 6, 76));
-  const compactHero = columns < 62 || rows < 24;
+  const inputWidth = Math.max(1, Math.min(columns - 6, 76));
+  const compactHero = columns < 62 || rows < 28 || (draft.length > 0 && rows < 36);
+  const showTips = rows >= 22;
+  const promptRows = rows - (compactHero ? 1 : 12) - (showTips ? 4 : 0) - 6;
   const cwdHintColor =
     state.cwdResolution.kind === 'exact_single'
       ? THEME.accent
@@ -178,10 +180,10 @@ export function LaunchpadView({
         : '○ ';
 
   return (
-    <Box flexDirection="column" flexGrow={1} width={columns}>
+    <Box flexDirection="column" flexGrow={1} flexBasis={0} width={columns}>
       <Box flexGrow={1} />
 
-      <Box flexDirection="column" alignItems="center" gap={1}>
+      <Box flexDirection="column" alignItems="center" gap={rows < 22 ? 0 : 1}>
         <BrandArt variant={compactHero ? 'compact' : 'hero'} columns={columns} />
 
         <Box flexDirection="column" alignItems="center">
@@ -192,7 +194,7 @@ export function LaunchpadView({
             commands={commands}
             popupPosition="below"
             width={inputWidth}
-            maxWidthColumns={inputWidth}
+            maxRows={Math.max(3, promptRows)}
             placeholder="说点什么，或输入 / 看命令..."
             borderColor={THEME.border}
             isActive={isActive && focusZone === 'input'}
@@ -216,7 +218,7 @@ export function LaunchpadView({
           flexDirection="row"
           justifyContent="center"
           flexWrap="wrap"
-          gap={2}
+          columnGap={2}
           paddingX={2}
         >
           {quickLinks.map((item, idx) => {
@@ -243,7 +245,7 @@ export function LaunchpadView({
           })}
         </Box>
 
-        <Box flexDirection="row" justifyContent="center" paddingX={2}>
+        {showTips && <Box flexDirection="row" justifyContent="center" paddingX={2}>
           <Text color={THEME.accent}>● </Text>
           <Text bold={true} color={THEME.accent}>
             Tips:{' '}
@@ -254,7 +256,7 @@ export function LaunchpadView({
               Math.max(24, columns - 12),
             )}
           </Text>
-        </Box>
+        </Box>}
       </Box>
 
       <Box flexGrow={1} />

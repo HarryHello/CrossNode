@@ -21,6 +21,7 @@ import { renderDiffAnsi, renderMarkdownAnsi } from './markdown.js';
 import {
   THEME,
   clampIndex,
+  visibleRows,
   fitHeaderPair,
   fitWidth,
   formatShortPath,
@@ -416,11 +417,19 @@ export function ChatView({
         ? '连接异常'
         : null;
 
+  const showExtras = rows >= 16 && !activeQuestion;
+  const stripRows = (showExtras && swarmStats ? 1 : 0) +
+    (showExtras && state.interjections.length ? 1 + Math.min(2, state.interjections.length) : 0) +
+    (activeApproval ? 3 : 0);
+  const optionRows = Math.max(1, rows - stripRows - 11);
+  const promptRows = activeQuestion ? 3 : Math.max(3, rows - stripRows - 3);
+
   return (
-    <Box flexDirection="column" flexGrow={1} width={columns}>
+    <Box flexDirection="column" flexGrow={1} flexBasis={0} width={columns}>
       <ScrollBox
         ref={scrollRef}
         stickyScroll={true}
+        flexBasis={0}
         flexGrow={1}
         flexDirection="column"
         paddingX={1}
@@ -559,7 +568,7 @@ export function ChatView({
       </ScrollBox>
 
       {/* On-demand Swarm pulse strip */}
-      {(activeConv?.hasSwarm || swarmStats) && swarmStats ? (() => {
+      {showExtras && swarmStats ? (() => {
         const pulsePair = fitHeaderPair(
           `🐝 Swarm「${swarmStats.title}」· ${swarmStats.working} 运行中 · ${swarmStats.waiting} 等待${swarmStats.failed > 0 ? ` · ${swarmStats.failed} 失败` : ''}`,
           '[Ctrl+S 打开蜂群]',
@@ -567,6 +576,7 @@ export function ChatView({
         );
         return (
           <Box
+            flexShrink={0}
             paddingX={1}
             flexDirection="row"
             justifyContent="space-between"
@@ -592,6 +602,7 @@ export function ChatView({
         );
         return (
           <Box
+            flexShrink={0}
             borderStyle="round"
             borderColor={THEME.amber}
             marginX={1}
@@ -623,6 +634,7 @@ export function ChatView({
         );
         return (
           <Box
+            flexShrink={0}
             borderStyle="round"
             borderColor={THEME.amber}
             marginX={1}
@@ -638,12 +650,12 @@ export function ChatView({
               </Text>
             </Box>
           {currentQuestionItem ? (
-            <Text bold={true}>{fitWidth(currentQuestionItem.question, contentWidth)}</Text>
+            <Text bold={true}>{fitWidth(currentQuestionItem.question, contentWidth - 2)}</Text>
           ) : activeQuestion.prompt ? (
-            <Text bold={true}>{fitWidth(activeQuestion.prompt, contentWidth)}</Text>
+            <Text bold={true}>{fitWidth(activeQuestion.prompt, contentWidth - 2)}</Text>
           ) : null}
           {effectiveCustomMode ? (
-            <Text color={THEME.cyan}>
+            <Text color={THEME.cyan} wrap="truncate-start">
               {currentQuestionItem?.secret ? '密钥输入: ' : '回复: '}
               {currentQuestionItem?.secret
                 ? '*'.repeat(Array.from(currentCustomDraft).length)
@@ -652,13 +664,14 @@ export function ChatView({
             </Text>
           ) : currentQuestionItem ? (
             <>
-              {currentQuestionItem.options.map((opt, idx) => {
+              {visibleRows(currentQuestionItem.options, clampIndex(questionOptionIdx, currentQuestionItem.options.length), optionRows).map(({ item: opt, idx }) => {
                 const picked = (questionSelections[currentQuestionItem.id] ?? []).includes(opt.label);
                 const highlighted =
                   idx === clampIndex(questionOptionIdx, currentQuestionItem.options.length);
                 return (
-                  <Box key={opt.label} flexDirection="row" gap={1}>
+                  <Box key={opt.label} height={1} flexDirection="row" gap={1}>
                     <Text
+                      wrap="truncate-end"
                       bold={highlighted}
                       color={highlighted ? THEME.accent : picked ? THEME.emerald : undefined}
                     >
@@ -666,7 +679,7 @@ export function ChatView({
                       {opt.label}
                     </Text>
                     {opt.description ? (
-                      <Text dim={true}>
+                      <Text dim={true} wrap="truncate-end">
                         — {fitWidth(opt.description, Math.max(10, contentWidth - 28))}
                       </Text>
                     ) : null}
@@ -688,14 +701,14 @@ export function ChatView({
       })() : null}
 
       {/* On-demand Interjection Queue strip */}
-      {state.interjections.length > 0 ? (() => {
+      {showExtras && state.interjections.length > 0 ? (() => {
         const ijHdr = fitHeaderPair(
           `插话队列 (${state.interjections.length})`,
           '↑ 编辑末条 · Ctrl+X 取消',
           Math.max(20, columns - 4),
         );
         return (
-          <Box marginX={1} paddingX={1} flexDirection="column">
+          <Box flexShrink={0} marginX={1} paddingX={1} flexDirection="column">
             <Box flexDirection="row" justifyContent="space-between" gap={1}>
               <Text color={THEME.cyan} wrap="truncate-end">
                 {ijHdr.left}
@@ -714,15 +727,15 @@ export function ChatView({
       })() : null}
 
       {/* Bottom full-width rounded PromptBox + 1-line dst footer */}
-      <Box flexDirection="column" paddingX={1}>
+      <Box flexDirection="column" flexShrink={0} paddingX={1}>
         <PromptBox
           value={draft}
           onChange={setDraft}
           onSubmit={handleSubmit}
           commands={commands}
           popupPosition="above"
-          width={Math.max(24, columns - 2)}
-          maxWidthColumns={Math.max(20, columns - 4)}
+          width={Math.max(1, columns - 2)}
+          maxRows={promptRows}
           placeholder={
             editingInterjectionId
               ? '编辑插话内容，Enter 保存，Esc 取消...'

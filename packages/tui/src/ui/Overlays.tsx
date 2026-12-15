@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Ansi, Box, ScrollBox, Text, stringWidth, useInput } from '../ui-engine.js';
+import type { ScrollBoxHandle } from '../ui-engine.js';
+import type { DOMElement } from '../ink/dom.js';
 import type { TuiActions, TuiState } from '../core/types.js';
 import type { SlashCommandItem } from './PromptBox.js';
 import { renderMarkdownAnsi } from './markdown.js';
@@ -68,9 +70,9 @@ export function Overlays({
   const [nodeIdx, setNodeIdx] = useState(0);
 
   const overlay = state.overlay;
-  const panelWidth = Math.max(40, Math.min(columns - 4, 96));
-  const innerWidth = Math.max(28, panelWidth - 4);
-  const listHeight = Math.max(6, rows - 12);
+  const panelWidth = Math.max(1, Math.min(columns - 4, 96));
+  const innerWidth = Math.max(1, panelWidth - 4);
+  const listHeight = Math.max(2, rows - 12);
 
   const activeConv = useMemo(
     () => state.conversations.find(c => c.id === state.activeConversationId) ?? null,
@@ -226,6 +228,14 @@ export function Overlays({
   const availableEfforts = selectedModelOption?.reasoningEfforts ?? [];
   const safeEffortIdx = clampIndex(effortIdx, availableEfforts.length);
   const safeNodeIdx = clampIndex(nodeIdx, state.nodes.length);
+  const listRef = React.useRef<ScrollBoxHandle>(null);
+  const selectedRef = React.useRef<DOMElement>(null);
+  React.useLayoutEffect(() => {
+    const list = listRef.current;
+    const row = selectedRef.current;
+    if (!list || !row) return;
+    list.scrollToElement(row, -Math.floor(list.getViewportHeight() / 2));
+  }, [overlay, sessionTab, safePaletteIdx, safeSessionIdx, safeBgIdx, safeMemIdx, safeModelIdx, safeNodeIdx, rows, columns]);
 
   // Command palette input
   useInput(
@@ -637,14 +647,15 @@ export function Overlays({
                   <Text color={THEME.accent}>▌</Text>
                 </Text>
               </Box>
-              <ScrollBox flexDirection="column" height={listHeight}>
+              <ScrollBox ref={listRef} flexDirection="column" height={listHeight}>
                 {paletteEntries.length === 0 ? (
                   <Text dim={true}>没有匹配的命令、项目或会话。</Text>
                 ) : (
-                  paletteEntries.slice(0, 40).map((entry, idx) => {
+                  paletteEntries.map((entry, idx) => {
                     const selected = idx === safePaletteIdx;
                     return (
                       <Box
+                        ref={selected ? selectedRef : undefined}
                         key={entry.id}
                         flexDirection="row"
                         justifyContent="space-between"
@@ -704,7 +715,7 @@ export function Overlays({
                   <Text color={THEME.accent}>▌</Text>
                 </Text>
               </Box>
-              <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 1)}>
+              <ScrollBox ref={listRef} flexDirection="column" height={Math.max(2, listHeight - 1)}>
                 {sessionTab === 'conversations' ? (
                   filteredConversations.length === 0 ? (
                     <Text dim={true}>暂无匹配会话，按 Ctrl+N 新建对话。</Text>
@@ -714,6 +725,7 @@ export function Overlays({
                       const current = c.id === state.activeConversationId;
                       return (
                         <Box
+                          ref={selected ? selectedRef : undefined}
                           key={c.id}
                           flexDirection="row"
                           justifyContent="space-between"
@@ -748,6 +760,7 @@ export function Overlays({
                     const current = p.id === state.activeProjectId;
                     return (
                       <Box
+                        ref={selected ? selectedRef : undefined}
                         key={p.id}
                         flexDirection="row"
                         justifyContent="space-between"
@@ -801,7 +814,7 @@ export function Overlays({
                   {hdr.right}
                 </Text>
               </Box>
-            <ScrollBox flexDirection="column" height={listHeight}>
+            <ScrollBox ref={listRef} flexDirection="column" height={listHeight}>
               {state.backgroundRuns.length === 0 ? (
                 <Text dim={true}>当前没有运行中的后台会话或 Swarm。</Text>
               ) : (
@@ -819,6 +832,7 @@ export function Overlays({
                       : '';
                   return (
                     <Box
+                      ref={selected ? selectedRef : undefined}
                       key={run.id}
                       flexDirection="column"
                       onClick={() => {
@@ -930,7 +944,7 @@ export function Overlays({
                   flexDirection="column"
                   paddingX={1}
                 >
-                <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 3)}>
+                <ScrollBox ref={listRef} flexDirection="column" height={Math.max(2, listHeight - 3)}>
                   {state.memoryLoading ? (
                     <Text color={THEME.amber}>正在检索...</Text>
                   ) : combinedMemoryItems.length === 0 ? (
@@ -940,6 +954,7 @@ export function Overlays({
                       const selected = idx === safeMemIdx;
                       return (
                         <Box
+                          ref={selected ? selectedRef : undefined}
                           key={item.id}
                           flexDirection="column"
                           onClick={() => {
@@ -973,7 +988,7 @@ export function Overlays({
                 flexDirection="column"
                 paddingX={1}
               >
-                <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 3)}>
+                <ScrollBox flexDirection="column" height={Math.max(2, listHeight - 3)}>
                   {state.selectedMemory ? (
                     <Box flexDirection="column">
                       <Text bold={true} color={THEME.plum}>
@@ -1027,7 +1042,7 @@ export function Overlays({
               <Text dim={true}>
                 档案: {targetProfile ? `${targetProfile.name} (${targetProfile.provider})` : '无'}
               </Text>
-              <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 3)}>
+              <ScrollBox ref={listRef} flexDirection="column" height={Math.max(2, listHeight - 3)}>
                 {modelOptions.length === 0 ? (
                   <Text dim={true}>暂无可选模型，按 [r] 刷新。</Text>
                 ) : (
@@ -1046,6 +1061,7 @@ export function Overlays({
                       : { left: fitWidth(labelText, innerWidth), right: '' };
                     return (
                       <Box
+                        ref={selected ? selectedRef : undefined}
                         key={m.id}
                         flexDirection="row"
                         justifyContent="space-between"
@@ -1090,7 +1106,7 @@ export function Overlays({
                   {hdr.right}
                 </Text>
               </Box>
-              <ScrollBox flexDirection="column" height={listHeight}>
+              <ScrollBox ref={listRef} flexDirection="column" height={listHeight}>
                 {state.nodes.length === 0 ? (
                   <Text dim={true}>暂无已注册节点。</Text>
                 ) : (
@@ -1108,6 +1124,7 @@ export function Overlays({
                     );
                     return (
                       <Box
+                        ref={selected ? selectedRef : undefined}
                         key={node.id}
                         flexDirection="row"
                         justifyContent="space-between"

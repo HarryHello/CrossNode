@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiAgentProvider, TuiState } from '../core/types.js';
-import { THEME, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
+import { THEME, visibleRows, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
 
 const PROVIDERS: readonly TuiAgentProvider[] = [
   'claude',
@@ -239,9 +239,9 @@ export function AgentsManagerOverlay({
     { isActive },
   );
 
-  const boxWidth = Math.max(50, Math.min(columns - 6, 88));
-  const innerWidth = boxWidth - 4;
-  const maxRows = Math.max(5, Math.min(12, rows - 12));
+  const boxWidth = Math.max(1, Math.min(columns - 6, 88));
+  const innerWidth = Math.max(1, boxWidth - 4);
+  const maxRows = Math.max(1, Math.min(12, rows - 12));
   const agentHeaderTitle =
     mode === 'discover'
       ? '成员管理 (/agents) · 自动扫描本机 CLI'
@@ -297,7 +297,7 @@ export function AgentsManagerOverlay({
             ) : adoptableCandidates.length === 0 ? (
               <Text dim={true}>未扫描到可直接导入的本机 CLI，按 r 重扫或 Esc 返回后按 a 手动注册。</Text>
             ) : (
-              adoptableCandidates.slice(0, maxRows).map((cand, idx) => {
+              visibleRows(adoptableCandidates, safeDiscIdx, maxRows).map(({ item: cand, idx }) => {
                 const selected = idx === safeDiscIdx;
                 return (
                   <Box
@@ -368,7 +368,7 @@ export function AgentsManagerOverlay({
                 当前没有已注册的成员。按 s 自动扫描本机 CLI，或按 a 手动注册。
               </Text>
             ) : (
-              state.profiles.slice(0, maxRows).map((p, idx) => {
+              visibleRows(state.profiles, safeIdx, maxRows).map(({ item: p, idx }) => {
                 const selected = idx === safeIdx;
                 return (
                   <Box
@@ -525,9 +525,9 @@ export function ProjectManagerOverlay({
     { isActive },
   );
 
-  const boxWidth = Math.max(50, Math.min(columns - 6, 88));
-  const innerWidth = boxWidth - 4;
-  const maxRows = Math.max(5, Math.min(12, rows - 12));
+  const boxWidth = Math.max(1, Math.min(columns - 6, 88));
+  const innerWidth = Math.max(1, boxWidth - 4);
+  const maxRows = Math.max(1, Math.min(12, rows - 12));
   const projHeader = fitHeaderPair(
     '项目管理 (/projects)',
     mode === 'list' ? 'Esc 关闭' : 'Esc 返回列表',
@@ -585,7 +585,7 @@ export function ProjectManagerOverlay({
             {state.projects.length === 0 ? (
               <Text dim={true}>暂无已注册项目。按 r 注册当前目录，按 a 指定路径，或按 s 使用 No folder。</Text>
             ) : (
-              state.projects.slice(0, maxRows).map((p, idx) => {
+              visibleRows(state.projects, safeIdx, maxRows).map(({ item: p, idx }) => {
                 const selected = idx === safeIdx;
                 const isActiveProj = p.id === state.activeProjectId;
                 const isCwdMatch = state.cwdResolution.matchingProjects.some(m => m.id === p.id);
