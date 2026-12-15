@@ -49,6 +49,10 @@ function fixture() {
     chat('one', 'solo', 'live'),
     chat('two', 'parent', null),
   ];
+  const turns: Array<Record<string, unknown>> = [
+    { id: 't', session_id: 'live', text: 'hello', assistant_text: '' },
+  ];
+  const dashboards: unknown[] = [];
   const agentProfiles: Array<Record<string, unknown>> = [
     {
       id: 'other',
@@ -133,7 +137,7 @@ function fixture() {
       case 'conversations.get':
         return chats.find((c) => c.id === params.conversation_id);
       case 'conversations.messages':
-        return [{ id: 't', session_id: 'live', text: 'hello', assistant_text: '' }];
+        return turns;
       case 'agent_profiles.list':
         return agentProfiles;
       case 'agent_profiles.discover':
@@ -244,6 +248,9 @@ function fixture() {
       case 'nodes.connect':
       case 'nodes.disconnect':
         return { ok: true };
+      case 'dashboard.get':
+      case 'dashboard.quota.refresh':
+        return dashboards.shift() ?? {};
       case 'dashboard.profile_quota':
         return {
           quota: {
@@ -292,7 +299,7 @@ function fixture() {
     sessionEvents: (id: string, _?: number, signal?: AbortSignal) => stream(id, signal),
     close: () => events.emit('closed'),
   };
-  return { client, calls, events, chats };
+  return { client, calls, events, chats, turns, dashboards };
 }
 
 test('exact single cwd match auto-binds, session delta batching, finish refresh and stream cleanup', async (t) => {
@@ -350,6 +357,86 @@ test('exact single cwd match auto-binds, session delta batching, finish refresh 
   await store.dispose();
   assert.equal(events.listenerCount('system'), 0);
   assert.equal(events.listenerCount('solo'), 0);
+});
+
+test('streamed receipts stay with their turns across refresh and navigation', async (t) => {
+  const { client, events, chats, turns, dashboards } = fixture();
+  const store = createTuiStore({ client, conversation: 'one' });
+  t.after(() => store.dispose());
+  await store.start();
+  const emit = (session: string, sequence: number, status: string) =>
+    events.emit(session, {
+      sequence, kind: 'host.tool_result',
+      payload: { tool: 'commands_exec', result: { data: { operation_id: 'op', status } } },
+    });
+  emit('live', 1, 'running');
+  emit('live', 2, 'succeeded');
+  emit('live', 1, 'running');
+  await delay(0);
+  const first = store.getState().messages.at(-1)!;
+  assert.equal(first.role, 'assistant');
+  assert.equal(first.turnId, 't');
+  assert.equal(first.toolCalls?.length, 1);
+  assert.equal(first.toolCalls[0].status, 'completed');
+  Object.assign(turns[0], {
+    assistant_text: 'done',
+    changes_summary: { files: [{ path: 'a.ts', additions: 2, deletions: 0, kind: 'modified' }] },
+  });
+  chats[0].active_session_id = 'next';
+  turns.push({ id: 'second', session_id: 'next', text: 'again', assistant_text: '' });
+  await store.actions.refreshAll();
+  emit('next', 3, 'failed');
+  await delay(0);
+  turns[1].assistant_text = 'second answer';
+  chats[0].active_session_id = null;
+  dashboards.push({ context: { used_tokens: 25, window_tokens: 100, quality: 'estimated' } });
+  events.emit('next', { kind: 'turn.finished' });
+  await delay(250);
+  assert.equal(store.getState().contextUsage?.usedPercent, 25);
+  store.actions.setView('launchpad');
+  assert.equal(store.getState().contextUsage, null);
+  await store.actions.selectConversation('one');
+  const rows = store.getState().messages;
+  assert.deepEqual(rows.map((m) => m.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.deepEqual(rows[1].fileChanges, [{ path: 'a.ts', added: 2, removed: 0, status: 'modified' }]);
+  assert.deepEqual(rows.map((m) => m.toolCalls?.map((c) => c.status)),
+    [undefined, ['completed'], undefined, ['failed']]);
+  assert.equal(rows[3].text, 'second answer');
+});
+
+test('dashboard context respects provider quality, request ordering and chat selection', async (t) => {
+  const { client, dashboards, calls, events } = fixture();
+  const store = createTuiStore({ client, conversation: 'one' });
+  t.after(() => store.dispose());
+  const reported = {
+    context: { quality: 'reported', used_tokens: 20, window_tokens: 100, used_percent: 23, observed_at: 'now' },
+    quota: { status: 'ok', windows: [{ used_percent: 81 }] },
+  };
+  dashboards.push(reported);
+  await store.start();
+  assert.deepEqual(calls.find((c) => c.method === 'dashboard.get')?.params,
+    { project_id: 'solo', conversation_id: 'one' });
+  assert.deepEqual(store.getState().contextUsage,
+    { usedTokens: 20, windowTokens: 100, usedPercent: 23, quality: 'exact', updatedAt: 'now' });
+  dashboards.push(once(events, 'slow').then(() => reported), { context: { ...reported.context, quality: 'unavailable' } });
+  const old = store.actions.refreshContextUsage();
+  await store.actions.refreshContextUsage();
+  events.emit('slow');
+  await old;
+  assert.equal(store.getState().contextUsage?.quality, 'unavailable');
+  assert.equal(store.getState().contextUsage?.usedPercent, null);
+  dashboards.push({ ...reported, context: { ...reported.context, used_percent: null } });
+  await store.actions.refreshDashboard();
+  assert.equal(store.getState().contextUsage?.usedPercent, 20);
+  dashboards.push(once(events, 'late').then(() => reported));
+  const pending = store.actions.refreshContextUsage();
+  await store.actions.selectConversation('two');
+  events.emit('late');
+  await pending;
+  assert.equal(store.getState().contextUsage, null);
+  dashboards.push(Promise.reject(new Error('offline')));
+  await store.actions.refreshContextUsage();
+  assert.equal(store.getState().toast, null);
 });
 
 test('home submit restores a cwd project, opens it and sends exactly once with the selected settings', async (t) => {

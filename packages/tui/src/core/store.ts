@@ -26,6 +26,7 @@ import type {
   TuiPendingApproval,
   TuiMemoryEntry,
   TuiTurnMessage,
+  TuiToolCall,
 } from './types.ts';
 
 type Client = Pick<
@@ -77,33 +78,80 @@ function conversation(c: Conversation): TuiConversation {
   };
 }
 
-function messages(turns: ConversationTurn[], active?: string | null) {
+interface ToolReceipt {
+  sessionId: string;
+  turnId?: string;
+  sequence: number;
+  createdAt: string;
+  call: TuiToolCall;
+}
+
+function messages(
+  turns: ConversationTurn[],
+  active: string | null | undefined,
+  receipts?: Map<string, ToolReceipt>,
+) {
+  const byTurn = new Map(turns.map((t) => [t.id, t]));
+  const bySession = new Map(turns.map((t) => [t.session_id, t]));
+  const calls = new Map<string, TuiToolCall[]>();
+  for (const receipt of receipts?.values() ?? []) {
+    const turn = (receipt.turnId && byTurn.get(receipt.turnId)) || bySession.get(receipt.sessionId);
+    // A session can start streaming before its turn snapshot arrives.
+    const owner =
+      turn?.id ??
+      (receipt.sessionId === active
+        ? active
+        : (turns.find((t) =>
+            t.assistant_output?.messages.some((m) => m.event_sequence === receipt.sequence),
+          )?.id ??
+          turns.findLast(
+            (t) =>
+              Date.parse(t.created_at) <= Date.parse(receipt.createdAt) &&
+              Date.parse(receipt.createdAt) <= Date.parse(t.updated_at),
+          )?.id));
+    if (!owner) continue;
+    const list = calls.get(owner) ?? [];
+    list.push(receipt.call);
+    calls.set(owner, list);
+  }
   const rows: TuiTurnMessage[] = [];
   for (const turn of turns) {
     const base = { turnId: turn.id, createdAt: turn.created_at };
     if (turn.text) rows.push({ ...base, id: turn.id + ':user', role: 'user', text: turn.text });
-    if (turn.session_id === active) continue;
+    const toolCalls = calls.get(turn.id);
+    const streaming = turn.session_id === active;
     const text =
       turn.assistant_text || turn.assistant_output?.messages.map((m) => m.text).join('\n') || '';
-    if (text || turn.error || turn.changes_summary?.files.length)
+    if (toolCalls || turn.changes_summary?.files.length || (!streaming && (text || turn.error)))
       rows.push({
         ...base,
         id: turn.id,
         role: 'assistant',
-        text,
+        text: streaming ? '' : text,
         error: turn.error?.message,
-        status: turn.status === 'failed' || turn.status === 'cancelled' ? turn.status : 'completed',
-        toolCalls: turn.changes_summary?.files.map((file) => ({
-          id: turn.id + ':' + file.path,
-          name: file.path,
-          status: 'completed',
-          summary:
-            file.additions === null || file.deletions === null
-              ? file.kind
-              : '+' + file.additions + ' −' + file.deletions,
+        status: streaming
+          ? 'streaming'
+          : turn.status === 'failed' || turn.status === 'cancelled'
+            ? turn.status
+            : 'completed',
+        toolCalls,
+        fileChanges: turn.changes_summary?.files.map((file) => ({
+          path: file.path,
+          added: file.additions ?? undefined,
+          removed: file.deletions ?? undefined,
+          status: file.kind,
         })),
       });
   }
+  if (active && !bySession.has(active) && calls.has(active))
+    rows.push({
+      id: active,
+      turnId: active,
+      role: 'assistant',
+      status: 'streaming',
+      text: '',
+      toolCalls: calls.get(active),
+    });
   return rows;
 }
 
@@ -415,6 +463,7 @@ const inspector = {
 };
 const emptyChat = {
   activeConversationId: null,
+  contextUsage: null,
   messages: [],
   streamingText: '',
   streamingActivity: null,
@@ -530,6 +579,12 @@ export function createTuiStore(options: Options = {}): TuiStore {
   let activity: Awaited<ReturnType<typeof loadActivity>>;
   let profiles: RpcData<'agent_profiles.list'> = [];
   let memoryRequest = 0;
+  let contextRequest = 0;
+  let contextTurn: string | undefined;
+  // The conversation snapshot has file summaries but no receipts. Keep streamed
+  // receipts scoped to their conversation when navigating away and back.
+  const receipts = new Map<string, Map<string, ToolReceipt>>();
+  let liveTurn: ConversationTurn | undefined;
   let toastId = 0,
     generation = 0,
     navigation = 0,
@@ -541,6 +596,11 @@ export function createTuiStore(options: Options = {}): TuiStore {
   const interrupted = new Set<string>();
   function patch(data: Partial<TuiState>) {
     if (lifetime.signal.aborted) return;
+    if ('activeConversationId' in data) {
+      contextRequest++;
+      contextTurn = undefined;
+      liveTurn = undefined;
+    }
     state = { ...state, ...data };
     for (const listener of listeners) listener();
   }
@@ -628,36 +688,57 @@ export function createTuiStore(options: Options = {}): TuiStore {
           typeof payload.tool === 'string'
         ) {
           const result = object(object(payload.result).data);
-          const receipt = 'receipt:' + id + ':' + event.sequence;
+          const chat = state.activeConversationId;
+          if (!chat || state.conversations.find((c) => c.id === chat)?.activeSessionId !== id)
+            continue;
+          const operation =
+            result.operation_id ??
+            result.operationId ??
+            result.id ??
+            payload.operation_id ??
+            payload.operationId ??
+            payload.id;
+          const key = typeof operation === 'string' ? operation : 'receipt:' + event.sequence;
           const failed =
             !!result.error ||
             result.status === 'failed' ||
             (typeof result.exit_code === 'number' && result.exit_code !== 0);
-          if (!state.messages.some((m) => m.id === receipt))
-            patch({
-              messages: [
-                ...state.messages,
-                {
-                  id: receipt,
-                  role: 'tool',
-                  text: '',
-                  turnId: id,
-                  toolCalls: [
-                    {
-                      id: receipt,
-                      name: payload.tool,
-                      status: failed
-                        ? 'failed'
-                        : result.status === 'running'
-                          ? 'running'
-                          : 'completed',
-                      summary: typeof result.status === 'string' ? result.status : undefined,
-                      outputPreview: JSON.stringify(result),
-                    },
-                  ],
-                },
-              ],
-            });
+          const history = receipts.get(chat) ?? new Map<string, ToolReceipt>();
+          const receiptId = id + ':' + key;
+          if ((history.get(receiptId)?.sequence ?? -1) > event.sequence) continue;
+          const receipt: ToolReceipt = {
+            sessionId: id,
+            turnId: typeof payload.turn_id === 'string' ? payload.turn_id : undefined,
+            sequence: event.sequence,
+            createdAt: event.created_at,
+            call: {
+              id: receiptId,
+              name: payload.tool,
+              status: failed ? 'failed' : result.status === 'running' ? 'running' : 'completed',
+              summary: typeof result.status === 'string' ? result.status : undefined,
+              outputPreview: JSON.stringify(result),
+            },
+          };
+          history.set(receiptId, receipt);
+          receipts.set(chat, history);
+          const turnId = receipt.turnId ?? (liveTurn?.session_id === id ? liveTurn.id : id);
+          const rows = [...state.messages];
+          const index = rows.findLastIndex(
+            (row) => row.role === 'assistant' && row.turnId === turnId,
+          );
+          const row: TuiTurnMessage = rows[index] ?? {
+            id: turnId,
+            turnId,
+            role: 'assistant',
+            status: 'streaming',
+            text: '',
+          };
+          const calls = [...(row.toolCalls ?? [])];
+          const previous = calls.findIndex((call) => call.id === receiptId);
+          if (previous < 0) calls.push(receipt.call);
+          else calls[previous] = receipt.call;
+          rows[index < 0 ? rows.length : index] = { ...row, toolCalls: calls };
+          patch({ messages: rows });
         }
         if (
           /^(turn\.finished|swarm\.|conversation\.|session\.(started|finished)|questions?|approvals?|operation\.|user_input)/.test(
@@ -753,18 +834,14 @@ export function createTuiStore(options: Options = {}): TuiStore {
     const row = state.conversations.find((v) => v.id === c.id);
     if (lifetime.signal.aborted) return;
     const live = turns.find((t) => t.session_id === c.activeSessionId);
+    liveTurn = live;
     const selected = state.swarms.find((s) => s.hostConversationId === c.id);
     const activeSwarmId = info.swarm_activity?.swarm_id ?? selected?.id ?? null;
     patch({
       conversations: row
         ? state.conversations.map((v) => (v.id === c.id ? { ...v, ...c } : v))
         : [c, ...state.conversations],
-      messages: [
-        ...messages(turns, c.activeSessionId),
-        ...state.messages.filter(
-          (m) => m.role === 'tool' && turns.some((t) => t.session_id === m.turnId),
-        ),
-      ],
+      messages: messages(turns, c.activeSessionId, receipts.get(conversation_id)),
       streamingText: live ? state.streamingText || live.assistant_text : '',
       streamingActivity: live ? state.streamingActivity : null,
       interjections: queue
@@ -782,6 +859,12 @@ export function createTuiStore(options: Options = {}): TuiStore {
         : {}),
     });
     syncStreams();
+    const latest = turns.at(-1);
+    const marker = JSON.stringify([latest?.id, latest?.status, c.activeSessionId]);
+    if (contextTurn !== marker) {
+      contextTurn = marker;
+      void actions.refreshContextUsage(conversation_id);
+    }
     if (activeSwarmId) await actions.refreshSwarm(activeSwarmId);
   }
   async function navigate(
@@ -918,6 +1001,39 @@ export function createTuiStore(options: Options = {}): TuiStore {
     }
     // The Host accepted the message. A failed display refresh must not invite a duplicate send.
     await refresh().catch(report);
+  }
+
+  async function chatDashboard(project_id: string, conversation_id: string, force = false) {
+    const request = ++contextRequest;
+    const data = await client.call(force ? 'dashboard.quota.refresh' : 'dashboard.get', {
+      project_id,
+      conversation_id,
+    });
+    const context = data.context;
+    if (
+      context &&
+      request === contextRequest &&
+      state.activeConversationId === conversation_id &&
+      state.activeProjectId === project_id
+    ) {
+      const { used_tokens, window_tokens, quality } = context;
+      patch({
+        contextUsage: {
+          usedTokens: used_tokens,
+          windowTokens: window_tokens,
+          usedPercent:
+            quality === 'unavailable'
+              ? null
+              : (context.used_percent ??
+                (used_tokens != null && window_tokens != null && window_tokens > 0
+                  ? (used_tokens / window_tokens) * 100
+                  : null)),
+          quality: quality === 'reported' ? 'exact' : quality,
+          updatedAt: context.observed_at ?? undefined,
+        },
+      });
+    }
+    return data;
   }
 
   const actions: TuiActions = {
@@ -1440,6 +1556,15 @@ export function createTuiStore(options: Options = {}): TuiStore {
       if (updated.swarm.id === state.activeSwarmId) patch({ swarmSnapshot: snapshot(updated) });
       return JSON.stringify(result, null, 2);
     },
+    async refreshContextUsage(conversationId = state.activeConversationId ?? undefined) {
+      if (
+        !conversationId ||
+        state.activeConversationId !== conversationId ||
+        !state.activeProjectId
+      )
+        return;
+      await chatDashboard(state.activeProjectId, conversationId).catch(() => undefined);
+    },
     async refreshDashboard(force = false) {
       const project_id = project();
       patch({ dashboardLoading: true });
@@ -1449,10 +1574,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
           profiles.map(async (p) => {
             const current = chat && p.id === active().agentProfileId;
             const data = current
-              ? await client.call(force ? 'dashboard.quota.refresh' : 'dashboard.get', {
-                  project_id,
-                  conversation_id: chat,
-                })
+              ? await chatDashboard(project_id, chat, force)
               : await client.call('dashboard.profile_quota', {
                   project_id,
                   agent_profile_id: p.id,

@@ -177,6 +177,21 @@ export interface TuiToolCall {
   finishedAt?: string;
 }
 
+export interface ChatFileChange {
+  path: string;
+  added?: number;
+  removed?: number;
+  status?: string;
+}
+
+export interface ContextUsageSnapshot {
+  usedTokens: number | null;
+  windowTokens: number | null;
+  usedPercent: number | null;
+  quality: 'exact' | 'estimated' | 'unavailable';
+  updatedAt?: string;
+}
+
 export interface TuiTurnMessage {
   id: string;
   turnId?: string;
@@ -185,6 +200,7 @@ export interface TuiTurnMessage {
   createdAt?: string;
   status?: 'streaming' | 'completed' | 'failed' | 'cancelled';
   toolCalls?: TuiToolCall[];
+  fileChanges?: ChatFileChange[];
   reasoning?: string;
   provider?: string;
   model?: string;
@@ -428,6 +444,7 @@ export interface TuiState {
   inspectorLoading: boolean;
 
   backgroundRuns: TuiBackgroundRun[];
+  contextUsage: ContextUsageSnapshot | null;
   quotaProviders: TuiQuotaProvider[];
   dashboardLoading: boolean;
 
@@ -496,6 +513,7 @@ export interface TuiActions {
   runSwarmLandPlan(memberNames: string[]): Promise<string>;
   runSwarmLandExecute(memberNames: string[]): Promise<string>;
 
+  refreshContextUsage(conversationId?: string): Promise<void>;
   refreshDashboard(forceQuotaRefresh?: boolean): Promise<void>;
   searchMemoryAndHistory(query: string): Promise<void>;
   readMemory(scopeKind: 'project' | 'profile' | 'global', slug: string): Promise<void>;

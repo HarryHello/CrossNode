@@ -17,6 +17,7 @@ import type {
   TuiState,
 } from '../core/types.js';
 import { BrandArt } from './BrandArt.js';
+import { ContextBar } from './ContextBar.js';
 import { ModelEffortControls } from './ModelEffortControls.js';
 import { PromptBox, type SlashCommandItem } from './PromptBox.js';
 import { useInputCursor } from './input-cursor.ts';
@@ -64,7 +65,7 @@ export function ChatView({
 }: ChatViewProps): React.JSX.Element {
   const scrollRef = useRef<ScrollBoxHandle>(null);
   const [contextExpanded, setContextExpanded] = useState(false);
-  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [showToolDetails, setShowToolDetails] = useState(false);
   const submittingRef = useRef(false);
 
   const [questionItemIdx, setQuestionItemIdx] = useState(0);
@@ -80,8 +81,11 @@ export function ChatView({
     [state.conversations, state.activeConversationId],
   );
   const activeProject = useMemo(
-    () => state.projects.find(p => p.id === state.activeProjectId) ?? null,
-    [state.projects, state.activeProjectId],
+    () =>
+      state.projects.find(p => p.id === activeConv?.projectId) ??
+      state.projects.find(p => p.id === state.activeProjectId) ??
+      null,
+    [state.projects, activeConv?.projectId, state.activeProjectId],
   );
   const activeProfile = useMemo(
     () =>
@@ -90,10 +94,21 @@ export function ChatView({
       null,
     [state.profiles, activeConv?.agentProfileId, state.selectedProfileId],
   );
-  const activeNode = useMemo(
-    () => state.nodes.find(n => n.id === activeProject?.nodeId) ?? state.nodes[0] ?? null,
-    [state.nodes, activeProject],
+  const boundProjectNodeId =
+    activeProject?.nodeId && activeProject.nodeId !== 'local' ? activeProject.nodeId : null;
+  const boundRemoteNode = useMemo(
+    () =>
+      boundProjectNodeId
+        ? (state.nodes.find(n => n.id === boundProjectNodeId) ?? null)
+        : null,
+    [state.nodes, boundProjectNodeId],
   );
+  const nodeName = boundProjectNodeId
+    ? (boundRemoteNode?.name ?? boundProjectNodeId)
+    : '本机';
+  const nodeStatus = boundProjectNodeId
+    ? (boundRemoteNode?.status ?? 'connected')
+    : '本机';
 
   const activeApproval: TuiPendingApproval | null = state.pendingApprovals[0] ?? null;
   const activeQuestion: TuiPendingQuestion | null = state.pendingQuestions[0] ?? null;
@@ -128,7 +143,6 @@ export function ChatView({
   const modelName = activeConv?.model ?? state.selectedModel ?? activeProfile?.model ?? 'default';
   const effortName =
     activeConv?.reasoningEffort ?? state.selectedReasoningEffort ?? activeProfile?.reasoningEffort ?? 'standard';
-  const nodeName = activeNode?.name ?? '本机';
   const version = state.daemonStatus?.version ?? '0.4.0';
 
   const swarmStats = useMemo(() => {
@@ -201,7 +215,7 @@ export function ChatView({
       return true;
     }
     if (key.ctrl && !key.meta && input === 't') {
-      setToolsExpanded(prev => !prev);
+      setShowToolDetails(prev => !prev);
       return true;
     }
 
@@ -427,7 +441,11 @@ export function ChatView({
     (showExtras && state.interjections.length ? 1 + Math.min(2, state.interjections.length) : 0) +
     (activeApproval ? 3 : 0);
   const optionRows = Math.max(1, rows - stripRows - 11);
-  const promptRows = activeQuestion ? 3 : Math.max(3, rows - stripRows - 4);
+  const promptRows = activeQuestion ? 3 : Math.max(3, rows - stripRows - 5);
+  const liveToolCalls = state.messages
+    .filter(m => m.role === 'tool')
+    .flatMap(m => m.toolCalls ?? [])
+    .slice(-3);
   const questionInputPrefix = currentQuestionItem?.secret ? '密钥输入: ' : '回复: ';
   const questionInputText = currentQuestionItem?.secret
     ? '*'.repeat(Array.from(currentCustomDraft).length)
@@ -506,7 +524,7 @@ export function ChatView({
                   路径：{formatShortPath(activeProject?.root ?? state.cwd)} · 会话：{activeConv?.title || '未命名'}
                 </Text>
                 <Text dim={true}>
-                  主 Agent：{activeProfile?.name ?? '—'} ({activeProfile?.provider ?? '—'}) · 模型：{modelName} ({effortName}) · 节点：{activeNode?.status ?? 'connected'}
+                  主 Agent：{activeProfile?.name ?? '—'} ({activeProfile?.provider ?? '—'}) · 模型：{modelName} ({effortName}) · 节点：{nodeStatus}
                 </Text>
                 <Text dim={true}>
                   蜂群：{swarmStats ? `${swarmStats.title} (${swarmStats.working} 运行 · ${swarmStats.waiting} 等待 · ${swarmStats.failed} 失败)` : '当前无活跃 Swarm'} · 后台任务：{state.backgroundRuns.length}
@@ -521,60 +539,141 @@ export function ChatView({
           if (msg.role === 'user') {
             return (
               <Box key={msg.id} flexDirection="row" gap={1} marginBottom={1}>
-                <Text bold={true} color={THEME.accent}>
+                <Text bold={true} color={THEME.userText}>
                   ❯
                 </Text>
                 <Box flexGrow={1}>
-                  <Text>{msg.text}</Text>
+                  <Text color={THEME.userText}>{msg.text}</Text>
                 </Box>
               </Box>
             );
           }
+          if (msg.role === 'tool') return null;
+
+          const toolCalls = msg.toolCalls ?? [];
+          const fileChanges = msg.fileChanges ?? [];
+          const hasToolActivity = toolCalls.length > 0 || fileChanges.length > 0;
+          const failedTools = toolCalls.filter(tc => tc.status === 'failed').length;
+          const streamingTurn = msg.status === 'streaming';
+          const summaryParts: string[] = [];
+          if (toolCalls.length > 0) summaryParts.push(`${toolCalls.length} 次工具调用`);
+          if (fileChanges.length > 0) summaryParts.push(`${fileChanges.length} 个文件改动`);
+          const summaryCore = summaryParts.join(' · ');
+          const failureSuffix = failedTools > 0 ? ` · ${failedTools} 失败` : '';
+          const summaryPrefix = showToolDetails ? '▾ ' : '▸ ';
+          const summaryHint = showToolDetails ? '  (Ctrl+T 收起)' : '  (Ctrl+T 展开)';
+          const summaryCoreBudget = Math.max(
+            4,
+            contentWidth -
+              stringWidth(summaryPrefix) -
+              stringWidth(summaryHint) -
+              stringWidth(failureSuffix),
+          );
+          const summaryLine =
+            `${summaryPrefix}${fitWidth(summaryCore, summaryCoreBudget)}${summaryHint}`;
+          const streamingTools = toolCalls.slice(-3);
 
           return (
             <Box key={msg.id} flexDirection="column" marginBottom={1}>
+              {streamingTurn && hasToolActivity ? (
+                <Box flexDirection="column" marginBottom={msg.text ? 1 : 0}>
+                  {streamingTools.map(tc => (
+                    <Box key={tc.id} flexDirection="row" gap={1}>
+                      <Text color={statusToneColor(tc.status)}>{statusDot(tc.status)}</Text>
+                      <Text dim={true} wrap="truncate-end">
+                        {fitWidth(
+                          `${tc.name}${tc.summary ? ` · ${tc.summary}` : ''}`,
+                          Math.max(12, contentWidth - 2),
+                        )}
+                      </Text>
+                    </Box>
+                  ))}
+                </Box>
+              ) : null}
+              {!streamingTurn && hasToolActivity ? (
+                showToolDetails ? (
+                  <Box flexDirection="column" marginBottom={msg.text ? 1 : 0}>
+                    <Box flexDirection="row" onClick={() => setShowToolDetails(prev => !prev)}>
+                      <Text dim={true} wrap="truncate-end">{summaryLine}</Text>
+                      {failedTools > 0 ? (
+                        <Text color={THEME.coral}>{failureSuffix}</Text>
+                      ) : null}
+                    </Box>
+                    {toolCalls.length > 0 ? (
+                      <Box flexDirection="column" marginTop={1}>
+                        {toolCalls.map(tc => (
+                          <Box
+                            key={tc.id}
+                            flexDirection="column"
+                            onClick={() => setShowToolDetails(prev => !prev)}
+                          >
+                            <Box flexDirection="row" gap={1}>
+                              <Text color={statusToneColor(tc.status)}>{statusDot(tc.status)}</Text>
+                              <Text bold={true}>{tc.name}</Text>
+                              {tc.summary ? (
+                                <Text dim={true}>
+                                  {fitWidth(tc.summary, Math.max(12, contentWidth - 26))}
+                                </Text>
+                              ) : null}
+                            </Box>
+                            <Box paddingLeft={2} flexDirection="column">
+                              {tc.inputPreview ? (
+                                <Text dim={true}>
+                                  in: {fitWidth(tc.inputPreview, Math.max(16, contentWidth - 8))}
+                                </Text>
+                              ) : null}
+                              {tc.outputPreview ? (
+                                <Text>
+                                  out: {fitWidth(tc.outputPreview, Math.max(16, contentWidth - 8))}
+                                </Text>
+                              ) : null}
+                              {tc.diffText ? (
+                                <Ansi>{renderDiffAnsi(tc.diffText, Math.max(16, contentWidth - 4))}</Ansi>
+                              ) : null}
+                            </Box>
+                          </Box>
+                        ))}
+                      </Box>
+                    ) : null}
+                    {fileChanges.length > 0 ? (
+                      <Box flexDirection="column" marginTop={1}>
+                        {fileChanges.map((change, index) => (
+                          <Box key={`${change.path}:${index}`} flexDirection="row" gap={1}>
+                            <Text color={THEME.cyan}>±</Text>
+                            <Text wrap="truncate-end">
+                              {fitWidth(change.path, Math.max(12, contentWidth - 24))}
+                            </Text>
+                            {typeof change.added === 'number' ? (
+                              <Text color={THEME.emerald}>+{change.added}</Text>
+                            ) : null}
+                            {typeof change.removed === 'number' ? (
+                              <Text color={THEME.coral}>-{change.removed}</Text>
+                            ) : null}
+                            {change.status ? <Text dim={true}>{change.status}</Text> : null}
+                          </Box>
+                        ))}
+                      </Box>
+                    ) : null}
+                  </Box>
+                ) : (
+                  <Box
+                    flexDirection="row"
+                    marginBottom={msg.text ? 1 : 0}
+                    onClick={() => setShowToolDetails(prev => !prev)}
+                  >
+                    <Text dim={true} wrap="truncate-end">{summaryLine}</Text>
+                    {failedTools > 0 ? (
+                      <Text color={THEME.coral}>{failureSuffix}</Text>
+                    ) : null}
+                  </Box>
+                )
+              ) : null}
               {msg.text ? (
                 <Box flexDirection="column">
                   <Ansi>{renderMarkdownAnsi(msg.text, contentWidth)}</Ansi>
                 </Box>
               ) : null}
               {msg.error ? <Text color={THEME.coral}>✕ {msg.error}</Text> : null}
-              {msg.toolCalls && msg.toolCalls.length > 0 ? (
-                <Box flexDirection="column" marginTop={msg.text ? 1 : 0}>
-                  {msg.toolCalls.map(tc => (
-                    <Box
-                      key={tc.id}
-                      flexDirection="column"
-                      onClick={() => setToolsExpanded(prev => !prev)}
-                    >
-                      <Box flexDirection="row" gap={1}>
-                        <Text color={statusToneColor(tc.status)}>{statusDot(tc.status)}</Text>
-                        <Text bold={true}>{tc.name}</Text>
-                        {tc.summary ? (
-                          <Text dim={true}>{fitWidth(tc.summary, Math.max(12, contentWidth - 26))}</Text>
-                        ) : null}
-                      </Box>
-                      {toolsExpanded ? (
-                        <Box paddingLeft={2} flexDirection="column">
-                          {tc.inputPreview ? (
-                            <Text dim={true}>
-                              in: {fitWidth(tc.inputPreview, Math.max(16, contentWidth - 8))}
-                            </Text>
-                          ) : null}
-                          {tc.outputPreview ? (
-                            <Text>
-                              out: {fitWidth(tc.outputPreview, Math.max(16, contentWidth - 8))}
-                            </Text>
-                          ) : null}
-                          {tc.diffText ? (
-                            <Ansi>{renderDiffAnsi(tc.diffText, Math.max(16, contentWidth - 4))}</Ansi>
-                          ) : null}
-                        </Box>
-                      ) : null}
-                    </Box>
-                  ))}
-                </Box>
-              ) : null}
             </Box>
           );
         })}
@@ -588,6 +687,17 @@ export function ChatView({
                 {fitWidth(state.streamingActivity || '正在思考...', Math.max(16, contentWidth - 8))}
               </Text>
             </Box>
+            {liveToolCalls.map(tc => (
+              <Box key={tc.id} flexDirection="row" gap={1}>
+                <Text color={statusToneColor(tc.status)}>{statusDot(tc.status)}</Text>
+                <Text dim={true} wrap="truncate-end">
+                  {fitWidth(
+                    `${tc.name}${tc.summary ? ` · ${tc.summary}` : ''}`,
+                    Math.max(12, contentWidth - 2),
+                  )}
+                </Text>
+              </Box>
+            ))}
             {state.streamingText ? (
               <Ansi>{renderMarkdownAnsi(state.streamingText, contentWidth)}</Ansi>
             ) : null}
@@ -781,6 +891,10 @@ export function ChatView({
           onExtraKey={handleExtraKey}
         />
 
+        <Box flexDirection="row" paddingX={1} height={1} flexShrink={0}>
+          <ContextBar usage={state.contextUsage} width={Math.max(1, columns - 4)} />
+        </Box>
+
         <Box flexDirection="row" paddingX={1}>
           <ModelEffortControls
             modelName={modelName}
@@ -792,9 +906,17 @@ export function ChatView({
         </Box>
 
         {(() => {
+          const footerStatus = [
+            boundProjectNodeId ? nodeName : null,
+            state.backgroundRuns.length > 0 ? `后台 ${state.backgroundRuns.length} (/bg)` : null,
+            connWarn,
+            'Ctrl+S 蜂群',
+          ]
+            .filter(Boolean)
+            .join(' · ');
           const footerPair = fitHeaderPair(
             `${activeProfile ? `${activeProfile.name} · ` : ''}${formatShortPath(activeProject?.root ?? state.cwd)}`,
-            `${nodeName}${state.backgroundRuns.length > 0 ? ` · 后台 ${state.backgroundRuns.length} (/bg)` : ''}${connWarn ? ` · ${connWarn}` : ''} · Ctrl+S 蜂群`,
+            footerStatus,
             Math.max(20, columns - 4),
           );
           return (

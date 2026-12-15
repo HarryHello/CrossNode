@@ -6,6 +6,7 @@ export { isModifiedKey } from '../core/keys.js';
 export const THEME = {
   accent: '#D6FA65',
   accentSoft: '#B9E63E',
+  userText: '#F08A5D',
   emerald: '#45C982',
   amber: '#E8B84B',
   coral: '#EB6565',

@@ -15,6 +15,8 @@ const bundle = await build({
       import { cellAt } from './ink/screen.ts';
       import { Box, Text } from './ui-engine.ts';
       import { useState } from 'react';
+      import chalk from 'chalk';
+      chalk.level = 3;
       import { LaunchpadView } from './ui/LaunchpadView.tsx';
       import { PromptBox } from './ui/PromptBox.tsx';
       import StdinContext from './ink/components/StdinContext.js';
@@ -43,6 +45,12 @@ const bundle = await build({
           option: false, super: false, sequence: sequence ?? '', raw: sequence ?? '', isPasted: false,
         }));
       }
+      function pressCtrl(name) {
+        emitter.emit('input', new InputEvent({
+          kind: 'key', fn: false, name, ctrl: true, meta: false, shift: false,
+          option: false, super: false, sequence: '', raw: '', isPasted: false,
+        }));
+      }
       export function editor(value, columns, maxRows) {
         return frame(<PromptBox value={value} isActive commands={commands} popupPosition="above"
           onChange={()=>{}} onSubmit={()=>{}} width={columns} maxRows={maxRows}/>, columns);
@@ -56,6 +64,7 @@ const bundle = await build({
         const container = reconciler.createContainer(root, LegacyRoot, null, false, null, 'tui-layout-stage',
           () => {}, () => {}, () => {}, () => {});
         let output;
+        let lastScreen;
         const stage = {
           root,
           paint(element, columns) {
@@ -71,8 +80,14 @@ const bundle = await build({
             resetLayoutShifted();
             renderNodeToOutput(root, output, { prevScreen: undefined });
             const rendered = output.get();
+            lastScreen = rendered;
             return Array.from({length: height}, (_, y) =>
               Array.from({length: columns}, (_, x) => cellAt(rendered, x, y).char));
+          },
+          styleAt(x, y) {
+            if (!lastScreen) return '';
+            const cell = cellAt(lastScreen, x, y);
+            return cell ? stylePool.get(cell.styleId).map(code => code.code).join('') : '';
           },
           clickText(text) {
             const nodeText = node => node.nodeName === '#text'
@@ -163,6 +178,45 @@ const bundle = await build({
         } : null;
         stage.unmount();
         return { frame, declaration: report };
+      }
+      export function chatWithKeys(columns, rows, extra, keys = []) {
+        const stage = createStage();
+        const state = makeState('chat', null, extra);
+        const element = <StdinContext.Provider value={stdinValue}>
+          <Box width={columns} height={rows} flexDirection="column">
+            <TerminalSizeContext.Provider value={{columns,rows}}>
+              <ChatView state={state} actions={store.actions} commands={commands} draft="" setDraft={()=>{}}
+                editingInterjectionId={null} setEditingInterjectionId={()=>{}} columns={columns} rows={rows}
+                isActive onRequestNewSession={()=>{}} onOpenModelPicker={()=>{}}/>
+            </TerminalSizeContext.Provider>
+          </Box>
+        </StdinContext.Provider>;
+        const before = stage.paint(element, columns);
+        for (const key of keys) {
+          if (key === 'ctrl+t') pressCtrl('t');
+          else if (key === 'ctrl+p') pressCtrl('p');
+          stage.paint(element, columns);
+        }
+        const after = stage.paint(element, columns);
+        stage.unmount();
+        return { before, after };
+      }
+      export function styledChat(columns, rows, extra = {}) {
+        const stage = createStage();
+        const state = makeState('chat', null, extra);
+        const element = <StdinContext.Provider value={stdinValue}>
+          <Box width={columns} height={rows} flexDirection="column">
+            <TerminalSizeContext.Provider value={{columns,rows}}>
+              <ChatView state={state} actions={store.actions} commands={commands} draft="" setDraft={()=>{}}
+                editingInterjectionId={null} setEditingInterjectionId={()=>{}} columns={columns} rows={rows}
+                isActive onRequestNewSession={()=>{}} onOpenModelPicker={()=>{}}/>
+            </TerminalSizeContext.Provider>
+          </Box>
+        </StdinContext.Provider>;
+        const frame = stage.paint(element, columns);
+        const styles = frame.map((row, y) => row.map((_, x) => stage.styleAt(x, y)));
+        stage.unmount();
+        return { frame, styles };
       }
       export function clickPromptControls(view, columns, rows, text) {
         const stage = createStage();
@@ -323,7 +377,7 @@ compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])(
 type Frame = string[][];
 const {
   nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows,
-  promptCursorReport, overlayCursorReport, clickPromptControls,
+  promptCursorReport, overlayCursorReport, clickPromptControls, chatWithKeys, styledChat,
 } = mod.exports as {
   nested(width: string, direction: string): Frame;
   render(columns: number, view: string, overlay: string | null, rows?: number, extra?: object): Frame;
@@ -370,6 +424,17 @@ const {
     rows: number,
     text: string,
   ): { frame: Frame; after: Frame; clicked: boolean; pickerOpened: number; effortCycles: number };
+  chatWithKeys(
+    columns: number,
+    rows: number,
+    extra: object,
+    keys?: string[],
+  ): { before: Frame; after: Frame };
+  styledChat(
+    columns: number,
+    rows: number,
+    extra?: object,
+  ): { frame: Frame; styles: string[][] };
 };
 
 // Keep the spacer cell after wide glyphs so indexes are terminal columns.
@@ -659,4 +724,157 @@ test('modal text inputs also report their native cursor cell', () => {
     assert.equal(report.declaration.absoluteY, marker.y, overlay);
     assert.equal(report.declaration.visible, true, overlay);
   }
+});
+
+test('user prompt text is colored distinctly from assistant markdown', () => {
+  const messages = [
+    { id: 'u1', role: 'user', text: '用户问题正文' },
+    { id: 'a1', role: 'assistant', text: '助手回答正文' },
+  ];
+  const { frame, styles } = styledChat(100, 30, { messages });
+  const userRow = frame.findIndex(row => row.join('').includes('用户问题正文'));
+  assert.ok(userRow >= 0);
+  const userX = frame[userRow]!.indexOf('用');
+  assert.ok(styles[userRow]![userX]!.includes('240;138;93'), styles[userRow]![userX]);
+  const prefixX = frame[userRow]!.indexOf('❯');
+  assert.ok(prefixX >= 0);
+  assert.ok(styles[userRow]![prefixX]!.includes('240;138;93'));
+  const assistantRow = frame.findIndex(row => row.join('').includes('助手回答正文'));
+  assert.ok(assistantRow >= 0);
+  const assistantX = frame[assistantRow]!.indexOf('助');
+  assert.ok(!styles[assistantRow]![assistantX]!.includes('240;138;93'));
+});
+
+test('completed assistant turns collapse tool activity above the reply and expand with Ctrl+T', () => {
+  const messages = [
+    { id: 'u1', role: 'user', text: '问题' },
+    {
+      id: 'a1',
+      role: 'assistant',
+      text: '最终回答正文',
+      status: 'completed',
+      toolCalls: [
+        {
+          id: 't1',
+          name: 'read_file',
+          status: 'completed',
+          summary: 'a.ts',
+          inputPreview: '{"path":"a.ts"}',
+          outputPreview: 'ok',
+          diffText: '+ const x = 1;',
+        },
+        {
+          id: 't2',
+          name: 'swarm_post',
+          status: 'failed',
+          summary: '发送失败',
+          inputPreview: '{"body":"hi"}',
+          outputPreview: 'error',
+        },
+      ],
+      fileChanges: [
+        { path: 'packages/a.ts', added: 12, removed: 3, status: 'modified' },
+        { path: 'packages/b.ts', added: 1, removed: 0, status: 'added' },
+      ],
+    },
+  ];
+  const { before, after } = chatWithKeys(100, 30, { messages }, ['ctrl+t']);
+  const beforeText = linesOf(before);
+  assert.match(beforeText, /▸ 2 次工具调用 · 2 个文件改动/);
+  assert.match(beforeText, /\(Ctrl\+T 展开\)/);
+  assert.match(beforeText, /· 1 失败/);
+  assert.ok(beforeText.indexOf('次工具调用') < beforeText.indexOf('最终回答正文'));
+  assert.doesNotMatch(beforeText, /read_file|swarm_post|packages\/a\.ts/);
+
+  const afterText = linesOf(after);
+  assert.match(afterText, /\(Ctrl\+T 收起\)/);
+  assert.match(afterText, /read_file/);
+  assert.match(afterText, /swarm_post/);
+  assert.match(afterText, /packages\/a\.ts/);
+  assert.match(afterText, /\+12/);
+  assert.match(afterText, /-3/);
+  assert.ok(afterText.indexOf('read_file') < afterText.indexOf('最终回答正文'));
+  assert.ok(afterText.indexOf('packages/a.ts') < afterText.indexOf('最终回答正文'));
+
+  const styled = styledChat(100, 30, { messages });
+  const failRow = styled.frame.findIndex(row => row.join('').includes('失败'));
+  assert.ok(failRow >= 0);
+  const failX = styled.frame[failRow]!.indexOf('失');
+  assert.ok(styled.styles[failRow]![failX]!.includes('235;101;101'), styled.styles[failRow]![failX]);
+});
+
+test('context bar shows usage, threshold colors and an honest unavailable state without overflow', () => {
+  for (const [columns, rows] of [[48, 16], [80, 24], [100, 30]] as const) {
+    const frame = render(columns, 'chat', null, rows, {
+      contextUsage: {
+        usedTokens: 11000,
+        windowTokens: 1_000_000,
+        usedPercent: 1.1,
+        quality: 'exact',
+      },
+    });
+    assert.equal(frame.length, rows);
+    checkBorders(frame);
+    const text = linesOf(frame);
+    assert.match(text, /11k\/1\.0M 1\.1%/);
+    assert.match(text, /说点什么[\s\S]*11k\/1\.0M 1\.1%[\s\S]*Ctrl\+S/);
+  }
+
+  for (const [percent, rgb] of [[10, '214;250;101'], [80, '245;158;11'], [95, '239;68;68']] as const) {
+    const { frame, styles } = styledChat(80, 24, {
+      contextUsage: {
+        usedTokens: 50000,
+        windowTokens: 100000,
+        usedPercent: percent,
+        quality: 'exact',
+      },
+    });
+    let barX = -1;
+    let barY = -1;
+    outer: for (let y = 0; y < frame.length; y++) {
+      for (let x = 0; x < frame[y]!.length; x++) {
+        if (frame[y]![x] === '━') {
+          barX = x;
+          barY = y;
+          break outer;
+        }
+      }
+    }
+    assert.ok(barX >= 0 && barY >= 0, `bar missing at ${percent}%`);
+    assert.ok(styles[barY]![barX]!.includes(rgb), `percent ${percent}: ${styles[barY]![barX]}`);
+  }
+
+  for (const contextUsage of [
+    null,
+    { usedTokens: null, windowTokens: null, usedPercent: null, quality: 'unavailable' },
+  ]) {
+    const { frame, styles } = styledChat(80, 24, { contextUsage });
+    const text = linesOf(frame);
+    assert.match(text, /ctx —/);
+    assert.doesNotMatch(text, /\d+%/);
+    let barCells = 0;
+    for (let y = 0; y < frame.length; y++) {
+      for (let x = 0; x < frame[y]!.length; x++) {
+        if (frame[y]![x] !== '━') continue;
+        barCells++;
+        assert.ok(styles[y]![x]!.includes('59;66;82'), `${x},${y}: ${styles[y]![x]}`);
+      }
+    }
+    assert.ok(barCells > 0);
+  }
+});
+
+test('chat footer only shows a remote node when the conversation project is bound to it', () => {
+  const remoteNode = { id: 'rainyun', name: 'rainyun', kind: 'ssh', status: 'connected' };
+  const local = render(100, 'chat', null, 30, {
+    nodes: [remoteNode],
+    projects: [{ id: 'demo', name: 'CrossNode', root: '/demo', nodeId: 'local' }],
+  });
+  assert.doesNotMatch(linesOf(local), /rainyun/);
+
+  const bound = render(100, 'chat', null, 30, {
+    nodes: [remoteNode],
+    projects: [{ id: 'demo', name: 'CrossNode', root: '/demo', nodeId: 'rainyun' }],
+  });
+  assert.match(linesOf(bound), /rainyun/);
 });
