@@ -6,6 +6,7 @@ import { createReadStream } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { z } from 'zod';
+import { TerminalPathService } from './terminal-path.ts';
 import { CrossnodeError, fail, publicError } from '../contracts/src/index.ts';
 import { markRequestRejected } from '../contracts/src/request-outcome.ts';
 import { canonical, hash } from '../p0-host/src/hash.ts';
@@ -209,6 +210,7 @@ export class WorkbenchServer {
     }
   >();
   private rpcGuard?: (method: string, params: Record<string, unknown>) => void;
+  private readonly terminalPath = new TerminalPathService();
   private readonly allowWsTransport: boolean;
   constructor(
     host: Host,
@@ -698,6 +700,15 @@ export class WorkbenchServer {
             );
           if (req.headers['x-crossnode-control'] !== '1')
             fail('SCOPE_DENIED', 'Control requests require a same-origin client.');
+          if (url.pathname === '/api/v1/terminal/path') {
+            // A desktop attached to a headless host also has a local owner cookie.
+            if (bearer || this.rpcGuard || req.socket.remoteAddress !== '127.0.0.1')
+              fail('SCOPE_DENIED', 'Terminal settings require a local owner session.');
+            if (req.method === 'GET') {
+              json(200, await this.terminalPath.status());
+              return;
+            }
+          }
           if (req.method === 'GET' && url.pathname === '/api/v1/tui/status') {
             const activeWork = this.hasActiveWork();
             this.idleDurationMs(activeWork);
@@ -1416,6 +1427,12 @@ export class WorkbenchServer {
           }
           if (bytes > 4 * 1024 * 1024 && !['artifacts.import_file', 'character_media.import'].includes((body as { method?: string })?.method ?? ''))
             fail('OUTPUT_LIMIT', 'Request too large.');
+          if (url.pathname === '/api/v1/terminal/path') {
+            const request = z.object({ action: z.enum(['install', 'remove']) }).strict().safeParse(body);
+            if (!request.success) fail('INVALID_REQUEST', 'Expected only an install or remove action.');
+            json(200, await this.terminalPath.mutate(request.data.action));
+            return;
+          }
           if (url.pathname === '/api/v1/events/mux') {
             const command = muxControlSchema.parse(body);
             const mux = this.muxStreams.get(command.mux_id);

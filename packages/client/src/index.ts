@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import type { procedures, Procedure } from '../../coordinator/src/contracts.ts';
-import type { RpcData } from './types.ts';
+import type { RpcData, TerminalPathActionResult, TerminalPathStatus } from './types.ts';
 import type { StreamEvent, SessionEvent } from './types.ts';
 import { EventMuxClient } from './mux.ts';
 import type { MuxChannelSpec } from './mux.ts';
@@ -11,6 +11,9 @@ export type { MuxChannelSource, MuxChannelSpec } from './mux.ts';
 export { WorkbenchWsClient, WsFallbackError } from './ws.ts';
 export type { WorkbenchWsClientOptions, WsTransportStats } from './ws.ts';
 export type {
+  TerminalPathState,
+  TerminalPathActionResult,
+  TerminalPathStatus,
   RpcData,
   ProjectSummary,
   Session,
@@ -354,6 +357,22 @@ export class CrossnodeClient {
       );
     }
     return parseRpcEnvelope<T>(value, requestId, response.status);
+  }
+  async getTerminalPathStatus(signal?: AbortSignal): Promise<TerminalPathStatus> {
+    const response = await fetch(this.base + '/terminal/path', {
+      credentials: 'same-origin', redirect: 'error', headers: this.headers, signal,
+    });
+    if (!response.ok) return responseError(response, '');
+    return response.json();
+  }
+  async mutateTerminalPath(action: 'install' | 'remove', signal?: AbortSignal): Promise<TerminalPathActionResult> {
+    const response = await fetch(this.base + '/terminal/path', {
+      method: 'POST', credentials: 'same-origin', redirect: 'error',
+      headers: { ...this.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }), signal,
+    });
+    if (!response.ok) return responseError(response, '');
+    return response.json();
   }
   async writeChatStorage(
     key: string,

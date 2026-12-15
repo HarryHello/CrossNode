@@ -1,4 +1,5 @@
 import { WordWrapSettings } from './ui-word-wrap.tsx';
+import { TerminalSettingsSection } from './view-system-terminal.tsx';
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { mutate, read, type Data } from './lib-api.ts';
 import { reloadCapabilities, useCapabilities } from './lib-caps.ts';
@@ -135,9 +136,10 @@ function FontFamilyForm({
   );
 }
 
-type SettingsSection = 'preferences' | 'animations' | 'archive' | 'data' | 'help' | 'updates';
+type SettingsSection = 'preferences' | 'terminal' | 'animations' | 'archive' | 'data' | 'help' | 'updates';
 const sections: Array<{ id: SettingsSection; label: string }> = liveMessages(() => ([
   { id: 'preferences', label: t('偏好设置', 'Preferences') },
+  { id: 'terminal', label: t('终端', 'Terminal') },
   { id: 'animations', label: t('角色与动画', 'Characters & animations') },
   { id: 'archive', label: t('归档与回收站', 'Archive & Trash') },
   { id: 'data', label: t('数据与备份', 'Data & backups') },
@@ -177,6 +179,8 @@ export function SystemView() {
       <div className="settings-content">
         {section === 'preferences' ? (
           <Preferences />
+        ) : section === 'terminal' ? (
+          <TerminalSettingsSection />
         ) : section === 'animations' ? (
           <AnimationSettings />
         ) : section === 'archive' ? (
