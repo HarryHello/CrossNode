@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiAgentProvider, TuiState } from '../core/types.js';
 import { THEME, visibleRows, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
+import { measureEndCaret, useInputCursor } from './input-cursor.ts';
 
 const PROVIDERS: readonly TuiAgentProvider[] = [
   'claude',
@@ -257,6 +258,24 @@ export function AgentsManagerOverlay({
   const discLeftMax = Math.max(12, innerWidth - discRightMax - 2);
   const profRightMax = Math.min(38, Math.floor(innerWidth * 0.48));
   const profLeftMax = Math.max(12, innerWidth - profRightMax - 2);
+  const fieldLabels = ['名称: ', '可执行文件(可选): ', '默认模型(可选): ', '思考力度(可选): '];
+  const fieldValues = [nameInput, execInput, modelInput, effortInput];
+  const fieldHints = [
+    `${chosenProvider}-local (默认)`,
+    '(自动探测)',
+    '(留空使用默认)',
+    '(low/medium/high/max)',
+  ];
+  const safeFieldIdx = Math.min(3, Math.max(0, fieldIdx));
+  const agentsCaret = measureEndCaret(
+    `▸ ${fieldLabels[safeFieldIdx]}${fieldValues[safeFieldIdx] || fieldHints[safeFieldIdx]}`,
+    innerWidth,
+  );
+  const agentsCursorRef = useInputCursor(
+    isActive && mode === 'add',
+    agentsCaret.line,
+    agentsCaret.column,
+  );
 
   return (
     <Box
@@ -340,19 +359,19 @@ export function AgentsManagerOverlay({
               })}
             </Box>
             <Box flexDirection="column" marginTop={1}>
-              <Text color={fieldIdx === 0 ? THEME.accent : undefined}>
+              <Text ref={fieldIdx === 0 ? agentsCursorRef : undefined} color={fieldIdx === 0 ? THEME.accent : undefined}>
                 {fieldIdx === 0 ? '▸ ' : '  '}名称: {nameInput || `${chosenProvider}-local (默认)`}
                 {fieldIdx === 0 ? '▌' : ''}
               </Text>
-              <Text color={fieldIdx === 1 ? THEME.accent : undefined}>
+              <Text ref={fieldIdx === 1 ? agentsCursorRef : undefined} color={fieldIdx === 1 ? THEME.accent : undefined}>
                 {fieldIdx === 1 ? '▸ ' : '  '}可执行文件(可选): {execInput || '(自动探测)'}
                 {fieldIdx === 1 ? '▌' : ''}
               </Text>
-              <Text color={fieldIdx === 2 ? THEME.accent : undefined}>
+              <Text ref={fieldIdx === 2 ? agentsCursorRef : undefined} color={fieldIdx === 2 ? THEME.accent : undefined}>
                 {fieldIdx === 2 ? '▸ ' : '  '}默认模型(可选): {modelInput || '(留空使用默认)'}
                 {fieldIdx === 2 ? '▌' : ''}
               </Text>
-              <Text color={fieldIdx === 3 ? THEME.accent : undefined}>
+              <Text ref={fieldIdx === 3 ? agentsCursorRef : undefined} color={fieldIdx === 3 ? THEME.accent : undefined}>
                 {fieldIdx === 3 ? '▸ ' : '  '}思考力度(可选): {effortInput || '(low/medium/high/max)'}
                 {fieldIdx === 3 ? '▌' : ''}
               </Text>
@@ -535,6 +554,12 @@ export function ProjectManagerOverlay({
   );
   const projRightMax = Math.min(30, Math.floor(innerWidth * 0.44));
   const projLeftMax = Math.max(12, innerWidth - projRightMax - 2);
+  const projectCaret = measureEndCaret(`❯ ${pathInput}`, innerWidth);
+  const projectCursorRef = useInputCursor(
+    isActive && mode === 'add_path',
+    projectCaret.line,
+    projectCaret.column,
+  );
 
   return (
     <Box
@@ -573,7 +598,7 @@ export function ProjectManagerOverlay({
         ) : mode === 'add_path' ? (
           <Box flexDirection="column" marginTop={1}>
             <Text color={THEME.accent}>输入目录绝对路径:</Text>
-            <Text>
+            <Text ref={projectCursorRef}>
               ❯ {pathInput}▌
             </Text>
             <Box marginTop={1}>

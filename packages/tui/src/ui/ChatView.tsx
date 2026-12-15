@@ -5,6 +5,7 @@ import {
   Box,
   ScrollBox,
   Text,
+  stringWidth,
   type InputEvent,
   type Key,
   type ScrollBoxHandle,
@@ -16,7 +17,9 @@ import type {
   TuiState,
 } from '../core/types.js';
 import { BrandArt } from './BrandArt.js';
+import { ModelEffortControls } from './ModelEffortControls.js';
 import { PromptBox, type SlashCommandItem } from './PromptBox.js';
+import { useInputCursor } from './input-cursor.ts';
 import { renderDiffAnsi, renderMarkdownAnsi } from './markdown.js';
 import {
   THEME,
@@ -42,6 +45,7 @@ export interface ChatViewProps {
   rows: number;
   isActive: boolean;
   onRequestNewSession: (stagedText?: string) => void;
+  onOpenModelPicker: () => void;
 }
 
 export function ChatView({
@@ -56,6 +60,7 @@ export function ChatView({
   rows,
   isActive,
   onRequestNewSession,
+  onOpenModelPicker,
 }: ChatViewProps): React.JSX.Element {
   const scrollRef = useRef<ScrollBoxHandle>(null);
   const [contextExpanded, setContextExpanded] = useState(false);
@@ -422,7 +427,30 @@ export function ChatView({
     (showExtras && state.interjections.length ? 1 + Math.min(2, state.interjections.length) : 0) +
     (activeApproval ? 3 : 0);
   const optionRows = Math.max(1, rows - stripRows - 11);
-  const promptRows = activeQuestion ? 3 : Math.max(3, rows - stripRows - 3);
+  const promptRows = activeQuestion ? 3 : Math.max(3, rows - stripRows - 4);
+  const questionInputPrefix = currentQuestionItem?.secret ? '密钥输入: ' : '回复: ';
+  const questionInputText = currentQuestionItem?.secret
+    ? '*'.repeat(Array.from(currentCustomDraft).length)
+    : currentCustomDraft;
+  const questionInputWidth = Math.max(1, columns - 6);
+  const questionInputCursor = {
+    line: 0,
+    column: Math.max(
+      0,
+      Math.min(
+        questionInputWidth,
+        stringWidth(`${questionInputPrefix}${questionInputText}▌`),
+      ) - 1,
+    ),
+  };
+  const questionCustomCursorActive = Boolean(
+    activeQuestion && effectiveCustomMode && draft.length === 0,
+  );
+  const questionCursorRef = useInputCursor(
+    isActive && questionCustomCursorActive,
+    questionInputCursor.line,
+    questionInputCursor.column,
+  );
 
   return (
     <Box flexDirection="column" flexGrow={1} flexBasis={0} width={columns}>
@@ -655,7 +683,7 @@ export function ChatView({
             <Text bold={true}>{fitWidth(activeQuestion.prompt, contentWidth - 2)}</Text>
           ) : null}
           {effectiveCustomMode ? (
-            <Text color={THEME.cyan} wrap="truncate-start">
+            <Text ref={questionCursorRef} color={THEME.cyan} wrap="truncate-start">
               {currentQuestionItem?.secret ? '密钥输入: ' : '回复: '}
               {currentQuestionItem?.secret
                 ? '*'.repeat(Array.from(currentCustomDraft).length)
@@ -745,6 +773,7 @@ export function ChatView({
           }
           borderColor={editingInterjectionId ? THEME.cyan : THEME.border}
           isActive={isActive}
+          declareCursor={!questionCustomCursorActive}
           onEscapeWhenEmpty={handleEscapeWhenEmpty}
           onClearDraft={handleClearDraft}
           onPaste={handlePaste}
@@ -752,9 +781,19 @@ export function ChatView({
           onExtraKey={handleExtraKey}
         />
 
+        <Box flexDirection="row" paddingX={1}>
+          <ModelEffortControls
+            modelName={modelName}
+            effortName={effortName}
+            columns={columns}
+            onOpenModelPicker={onOpenModelPicker}
+            onCycleEffort={() => void actions.cycleReasoningEffort()}
+          />
+        </Box>
+
         {(() => {
           const footerPair = fitHeaderPair(
-            `${activeProfile ? `${activeProfile.name} · ` : ''}${modelName} · ${effortName} · ${formatShortPath(activeProject?.root ?? state.cwd)}`,
+            `${activeProfile ? `${activeProfile.name} · ` : ''}${formatShortPath(activeProject?.root ?? state.cwd)}`,
             `${nodeName}${state.backgroundRuns.length > 0 ? ` · 后台 ${state.backgroundRuns.length} (/bg)` : ''}${connWarn ? ` · ${connWarn}` : ''} · Ctrl+S 蜂群`,
             Math.max(20, columns - 4),
           );

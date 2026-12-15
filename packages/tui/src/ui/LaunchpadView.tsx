@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState } from '../core/types.js';
 import { BrandArt } from './BrandArt.js';
+import { ModelEffortControls } from './ModelEffortControls.js';
 import { PromptBox, type SlashCommandItem } from './PromptBox.js';
 import { THEME, clampIndex, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
 
@@ -15,6 +16,7 @@ export interface LaunchpadViewProps {
   rows: number;
   isActive: boolean;
   onRequestNewSession: (stagedText?: string) => void;
+  onOpenModelPicker: () => void;
 }
 
 interface QuickLink {
@@ -35,9 +37,15 @@ export function LaunchpadView({
   rows,
   isActive,
   onRequestNewSession,
+  onOpenModelPicker,
 }: LaunchpadViewProps): React.JSX.Element {
   const [focusZone, setFocusZone] = useState<'input' | 'links'>('input');
   const [linkIdx, setLinkIdx] = useState(0);
+
+  const activeProfile =
+    state.profiles.find(p => p.id === state.selectedProfileId) ?? state.profiles[0] ?? null;
+  const modelName = state.selectedModel ?? activeProfile?.model ?? 'default';
+  const effortName = state.selectedReasoningEffort ?? activeProfile?.reasoningEffort ?? 'standard';
 
   const latestConv = useMemo(() => {
     if (state.conversations.length > 0) return state.conversations[0] ?? null;
@@ -165,7 +173,7 @@ export function LaunchpadView({
   const inputWidth = Math.max(1, Math.min(columns - 6, 76));
   const compactHero = columns < 62 || rows < 28 || (draft.length > 0 && rows < 36);
   const showTips = rows >= 22;
-  const promptRows = rows - (compactHero ? 1 : 12) - (showTips ? 4 : 0) - 6;
+  const promptRows = rows - (compactHero ? 1 : 12) - (showTips ? 4 : 0) - 7;
   const cwdHintColor =
     state.cwdResolution.kind === 'exact_single'
       ? THEME.accent
@@ -199,6 +207,14 @@ export function LaunchpadView({
             borderColor={THEME.border}
             isActive={isActive && focusZone === 'input'}
             onDownAtBottom={() => setFocusZone('links')}
+          />
+
+          <ModelEffortControls
+            modelName={modelName}
+            effortName={effortName}
+            columns={columns}
+            onOpenModelPicker={onOpenModelPicker}
+            onCycleEffort={() => void actions.cycleReasoningEffort()}
           />
 
           <Box

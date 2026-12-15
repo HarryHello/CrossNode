@@ -19,6 +19,7 @@ import {
   statusDot,
   statusToneColor,
 } from './theme.js';
+import { measureEndCaret, useInputCursor } from './input-cursor.ts';
 
 export interface OverlaysProps {
   state: TuiState;
@@ -73,6 +74,25 @@ export function Overlays({
   const panelWidth = Math.max(1, Math.min(columns - 4, 96));
   const innerWidth = Math.max(1, panelWidth - 4);
   const listHeight = Math.max(2, rows - 12);
+  const inputCaretWidth = Math.max(1, innerWidth - 4);
+  const paletteCaret = measureEndCaret(`❯ ${paletteQuery}`, inputCaretWidth);
+  const sessionCaret = measureEndCaret(`过滤: ${sessionQuery}`, inputCaretWidth);
+  const memoryCaret = measureEndCaret(`关键词: ${memQuery}`, inputCaretWidth);
+  const paletteCursorRef = useInputCursor(
+    overlay === 'command_palette',
+    1 + paletteCaret.line,
+    2 + paletteCaret.column,
+  );
+  const sessionCursorRef = useInputCursor(
+    overlay === 'session_picker',
+    1 + sessionCaret.line,
+    2 + sessionCaret.column,
+  );
+  const memoryCursorRef = useInputCursor(
+    overlay === 'memory_history' && memFocus === 'input',
+    1 + memoryCaret.line,
+    2 + memoryCaret.column,
+  );
 
   const activeConv = useMemo(
     () => state.conversations.find(c => c.id === state.activeConversationId) ?? null,
@@ -641,7 +661,7 @@ export function Overlays({
                   {hdr.right}
                 </Text>
               </Box>
-              <Box borderStyle="round" borderColor={THEME.border} paddingX={1}>
+              <Box ref={paletteCursorRef} borderStyle="round" borderColor={THEME.border} paddingX={1}>
                 <Text>
                   ❯ {paletteQuery}
                   <Text color={THEME.accent}>▌</Text>
@@ -709,7 +729,7 @@ export function Overlays({
                   {fitWidth(rightHint, rightHintMax)}
                 </Text>
               </Box>
-              <Box borderStyle="round" borderColor={THEME.border} paddingX={1}>
+              <Box ref={sessionCursorRef} borderStyle="round" borderColor={THEME.border} paddingX={1}>
                 <Text>
                   过滤: {sessionQuery}
                   <Text color={THEME.accent}>▌</Text>
@@ -927,6 +947,7 @@ export function Overlays({
                 </Text>
               </Box>
               <Box
+                ref={memoryCursorRef}
                 borderStyle="round"
                 borderColor={memFocus === 'input' ? THEME.borderActive : THEME.border}
                 paddingX={1}

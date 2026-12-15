@@ -12,6 +12,11 @@ import {
   type Key,
 } from '../ui-engine.js';
 import { THEME, visibleRows, clampIndex, fitWidth, isModifiedKey } from './theme.js';
+import {
+  INPUT_WRAP_OPTIONS,
+  useInputCursor,
+  type CaretOffset,
+} from './input-cursor.ts';
 
 export interface SlashCommandItem {
   cmd: string;
@@ -31,6 +36,7 @@ export interface PromptBoxProps {
   placeholder?: string;
   borderColor?: Color;
   isActive: boolean;
+  declareCursor?: boolean;
   onEscapeWhenEmpty?: () => void;
   onClearDraft?: () => void;
   onPaste?: (text: string) => boolean;
@@ -140,6 +146,49 @@ function renderInputDisplay(
     .join('\n');
 }
 
+function measurePromptCaret(
+  value: string,
+  cursor: number,
+  focused: boolean,
+  innerWidth: number,
+): CaretOffset {
+  if (!value) return { line: 0, column: stringWidth('❯ ') };
+  const before = value.slice(0, cursor);
+  const beforeLines = before.split('\n');
+  const cursorLine = beforeLines.length - 1;
+  const colInLine = (beforeLines[cursorLine] ?? '').length;
+  const logicalLines = value.split('\n');
+  let rowBase = 0;
+  for (let i = 0; i <= cursorLine; i++) {
+    const line = logicalLines[i] ?? '';
+    const prefix = i === 0 ? '❯ ' : '  ';
+    const atLineEnd = i === cursorLine && (cursor >= value.length || value[cursor] === '\n');
+    const marker = focused && atLineEnd ? '▌' : '';
+    const wrapped = wrapAnsi(
+      prefix + line + marker,
+      Math.max(1, innerWidth),
+      INPUT_WRAP_OPTIONS,
+    ).split('\n');
+    if (i < cursorLine) {
+      rowBase += wrapped.length;
+      continue;
+    }
+    const caretOffset = stringWidth(prefix) + stringWidth(line.slice(0, colInLine));
+    let acc = 0;
+    for (let j = 0; j < wrapped.length; j++) {
+      const segmentWidth = stringWidth(wrapped[j] ?? '');
+      if (caretOffset < acc + segmentWidth || j === wrapped.length - 1) {
+        return {
+          line: rowBase + j,
+          column: Math.max(0, Math.min(segmentWidth, caretOffset - acc)),
+        };
+      }
+      acc += segmentWidth;
+    }
+  }
+  return { line: 0, column: 0 };
+}
+
 export function PromptBox({
   value,
   onChange,
@@ -151,6 +200,7 @@ export function PromptBox({
   placeholder = '说点什么，或输入 / 看命令...',
   borderColor = THEME.border,
   isActive,
+  declareCursor,
   onEscapeWhenEmpty,
   onClearDraft,
   onPaste,
@@ -183,20 +233,34 @@ export function PromptBox({
 
   // Reserve two border rows. Keep the caret visible across soft wraps and explicit newlines.
   const innerWidth = Math.max(1, width - 4);
-  const display = useMemo(() => {
-    if (!value) return [renderInputDisplay('', 0, isActive, fitWidth(placeholder, Math.max(1, innerWidth - 3)))];
-    const options = { hard: true, wordWrap: false, trim: false };
+  const promptLayout = useMemo(() => {
+    const options = INPUT_WRAP_OPTIONS;
+    const limit = Math.max(1, Math.min(5, maxRows - 2));
+    if (!value) {
+      const placeholderText = fitWidth(placeholder, Math.max(1, innerWidth - 3));
+      return {
+        lines: [renderInputDisplay('', 0, isActive, placeholderText)],
+        caretLine: 0,
+        caretColumn: stringWidth('❯ '),
+      };
+    }
     const wrapped = (text: string) =>
       wrapAnsi(renderInputDisplay(text, safeCursor, isActive, placeholder), innerWidth, options).split('\n');
     const lines = wrapped(value);
-    const limit = Math.max(1, Math.min(5, maxRows - 2));
-    if (lines.length <= limit) return lines;
-    const next = String.fromCodePoint(value.codePointAt(safeCursor) ?? 10);
-    const caret = safeCursor === value.length ? lines.length - 1 :
-      wrapped(value.slice(0, safeCursor + (next === '\n' ? 0 : next.length))).length - 1;
-    const start = Math.max(0, caret - limit + 1);
-    return lines.slice(start, start + limit);
+    const caret = measurePromptCaret(value, safeCursor, isActive, innerWidth);
+    const start = Math.max(0, caret.line - limit + 1);
+    return {
+      lines: lines.slice(start, start + limit),
+      caretLine: caret.line - start,
+      caretColumn: caret.column,
+    };
   }, [value, safeCursor, isActive, placeholder, innerWidth, maxRows]);
+  const display = promptLayout.lines;
+  const inputCursorRef = useInputCursor(
+    isActive && (declareCursor ?? true),
+    1 + promptLayout.caretLine,
+    2 + promptLayout.caretColumn,
+  );
   const popupRows = Math.min(9, maxRows - 4 - display.length);
   const showPopup = matchedCommands.length > 0 && popupRows > 0;
   const safeCmdIdx = clampIndex(cmdIdx, matchedCommands.length);
@@ -445,6 +509,7 @@ export function PromptBox({
     <Box flexDirection="column" flexShrink={0} width={width}>
       {popupPosition === 'above' ? popupNode : null}
       <Box
+        ref={inputCursorRef}
         borderStyle="round"
         borderColor={isActive ? borderColor : THEME.border}
         paddingX={1}

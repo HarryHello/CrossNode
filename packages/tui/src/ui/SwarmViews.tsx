@@ -14,6 +14,7 @@ import {
   statusDot,
   statusToneColor,
 } from './theme.js';
+import { measureEndCaret, useInputCursor } from './input-cursor.ts';
 
 export interface SwarmViewsProps {
   state: TuiState;
@@ -388,6 +389,12 @@ export function SwarmViews({
         cardInnerWidth,
       )
     : { left: '', right: '' };
+  const chatCaret = measureEndCaret(`❯ ${chatDraft}`, cardInnerWidth);
+  const chatCursorRef = useInputCursor(
+    Boolean(chatTargetMember && isActive),
+    chatCaret.line,
+    chatCaret.column,
+  );
 
   return (
     <Box flexDirection="column" flexGrow={1} paddingX={1} gap={1}>
@@ -748,10 +755,12 @@ export function SwarmViews({
               {chatHdr.right}
             </Text>
           </Box>
-          <Text>
-            ❯ {chatDraft}
-            <Text color={THEME.accent}>▌</Text>
-          </Text>
+          <Box ref={chatCursorRef}>
+            <Text>
+              ❯ {chatDraft}
+              <Text color={THEME.accent}>▌</Text>
+            </Text>
+          </Box>
         </Box>
       ) : null}
 

@@ -419,6 +419,7 @@ export function App({
             rows={viewRows}
             isActive={!overlayActive}
             onRequestNewSession={handleRequestNewSession}
+            onOpenModelPicker={() => handleOpenModelPicker()}
           />
         ) : state.view === 'chat' ? (
           <ChatView
@@ -433,6 +434,7 @@ export function App({
             rows={viewRows}
             isActive={!overlayActive}
             onRequestNewSession={handleRequestNewSession}
+            onOpenModelPicker={() => handleOpenModelPicker()}
           />
         ) : (
           <SwarmViews

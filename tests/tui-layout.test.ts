@@ -14,9 +14,13 @@ const bundle = await build({
       import { renderToScreen } from './ink/render-to-screen.ts';
       import { cellAt } from './ink/screen.ts';
       import { Box, Text } from './ui-engine.ts';
+      import { useState } from 'react';
       import { LaunchpadView } from './ui/LaunchpadView.tsx';
       import { PromptBox } from './ui/PromptBox.tsx';
       import StdinContext from './ink/components/StdinContext.js';
+      import CursorDeclarationContext from './ink/components/CursorDeclarationContext.js';
+      import { nodeCache } from './ink/node-cache.ts';
+      import { dispatchClick } from './ink/hit-test.ts';
       import { EventEmitter } from './ink/events/emitter.js';
       import { InputEvent } from './ink/events/input-event.ts';
       import { LegacyRoot } from 'react-reconciler/constants.js';
@@ -52,7 +56,8 @@ const bundle = await build({
         const container = reconciler.createContainer(root, LegacyRoot, null, false, null, 'tui-layout-stage',
           () => {}, () => {}, () => {}, () => {});
         let output;
-        return {
+        const stage = {
+          root,
           paint(element, columns) {
             reconciler.updateContainerSync(element, container, null, () => {});
             reconciler.flushSyncWork();
@@ -69,12 +74,139 @@ const bundle = await build({
             return Array.from({length: height}, (_, y) =>
               Array.from({length: columns}, (_, x) => cellAt(rendered, x, y).char));
           },
+          clickText(text) {
+            const nodeText = node => node.nodeName === '#text'
+              ? (node.nodeValue ?? '')
+              : (node.childNodes ?? []).map(nodeText).join('');
+            let hit = null;
+            const visit = node => {
+              if (hit) return;
+              const rect = nodeCache.get(node);
+              if (rect && typeof node._eventHandlers?.onClick === 'function' && nodeText(node).includes(text)) {
+                hit = { node, rect };
+                return;
+              }
+              for (const child of node.childNodes ?? []) visit(child);
+            };
+            visit(root);
+            if (!hit) return false;
+            const x = hit.rect.x + Math.floor(Math.max(0, hit.rect.width - 1) / 2);
+            const y = hit.rect.y + Math.floor(Math.max(0, hit.rect.height - 1) / 2);
+            return dispatchClick(root, x, y, false, 0);
+          },
           unmount() {
             reconciler.updateContainerSync(null, container, null, () => {});
             reconciler.flushSyncWork();
             reconciler.flushPassiveEffects?.();
           },
         };
+        return stage;
+      }
+      export function promptCursorReport(value, columns, maxRows, keys = [], active = true, declareCursor) {
+        let declaration = null;
+        const setDeclaration = (decl, clearIfNode) => {
+          if (decl === null && clearIfNode !== undefined && declaration?.node !== clearIfNode) return;
+          declaration = decl;
+        };
+        const stage = createStage();
+        const element = <StdinContext.Provider value={stdinValue}>
+          <CursorDeclarationContext.Provider value={setDeclaration}>
+            <PromptBox value={value} isActive={active} declareCursor={declareCursor} commands={commands} popupPosition="above"
+              onChange={()=>{}} onSubmit={()=>{}} width={columns} maxRows={maxRows}/>
+          </CursorDeclarationContext.Provider>
+        </StdinContext.Provider>;
+        let rendered = stage.paint(element, columns);
+        const keyMap = { up: ['up', '\\x1b[A'], down: ['down', '\\x1b[B'], left: ['left', '\\x1b[D'], right: ['right', '\\x1b[C'] };
+        for (const entry of keys) {
+          const mapped = keyMap[entry];
+          if (mapped) press(mapped[0], mapped[1], 1);
+          rendered = stage.paint(element, columns);
+        }
+        const rect = declaration ? nodeCache.get(declaration.node) : null;
+        const report = declaration && rect ? {
+          relativeX: declaration.relativeX,
+          relativeY: declaration.relativeY,
+          visible: declaration.visible,
+          absoluteX: rect.x + declaration.relativeX,
+          absoluteY: rect.y + declaration.relativeY,
+          rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        } : null;
+        stage.unmount();
+        return { frame: rendered, declaration: report };
+      }
+      export function overlayCursorReport(overlay, columns, rows) {
+        let declaration = null;
+        const setDeclaration = (decl, clearIfNode) => {
+          if (decl === null && clearIfNode !== undefined && declaration?.node !== clearIfNode) return;
+          declaration = decl;
+        };
+        const stage = createStage();
+        const state = makeState('chat', overlay);
+        const element = <StdinContext.Provider value={stdinValue}>
+          <CursorDeclarationContext.Provider value={setDeclaration}>
+            <Box width={columns} height={rows} flexDirection="column">
+              <Overlays state={state} actions={{...store.actions, loadProfileModels: async () => {}}}
+                commands={commands} columns={columns} rows={rows} modelPickerTargetMember={null} stagedPrompt={null}
+                onCancelNewSession={()=>{}} onNewSessionSubmitted={()=>{}} onOpenNewSession={()=>{}}
+                onOpenAgentsFromNewSession={()=>{}} onCloseAgentsManager={()=>{}}/>
+            </Box>
+          </CursorDeclarationContext.Provider>
+        </StdinContext.Provider>;
+        const frame = stage.paint(element, columns);
+        const rect = declaration ? nodeCache.get(declaration.node) : null;
+        const report = declaration && rect ? {
+          relativeX: declaration.relativeX,
+          relativeY: declaration.relativeY,
+          visible: declaration.visible,
+          absoluteX: rect.x + declaration.relativeX,
+          absoluteY: rect.y + declaration.relativeY,
+        } : null;
+        stage.unmount();
+        return { frame, declaration: report };
+      }
+      export function clickPromptControls(view, columns, rows, text) {
+        const stage = createStage();
+        const initial = makeState(view === 'launchpad' ? 'launchpad' : 'chat', null);
+        let pickerOpened = 0;
+        let effortCycles = 0;
+        function Probe() {
+          const [state, setState] = useState(initial);
+          const actions = {
+            ...store.actions,
+            cycleReasoningEffort: async () => {
+              effortCycles += 1;
+              setState(prev => view === 'launchpad'
+                ? { ...prev, selectedReasoningEffort: 'high' }
+                : {
+                    ...prev,
+                    conversations: prev.conversations.map(c => c.id === prev.activeConversationId
+                      ? { ...c, reasoningEffort: 'high' } : c),
+                  });
+            },
+          };
+          const onOpenModelPicker = () => { pickerOpened += 1; };
+          return view === 'launchpad'
+            ? <StdinContext.Provider value={stdinValue}>
+                <Box width={columns} height={rows} flexDirection="column">
+                  <LaunchpadView state={state} actions={actions} commands={commands} draft="" setDraft={()=>{}}
+                    columns={columns} rows={rows} isActive onRequestNewSession={()=>{}} onOpenModelPicker={onOpenModelPicker}/>
+                </Box>
+              </StdinContext.Provider>
+            : <StdinContext.Provider value={stdinValue}>
+                <Box width={columns} height={rows} flexDirection="column">
+                  <TerminalSizeContext.Provider value={{columns,rows}}>
+                    <ChatView state={state} actions={actions} commands={commands} draft="" setDraft={()=>{}}
+                      editingInterjectionId={null} setEditingInterjectionId={()=>{}} columns={columns} rows={rows}
+                      isActive onRequestNewSession={()=>{}} onOpenModelPicker={onOpenModelPicker}/>
+                  </TerminalSizeContext.Provider>
+                </Box>
+              </StdinContext.Provider>;
+        }
+        const frame = stage.paint(<Probe/>, columns);
+        const clicked = stage.clickText(text);
+        const after = stage.paint(<Probe/>, columns);
+        stage.unmount();
+        return { frame, after, clicked, pickerOpened, effortCycles };
       }
       export function promptCursor(value, columns, maxRows, ups) {
         const stage = createStage();
@@ -92,6 +224,7 @@ const bundle = await build({
       }
       import { App } from './ui/App.tsx';
       import { ChatView } from './ui/ChatView.tsx';
+      import { Overlays } from './ui/Overlays.tsx';
       import { TerminalSizeContext } from './ink/components/TerminalSizeContext.js';
       import { createTuiStore, resolveCwdProjects } from './core/store.ts';
 
@@ -188,7 +321,10 @@ compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])(
   mod.exports,
 );
 type Frame = string[][];
-const { nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows } = mod.exports as {
+const {
+  nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows,
+  promptCursorReport, overlayCursorReport, clickPromptControls,
+} = mod.exports as {
   nested(width: string, direction: string): Frame;
   render(columns: number, view: string, overlay: string | null, rows?: number, extra?: object): Frame;
   editor(value: string, columns: number, maxRows: number): Frame;
@@ -196,6 +332,44 @@ const { nested, render, editor, promptCursor, launchpad, questionCarousel, visib
   launchpad(draft: string, columns: number, rows: number): Frame;
   questionCarousel(columns: number, rows: number, extra: object, downs: number): Frame;
   visibleRows(items: string[], selected: number, limit: number): { item: string; idx: number }[];
+  promptCursorReport(
+    value: string,
+    columns: number,
+    maxRows: number,
+    keys?: string[],
+    active?: boolean,
+    declareCursor?: boolean,
+  ): {
+    frame: Frame;
+    declaration: {
+      relativeX: number;
+      relativeY: number;
+      visible?: boolean;
+      absoluteX: number;
+      absoluteY: number;
+      rect: { x: number; y: number; width: number; height: number };
+    } | null;
+  };
+  overlayCursorReport(
+    overlay: string,
+    columns: number,
+    rows: number,
+  ): {
+    frame: Frame;
+    declaration: {
+      relativeX: number;
+      relativeY: number;
+      visible?: boolean;
+      absoluteX: number;
+      absoluteY: number;
+    } | null;
+  };
+  clickPromptControls(
+    view: 'launchpad' | 'chat',
+    columns: number,
+    rows: number,
+    text: string,
+  ): { frame: Frame; after: Frame; clicked: boolean; pickerOpened: number; effortCycles: number };
 };
 
 // Keep the spacer cell after wide glyphs so indexes are terminal columns.
@@ -420,4 +594,69 @@ test('compact question dock windows long option lists at 48x16', () => {
   assert.match(text, /▸ \[7\] choice-07/);
   assert.doesNotMatch(text, /choice-01|choice-02|choice-08/);
   assert.match(text, /说点什么[\s\S]*Ctrl\+S/);
+});
+
+function findCharPos(frame: Frame, char: string): { x: number; y: number } {
+  for (let y = 0; y < frame.length; y++) {
+    for (let x = 0; x < frame[y]!.length; x++) {
+      if (frame[y]![x] === char) return { x, y };
+    }
+  }
+  throw new Error(`char not found: ${char}`);
+}
+
+test('prompt reports the native hardware cursor at the caret cell', () => {
+  for (const value of ['', 'hello', '中文输入法', '第一行中文\n第二段', '中文输入'.repeat(160) + 'END']) {
+    const report = promptCursorReport(value, 24, 12);
+    assert.ok(report.declaration, value);
+    const marker = findCharPos(report.frame, '▌');
+    assert.equal(report.declaration.absoluteX, marker.x, value);
+    assert.equal(report.declaration.absoluteY, marker.y, value);
+    assert.equal(report.declaration.visible, true, value);
+  }
+
+  const midCjk = promptCursorReport('中文输入法测试', 24, 12, ['left', 'left', 'left']);
+  assert.ok(midCjk.declaration);
+  const inverseCell = findCharPos(midCjk.frame, '法');
+  assert.equal(midCjk.declaration.absoluteX, inverseCell.x);
+  assert.equal(midCjk.declaration.absoluteY, inverseCell.y);
+
+  const lines = Array.from({ length: 9 }, (_, i) => `第${i + 1}行中文`).join('\n');
+  const windowed = promptCursorReport(lines, 24, 12, ['up', 'up']);
+  assert.ok(windowed.declaration);
+  const windowMarker = findCharPos(windowed.frame, '▌');
+  assert.equal(windowed.declaration.absoluteX, windowMarker.x);
+  assert.equal(windowed.declaration.absoluteY, windowMarker.y);
+
+  const inactive = promptCursorReport('hello', 24, 12, [], false);
+  assert.equal(inactive.declaration, null);
+
+  const suppressed = promptCursorReport('hello', 24, 12, [], true, false);
+  assert.equal(suppressed.declaration, null);
+});
+
+test('clicking model and effort controls below the prompt works on home and chat', () => {
+  for (const view of ['launchpad', 'chat'] as const) {
+    const model = clickPromptControls(view, 100, 40, '模型:');
+    assert.equal(model.clicked, true, `${view} model click`);
+    assert.equal(model.pickerOpened, 1, `${view} model picker`);
+    assert.match(linesOf(model.frame), /模型: core/);
+    assert.match(linesOf(model.frame), /思考: standard/);
+
+    const effort = clickPromptControls(view, 100, 40, '思考:');
+    assert.equal(effort.clicked, true, `${view} effort click`);
+    assert.equal(effort.effortCycles, 1, `${view} effort cycle`);
+    assert.match(linesOf(effort.after), /思考: high/, `${view} effort updated`);
+  }
+});
+
+test('modal text inputs also report their native cursor cell', () => {
+  for (const overlay of ['command_palette', 'session_picker', 'memory_history']) {
+    const report = overlayCursorReport(overlay, 100, 40);
+    assert.ok(report.declaration, overlay);
+    const marker = findCharPos(report.frame, '▌');
+    assert.equal(report.declaration.absoluteX, marker.x, overlay);
+    assert.equal(report.declaration.absoluteY, marker.y, overlay);
+    assert.equal(report.declaration.visible, true, overlay);
+  }
 });
