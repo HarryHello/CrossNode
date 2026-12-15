@@ -21,6 +21,7 @@ import { renderDiffAnsi, renderMarkdownAnsi } from './markdown.js';
 import {
   THEME,
   clampIndex,
+  fitHeaderPair,
   fitWidth,
   formatShortPath,
   isModifiedKey,
@@ -416,7 +417,7 @@ export function ChatView({
         : null;
 
   return (
-    <Box flexDirection="column" flexGrow={1} width="100%">
+    <Box flexDirection="column" flexGrow={1} width={columns}>
       <ScrollBox
         ref={scrollRef}
         stickyScroll={true}
@@ -558,64 +559,84 @@ export function ChatView({
       </ScrollBox>
 
       {/* On-demand Swarm pulse strip */}
-      {(activeConv?.hasSwarm || swarmStats) && swarmStats ? (
-        <Box
-          paddingX={1}
-          flexDirection="row"
-          justifyContent="space-between"
-          onClick={() => actions.setView('swarm_overview')}
-        >
-          <Text color={swarmStats.failed > 0 ? THEME.coral : THEME.plum}>
-            {fitWidth(
-              `🐝 Swarm「${swarmStats.title}」· ${swarmStats.working} 运行中 · ${swarmStats.waiting} 等待${swarmStats.failed > 0 ? ` · ${swarmStats.failed} 失败` : ''}`,
-              Math.max(20, columns - 22),
-            )}
-          </Text>
-          <Text dim={true}>[Ctrl+S 打开蜂群]</Text>
-        </Box>
-      ) : null}
-
-      {/* On-demand Pending Approval strip */}
-      {activeApproval ? (
-        <Box
-          borderStyle="round"
-          borderColor={THEME.amber}
-          marginX={1}
-          paddingX={1}
-          flexDirection="row"
-          justifyContent="space-between"
-        >
-          <Text color={THEME.amber}>
-            ⚠ 审批: {fitWidth(activeApproval.summary, Math.max(16, columns - 34))}
-          </Text>
-          <Text dim={true}>[Ctrl+Y] 批准 · [Ctrl+N] 拒绝</Text>
-        </Box>
-      ) : null}
-
-      {/* On-demand Pending Question / Elicitation dock */}
-      {activeQuestion ? (
-        <Box
-          borderStyle="round"
-          borderColor={THEME.amber}
-          marginX={1}
-          paddingX={1}
-          flexDirection="column"
-        >
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={THEME.amber}>
-              ? {activeQuestion.title || '待确认问题'}
-              {activeQuestion.items.length > 0
-                ? ` (${safeQuestionItemIdx + 1}/${activeQuestion.items.length})`
-                : ''}
+      {(activeConv?.hasSwarm || swarmStats) && swarmStats ? (() => {
+        const pulsePair = fitHeaderPair(
+          `🐝 Swarm「${swarmStats.title}」· ${swarmStats.working} 运行中 · ${swarmStats.waiting} 等待${swarmStats.failed > 0 ? ` · ${swarmStats.failed} 失败` : ''}`,
+          '[Ctrl+S 打开蜂群]',
+          Math.max(20, columns - 2),
+        );
+        return (
+          <Box
+            paddingX={1}
+            flexDirection="row"
+            justifyContent="space-between"
+            gap={1}
+            onClick={() => actions.setView('swarm_overview')}
+          >
+            <Text color={swarmStats.failed > 0 ? THEME.coral : THEME.plum} wrap="truncate-end">
+              {pulsePair.left}
             </Text>
-            <Text dim={true}>
-              {effectiveCustomMode
-                ? 'Enter 提交 · Esc 返回/取消'
-                : customAllowed
-                  ? '1-9 选择 · c 自填 · Esc 取消'
-                  : '1-9 选择 · Esc 取消'}
+            <Text dim={true} wrap="truncate-end">
+              {pulsePair.right}
             </Text>
           </Box>
+        );
+      })() : null}
+
+      {/* On-demand Pending Approval strip */}
+      {activeApproval ? (() => {
+        const approvalPair = fitHeaderPair(
+          `⚠ 审批: ${activeApproval.summary}`,
+          '[Ctrl+Y] 批准 · [Ctrl+N] 拒绝',
+          Math.max(20, columns - 6),
+        );
+        return (
+          <Box
+            borderStyle="round"
+            borderColor={THEME.amber}
+            marginX={1}
+            paddingX={1}
+            flexDirection="row"
+            justifyContent="space-between"
+            gap={1}
+          >
+            <Text color={THEME.amber} wrap="truncate-end">
+              {approvalPair.left}
+            </Text>
+            <Text dim={true} wrap="truncate-end">
+              {approvalPair.right}
+            </Text>
+          </Box>
+        );
+      })() : null}
+
+      {/* On-demand Pending Question / Elicitation dock */}
+      {activeQuestion ? (() => {
+        const qHdr = fitHeaderPair(
+          `? ${activeQuestion.title || '待确认问题'}${activeQuestion.items.length > 0 ? ` (${safeQuestionItemIdx + 1}/${activeQuestion.items.length})` : ''}`,
+          effectiveCustomMode
+            ? 'Enter 提交 · Esc 返回/取消'
+            : customAllowed
+              ? '1-9 选择 · c 自填 · Esc 取消'
+              : '1-9 选择 · Esc 取消',
+          Math.max(20, columns - 6),
+        );
+        return (
+          <Box
+            borderStyle="round"
+            borderColor={THEME.amber}
+            marginX={1}
+            paddingX={1}
+            flexDirection="column"
+          >
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text bold={true} color={THEME.amber} wrap="truncate-end">
+                {qHdr.left}
+              </Text>
+              <Text dim={true} wrap="truncate-end">
+                {qHdr.right}
+              </Text>
+            </Box>
           {currentQuestionItem ? (
             <Text bold={true}>{fitWidth(currentQuestionItem.question, contentWidth)}</Text>
           ) : activeQuestion.prompt ? (
@@ -663,33 +684,45 @@ export function ChatView({
             </>
           ) : null}
         </Box>
-      ) : null}
+        );
+      })() : null}
 
       {/* On-demand Interjection Queue strip */}
-      {state.interjections.length > 0 ? (
-        <Box marginX={1} paddingX={1} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text color={THEME.cyan}>插话队列 ({state.interjections.length})</Text>
-            <Text dim={true}>↑ 编辑末条 · Ctrl+X 取消</Text>
+      {state.interjections.length > 0 ? (() => {
+        const ijHdr = fitHeaderPair(
+          `插话队列 (${state.interjections.length})`,
+          '↑ 编辑末条 · Ctrl+X 取消',
+          Math.max(20, columns - 4),
+        );
+        return (
+          <Box marginX={1} paddingX={1} flexDirection="column">
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text color={THEME.cyan} wrap="truncate-end">
+                {ijHdr.left}
+              </Text>
+              <Text dim={true} wrap="truncate-end">
+                {ijHdr.right}
+              </Text>
+            </Box>
+            {state.interjections.slice(-2).map((item, idx) => (
+              <Text key={item.id} dim={true}>
+                {fitWidth(`  #${idx + 1} [${item.status}] ${item.text}`, contentWidth)}
+              </Text>
+            ))}
           </Box>
-          {state.interjections.slice(-2).map((item, idx) => (
-            <Text key={item.id} dim={true}>
-              {fitWidth(`  #${idx + 1} [${item.status}] ${item.text}`, contentWidth)}
-            </Text>
-          ))}
-        </Box>
-      ) : null}
+        );
+      })() : null}
 
       {/* Bottom full-width rounded PromptBox + 1-line dst footer */}
-      <Box flexDirection="column" paddingX={1} width="100%">
+      <Box flexDirection="column" paddingX={1}>
         <PromptBox
           value={draft}
           onChange={setDraft}
           onSubmit={handleSubmit}
           commands={commands}
           popupPosition="above"
-          width="100%"
-          maxWidthColumns={columns - 4}
+          width={Math.max(24, columns - 2)}
+          maxWidthColumns={Math.max(20, columns - 4)}
           placeholder={
             editingInterjectionId
               ? '编辑插话内容，Enter 保存，Esc 取消...'
@@ -706,20 +739,23 @@ export function ChatView({
           onExtraKey={handleExtraKey}
         />
 
-        <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
-          <Text dim={true}>
-            {fitWidth(
-              `${activeProfile ? `${activeProfile.name} · ` : ''}${modelName} · ${effortName} · ${formatShortPath(activeProject?.root ?? state.cwd)}`,
-              Math.max(16, Math.floor(columns * 0.55)),
-            )}
-          </Text>
-          <Text dim={true}>
-            {fitWidth(
-              `${nodeName}${state.backgroundRuns.length > 0 ? ` · 后台 ${state.backgroundRuns.length} (/bg)` : ''}${connWarn ? ` · ${connWarn}` : ''} · Ctrl+S 蜂群`,
-              Math.max(16, Math.floor(columns * 0.42)),
-            )}
-          </Text>
-        </Box>
+        {(() => {
+          const footerPair = fitHeaderPair(
+            `${activeProfile ? `${activeProfile.name} · ` : ''}${modelName} · ${effortName} · ${formatShortPath(activeProject?.root ?? state.cwd)}`,
+            `${nodeName}${state.backgroundRuns.length > 0 ? ` · 后台 ${state.backgroundRuns.length} (/bg)` : ''}${connWarn ? ` · ${connWarn}` : ''} · Ctrl+S 蜂群`,
+            Math.max(20, columns - 4),
+          );
+          return (
+            <Box flexDirection="row" justifyContent="space-between" paddingX={1} gap={1}>
+              <Text dim={true} wrap="truncate-end">
+                {footerPair.left}
+              </Text>
+              <Text dim={true} wrap="truncate-end">
+                {footerPair.right}
+              </Text>
+            </Box>
+          );
+        })()}
       </Box>
     </Box>
   );

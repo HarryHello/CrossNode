@@ -178,13 +178,13 @@ export function LaunchpadView({
         : '○ ';
 
   return (
-    <Box flexDirection="column" flexGrow={1} width="100%">
+    <Box flexDirection="column" flexGrow={1} width={columns}>
       <Box flexGrow={1} />
 
-      <Box flexDirection="column" alignItems="center" width="100%" gap={1}>
+      <Box flexDirection="column" alignItems="center" gap={1}>
         <BrandArt variant={compactHero ? 'compact' : 'hero'} columns={columns} />
 
-        <Box flexDirection="column" alignItems="center" width="100%">
+        <Box flexDirection="column" alignItems="center">
           <PromptBox
             value={draft}
             onChange={setDraft}
@@ -264,18 +264,21 @@ export function LaunchpadView({
         justifyContent="space-between"
         alignItems="flex-end"
         paddingX={2}
-        width="100%"
+        gap={1}
       >
-        <Text dim={true}>
-          {fitWidth(formatShortPath(state.cwd), Math.max(16, Math.floor(columns * 0.45)))}
+        <Text dim={true} wrap="truncate-end">
+          {fitWidth(formatShortPath(state.cwd), Math.max(16, Math.floor((columns - 6) * 0.48)))}
         </Text>
         <Box flexDirection="column" alignItems="flex-end">
           <Text dim={true}>crossnode v{version}</Text>
           <Box onClick={() => actions.setOverlay('agents_manager')}>
-            <Text color={enabledCount === 0 ? THEME.amber : THEME.muted}>
-              {enabledCount === 0
-                ? '未注册成员 · /agents 扫描或添加'
-                : `已注册 ${enabledCount} 个成员 · /agents 管理`}
+            <Text color={enabledCount === 0 ? THEME.amber : THEME.muted} wrap="truncate-end">
+              {fitWidth(
+                enabledCount === 0
+                  ? '未注册成员 · /agents 扫描或添加'
+                  : `已注册 ${enabledCount} 个成员 · /agents 管理`,
+                Math.max(16, Math.floor((columns - 6) * 0.48)),
+              )}
             </Text>
           </Box>
         </Box>

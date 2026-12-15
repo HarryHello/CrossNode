@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Ansi, Box, ScrollBox, Text, useInput } from '../ui-engine.js';
+import { Ansi, Box, ScrollBox, Text, stringWidth, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState } from '../core/types.js';
 import type { SlashCommandItem } from './PromptBox.js';
 import { renderMarkdownAnsi } from './markdown.js';
@@ -8,6 +8,7 @@ import { NewSessionModal } from './NewSessionModal.js';
 import {
   THEME,
   clampIndex,
+  fitHeaderPair,
   fitWidth,
   formatClock,
   formatShortPath,
@@ -612,145 +613,194 @@ export function Overlays({
         paddingX={1}
         gap={1}
       >
-        {overlay === 'command_palette' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.accent}>
-                命令与会话切换 (Ctrl+K)
-              </Text>
-              <Text dim={true}>↑↓ 选择 · Enter 执行 · Esc 关闭</Text>
-            </Box>
-            <Box borderStyle="round" borderColor={THEME.border} paddingX={1}>
-              <Text>
-                ❯ {paletteQuery}
-                <Text color={THEME.accent}>▌</Text>
-              </Text>
-            </Box>
-            <ScrollBox flexDirection="column" height={listHeight}>
-              {paletteEntries.length === 0 ? (
-                <Text dim={true}>没有匹配的命令、项目或会话。</Text>
-              ) : (
-                paletteEntries.slice(0, 40).map((entry, idx) => {
-                  const selected = idx === safePaletteIdx;
-                  return (
-                    <Box
-                      key={entry.id}
-                      flexDirection="row"
-                      justifyContent="space-between"
-                      gap={1}
-                      onClick={entry.run}
-                    >
-                      <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                        {fitWidth(`${selected ? '▸ ' : '  '}${entry.label}`, Math.floor(innerWidth * 0.58))}
-                      </Text>
-                      <Text dim={true}>{fitWidth(entry.detail, Math.floor(innerWidth * 0.38))}</Text>
-                    </Box>
-                  );
-                })
-              )}
-            </ScrollBox>
-          </Box>
-        ) : null}
-
-        {overlay === 'session_picker' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Box flexDirection="row" gap={2}>
-                <Box onClick={() => { setSessionTab('conversations'); setSessionIdx(0); }}>
-                  <Text bold={sessionTab === 'conversations'} color={sessionTab === 'conversations' ? THEME.accent : THEME.muted}>
-                    [会话 {state.conversations.length}]
-                  </Text>
-                </Box>
-                <Box onClick={() => { setSessionTab('projects'); setSessionIdx(0); }}>
-                  <Text bold={sessionTab === 'projects'} color={sessionTab === 'projects' ? THEME.accent : THEME.muted}>
-                    [项目 {state.projects.length}]
-                  </Text>
-                </Box>
+        {overlay === 'command_palette' ? (() => {
+          const hdr = fitHeaderPair(
+            '命令与会话切换 (Ctrl+K)',
+            '↑↓ 选择 · Enter 执行 · Esc 关闭',
+            innerWidth,
+          );
+          const leftMax = Math.floor(innerWidth * 0.56);
+          const rightMax = Math.max(10, innerWidth - leftMax - 2);
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.accent} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
               </Box>
-              <Text dim={true}>Tab 切标签 · Ctrl+N 新对话 · Ctrl+R 注册当前目录</Text>
-            </Box>
-            <Box borderStyle="round" borderColor={THEME.border} paddingX={1}>
-              <Text>
-                过滤: {sessionQuery}
-                <Text color={THEME.accent}>▌</Text>
-              </Text>
-            </Box>
-            <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 1)}>
-              {sessionTab === 'conversations' ? (
-                filteredConversations.length === 0 ? (
-                  <Text dim={true}>暂无匹配会话，按 Ctrl+N 新建对话。</Text>
+              <Box borderStyle="round" borderColor={THEME.border} paddingX={1}>
+                <Text>
+                  ❯ {paletteQuery}
+                  <Text color={THEME.accent}>▌</Text>
+                </Text>
+              </Box>
+              <ScrollBox flexDirection="column" height={listHeight}>
+                {paletteEntries.length === 0 ? (
+                  <Text dim={true}>没有匹配的命令、项目或会话。</Text>
                 ) : (
-                  filteredConversations.map((c, idx) => {
-                    const selected = idx === safeSessionIdx;
-                    const current = c.id === state.activeConversationId;
+                  paletteEntries.slice(0, 40).map((entry, idx) => {
+                    const selected = idx === safePaletteIdx;
                     return (
                       <Box
-                        key={c.id}
+                        key={entry.id}
                         flexDirection="row"
                         justifyContent="space-between"
-                        onClick={() => {
-                          actions.setOverlay(null);
-                          void actions.selectConversation(c.id, { targetView: 'chat' });
-                        }}
+                        gap={1}
+                        onClick={entry.run}
                       >
-                        <Text bold={selected} color={selected ? THEME.accent : current ? THEME.emerald : undefined}>
-                          {fitWidth(
-                            `${selected ? '▸ ' : '  '}${statusDot(c.isRunning ? 'running' : c.status)} ${c.title || c.id}${c.hasSwarm ? ' ⚡Swarm' : ''}`,
-                            Math.floor(innerWidth * 0.65),
-                          )}
+                        <Text bold={selected} color={selected ? THEME.accent : undefined} wrap="truncate-end">
+                          {fitWidth(`${selected ? '▸ ' : '  '}${entry.label}`, leftMax)}
                         </Text>
-                        <Text dim={true}>
-                          {fitWidth(`${c.model ?? c.provider ?? ''} · ${formatClock(c.updatedAt)}`, Math.floor(innerWidth * 0.32))}
+                        <Text dim={true} wrap="truncate-end">
+                          {fitWidth(entry.detail, rightMax)}
                         </Text>
                       </Box>
                     );
                   })
-                )
-              ) : filteredProjects.length === 0 ? (
-                <Text dim={true}>暂无匹配项目，按 Ctrl+R 将当前目录注册为项目。</Text>
-              ) : (
-                filteredProjects.map((p, idx) => {
-                  const selected = idx === safeSessionIdx;
-                  const current = p.id === state.activeProjectId;
-                  return (
-                    <Box
-                      key={p.id}
-                      flexDirection="row"
-                      justifyContent="space-between"
-                      onClick={() => {
-                        actions.setOverlay(null);
-                        void actions.selectProject(p.id, { openLatestConversation: true });
-                      }}
-                    >
-                      <Text bold={selected} color={selected ? THEME.accent : current ? THEME.emerald : undefined}>
-                        {fitWidth(`${selected ? '▸ ' : '  '}${p.name}`, Math.floor(innerWidth * 0.4))}
-                      </Text>
-                      <Text dim={true}>{fitWidth(formatShortPath(p.root), Math.floor(innerWidth * 0.56))}</Text>
-                    </Box>
-                  );
-                })
-              )}
-            </ScrollBox>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Box onClick={onOpenNewSession}>
-                <Text color={THEME.cyan}>[+ 新建对话 Ctrl+N]</Text>
-              </Box>
-              <Box onClick={() => actions.setOverlay('project_manager')}>
-                <Text color={THEME.cyan}>[项目管理 /projects]</Text>
-              </Box>
-              <Text dim={true}>Esc 关闭</Text>
+                )}
+              </ScrollBox>
             </Box>
-          </Box>
-        ) : null}
+          );
+        })() : null}
 
-        {overlay === 'background_supervisor' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.amber}>
-                全局后台任务监管 (Ctrl+G) · {state.backgroundRuns.length} 项运行中
-              </Text>
-              <Text dim={true}>Enter 直达 · Ctrl+O 返回 · r 刷新 · Esc 关闭</Text>
+        {overlay === 'session_picker' ? (() => {
+          const convTabLabel = `[会话 ${state.conversations.length}]`;
+          const projTabLabel = `[项目 ${state.projects.length}]`;
+          const tabsWidth = stringWidth(convTabLabel) + stringWidth(projTabLabel) + 2;
+          const rightHintMax = Math.max(14, innerWidth - tabsWidth - 2);
+          const rightHint =
+            innerWidth >= 76
+              ? 'Tab 切标签 · Ctrl+N 新对话 · Ctrl+R 注册当前目录'
+              : 'Tab 切标签 · Ctrl+N 新建 · Ctrl+R 注册';
+          const convLeftMax = Math.floor(innerWidth * 0.62);
+          const convRightMax = Math.max(12, innerWidth - convLeftMax - 2);
+          const projLeftMax = Math.floor(innerWidth * 0.4);
+          const projRightMax = Math.max(14, innerWidth - projLeftMax - 2);
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Box flexDirection="row" gap={2}>
+                  <Box onClick={() => { setSessionTab('conversations'); setSessionIdx(0); }}>
+                    <Text bold={sessionTab === 'conversations'} color={sessionTab === 'conversations' ? THEME.accent : THEME.muted}>
+                      {convTabLabel}
+                    </Text>
+                  </Box>
+                  <Box onClick={() => { setSessionTab('projects'); setSessionIdx(0); }}>
+                    <Text bold={sessionTab === 'projects'} color={sessionTab === 'projects' ? THEME.accent : THEME.muted}>
+                      {projTabLabel}
+                    </Text>
+                  </Box>
+                </Box>
+                <Text dim={true} wrap="truncate-end">
+                  {fitWidth(rightHint, rightHintMax)}
+                </Text>
+              </Box>
+              <Box borderStyle="round" borderColor={THEME.border} paddingX={1}>
+                <Text>
+                  过滤: {sessionQuery}
+                  <Text color={THEME.accent}>▌</Text>
+                </Text>
+              </Box>
+              <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 1)}>
+                {sessionTab === 'conversations' ? (
+                  filteredConversations.length === 0 ? (
+                    <Text dim={true}>暂无匹配会话，按 Ctrl+N 新建对话。</Text>
+                  ) : (
+                    filteredConversations.map((c, idx) => {
+                      const selected = idx === safeSessionIdx;
+                      const current = c.id === state.activeConversationId;
+                      return (
+                        <Box
+                          key={c.id}
+                          flexDirection="row"
+                          justifyContent="space-between"
+                          gap={1}
+                          onClick={() => {
+                            actions.setOverlay(null);
+                            void actions.selectConversation(c.id, { targetView: 'chat' });
+                          }}
+                        >
+                          <Text
+                            bold={selected}
+                            color={selected ? THEME.accent : current ? THEME.emerald : undefined}
+                            wrap="truncate-end"
+                          >
+                            {fitWidth(
+                              `${selected ? '▸ ' : '  '}${statusDot(c.isRunning ? 'running' : c.status)} ${c.title || c.id}${c.hasSwarm ? ' ⚡Swarm' : ''}`,
+                              convLeftMax,
+                            )}
+                          </Text>
+                          <Text dim={true} wrap="truncate-end">
+                            {fitWidth(`${c.model ?? c.provider ?? ''} · ${formatClock(c.updatedAt)}`, convRightMax)}
+                          </Text>
+                        </Box>
+                      );
+                    })
+                  )
+                ) : filteredProjects.length === 0 ? (
+                  <Text dim={true}>暂无匹配项目，按 Ctrl+R 将当前目录注册为项目。</Text>
+                ) : (
+                  filteredProjects.map((p, idx) => {
+                    const selected = idx === safeSessionIdx;
+                    const current = p.id === state.activeProjectId;
+                    return (
+                      <Box
+                        key={p.id}
+                        flexDirection="row"
+                        justifyContent="space-between"
+                        gap={1}
+                        onClick={() => {
+                          actions.setOverlay(null);
+                          void actions.selectProject(p.id, { openLatestConversation: true });
+                        }}
+                      >
+                        <Text
+                          bold={selected}
+                          color={selected ? THEME.accent : current ? THEME.emerald : undefined}
+                          wrap="truncate-end"
+                        >
+                          {fitWidth(`${selected ? '▸ ' : '  '}${p.name}`, projLeftMax)}
+                        </Text>
+                        <Text dim={true} wrap="truncate-end">
+                          {fitWidth(formatShortPath(p.root), projRightMax)}
+                        </Text>
+                      </Box>
+                    );
+                  })
+                )}
+              </ScrollBox>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Box onClick={onOpenNewSession}>
+                  <Text color={THEME.cyan} wrap="truncate-end">[+ 新建对话 Ctrl+N]</Text>
+                </Box>
+                <Box onClick={() => actions.setOverlay('project_manager')}>
+                  <Text color={THEME.cyan} wrap="truncate-end">[项目管理 /projects]</Text>
+                </Box>
+                <Text dim={true} wrap="truncate-end">Esc 关闭</Text>
+              </Box>
             </Box>
+          );
+        })() : null}
+
+        {overlay === 'background_supervisor' ? (() => {
+          const hdr = fitHeaderPair(
+            `全局后台任务监管 (Ctrl+G) · ${state.backgroundRuns.length} 项运行中`,
+            innerWidth >= 82 ? 'Enter 直达 · Ctrl+O 返回 · r 刷新 · Esc 关闭' : 'Enter 直达 · r 刷新 · Esc 关闭',
+            innerWidth,
+          );
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.amber} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
+              </Box>
             <ScrollBox flexDirection="column" height={listHeight}>
               {state.backgroundRuns.length === 0 ? (
                 <Text dim={true}>当前没有运行中的后台会话或 Swarm。</Text>
@@ -796,77 +846,90 @@ export function Overlays({
                 })
               )}
             </ScrollBox>
-          </Box>
-        ) : null}
-
-        {overlay === 'quota_dashboard' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.cyan}>
-                各厂商额度与上下文面板 (Ctrl+D)
-              </Text>
-              <Text dim={true}>r 强制刷新 · Esc 关闭</Text>
             </Box>
-            <ScrollBox flexDirection="column" height={listHeight}>
-              {state.dashboardLoading ? (
-                <Text color={THEME.amber}>正在刷新各厂商额度...</Text>
-              ) : null}
-              {state.quotaProviders.length === 0 ? (
-                <Text dim={true}>暂无额度数据，按 [r] 拉取。</Text>
-              ) : (
-                state.quotaProviders.map(q => {
-                  const bar = progressBar(q.usedPct, 14);
-                  const pctText = q.usedPct !== null && q.usedPct !== undefined ? `${Math.round(q.usedPct)}%` : '—';
-                  return (
-                    <Box key={q.id} flexDirection="column" marginBottom={1}>
-                      <Box flexDirection="row" justifyContent="space-between">
-                        <Text bold={true} color={statusToneColor(q.status)}>
-                          {statusDot(q.status)} {q.label} ({q.provider})
-                        </Text>
-                        <Text>
-                          {bar} {pctText} {q.remainingText ? `· ${q.remainingText}` : ''}
+          );
+        })() : null}
+
+        {overlay === 'quota_dashboard' ? (() => {
+          const hdr = fitHeaderPair('各厂商额度与上下文面板 (Ctrl+D)', 'r 强制刷新 · Esc 关闭', innerWidth);
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.cyan} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
+              </Box>
+              <ScrollBox flexDirection="column" height={listHeight}>
+                {state.dashboardLoading ? (
+                  <Text color={THEME.amber}>正在刷新各厂商额度...</Text>
+                ) : null}
+                {state.quotaProviders.length === 0 ? (
+                  <Text dim={true}>暂无额度数据，按 [r] 拉取。</Text>
+                ) : (
+                  state.quotaProviders.map(q => {
+                    const bar = progressBar(q.usedPct, 14);
+                    const pctText = q.usedPct !== null && q.usedPct !== undefined ? `${Math.round(q.usedPct)}%` : '—';
+                    const rowPair = fitHeaderPair(
+                      `${statusDot(q.status)} ${q.label} (${q.provider})`,
+                      `${bar} ${pctText}${q.remainingText ? ` · ${q.remainingText}` : ''}`,
+                      innerWidth,
+                    );
+                    return (
+                      <Box key={q.id} flexDirection="column" marginBottom={1}>
+                        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                          <Text bold={true} color={statusToneColor(q.status)} wrap="truncate-end">
+                            {rowPair.left}
+                          </Text>
+                          <Text wrap="truncate-end">{rowPair.right}</Text>
+                        </Box>
+                        <Text dim={true}>
+                          {fitWidth(
+                            `${q.status}${q.resetAt ? ` · 重置 ${q.resetAt}` : ''}${q.detail ? ` · ${q.detail}` : ''}`,
+                            innerWidth,
+                          )}
                         </Text>
                       </Box>
-                      <Text dim={true}>
-                        {fitWidth(
-                          `${q.status}${q.resetAt ? ` · 重置 ${q.resetAt}` : ''}${q.detail ? ` · ${q.detail}` : ''}`,
-                          innerWidth,
-                        )}
-                      </Text>
-                    </Box>
-                  );
-                })
-              )}
-            </ScrollBox>
-          </Box>
-        ) : null}
+                    );
+                  })
+                )}
+              </ScrollBox>
+            </Box>
+          );
+        })() : null}
 
-        {overlay === 'memory_history' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.plum}>
-                记忆与历史检索 (Ctrl+M)
-              </Text>
-              <Text dim={true}>Tab 切焦点 · Enter 搜索/读取 · Esc 关闭</Text>
-            </Box>
-            <Box
-              borderStyle="round"
-              borderColor={memFocus === 'input' ? THEME.borderActive : THEME.border}
-              paddingX={1}
-            >
-              <Text>
-                关键词: {memQuery}
-                {memFocus === 'input' ? <Text color={THEME.accent}>▌</Text> : null}
-              </Text>
-            </Box>
-            <Box flexDirection={innerWidth >= 72 ? 'row' : 'column'} gap={1}>
+        {overlay === 'memory_history' ? (() => {
+          const hdr = fitHeaderPair('记忆与历史检索 (Ctrl+M)', 'Tab 切焦点 · Enter 搜索/读取 · Esc 关闭', innerWidth);
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.plum} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
+              </Box>
               <Box
                 borderStyle="round"
-                borderColor={memFocus === 'list' ? THEME.borderActive : THEME.border}
-                width={innerWidth >= 72 ? Math.floor(innerWidth * 0.44) : '100%'}
-                flexDirection="column"
+                borderColor={memFocus === 'input' ? THEME.borderActive : THEME.border}
                 paddingX={1}
               >
+                <Text>
+                  关键词: {memQuery}
+                  {memFocus === 'input' ? <Text color={THEME.accent}>▌</Text> : null}
+                </Text>
+              </Box>
+              <Box flexDirection={innerWidth >= 72 ? 'row' : 'column'} gap={1}>
+                <Box
+                  borderStyle="round"
+                  borderColor={memFocus === 'list' ? THEME.borderActive : THEME.border}
+                  width={innerWidth >= 72 ? Math.floor(innerWidth * 0.44) : undefined}
+                  flexDirection="column"
+                  paddingX={1}
+                >
                 <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 3)}>
                   {state.memoryLoading ? (
                     <Text color={THEME.amber}>正在检索...</Text>
@@ -940,130 +1003,169 @@ export function Overlays({
                   )}
                 </ScrollBox>
               </Box>
+              </Box>
             </Box>
-          </Box>
-        ) : null}
+          );
+        })() : null}
 
-        {overlay === 'model_picker' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.accent}>
-                {targetMember ? `切换 @${targetMember.name} 模型` : '切换模型与思考力度'}
+        {overlay === 'model_picker' ? (() => {
+          const hdr = fitHeaderPair(
+            targetMember ? `切换 @${targetMember.name} 模型` : '切换模型与思考力度',
+            '↑↓ 模型 · ←→ 力度 · Enter 应用 · Esc 关闭',
+            innerWidth,
+          );
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.accent} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
+              </Box>
+              <Text dim={true}>
+                档案: {targetProfile ? `${targetProfile.name} (${targetProfile.provider})` : '无'}
               </Text>
-              <Text dim={true}>↑↓ 模型 · ←→ 力度 · Enter 应用 · r 刷新</Text>
+              <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 3)}>
+                {modelOptions.length === 0 ? (
+                  <Text dim={true}>暂无可选模型，按 [r] 刷新。</Text>
+                ) : (
+                  modelOptions.map((m, idx) => {
+                    const selected = idx === safeModelIdx;
+                    const current = targetMember
+                      ? targetMember.model === m.id
+                      : (activeConv?.model ?? state.selectedModel) === m.id;
+                    const labelText = `${selected ? '▸ ' : '  '}${m.label} (${m.id})${current ? ' [当前]' : ''}`;
+                    const effortBadge =
+                      selected && availableEfforts.length > 0
+                        ? `力度: [${availableEfforts[safeEffortIdx]}]`
+                        : '';
+                    const rowPair = effortBadge
+                      ? fitHeaderPair(labelText, effortBadge, innerWidth)
+                      : { left: fitWidth(labelText, innerWidth), right: '' };
+                    return (
+                      <Box
+                        key={m.id}
+                        flexDirection="row"
+                        justifyContent="space-between"
+                        gap={1}
+                        onClick={() => {
+                          const effort = m.defaultReasoningEffort ?? availableEfforts[safeEffortIdx];
+                          actions.setOverlay(null);
+                          if (targetMember) void actions.switchSwarmMemberModel(targetMember.name, m.id, effort);
+                          else void actions.updateConversationModel(m.id, effort);
+                        }}
+                      >
+                        <Text bold={selected} color={selected ? THEME.accent : current ? THEME.emerald : undefined} wrap="truncate-end">
+                          {rowPair.left}
+                        </Text>
+                        {rowPair.right ? (
+                          <Text color={THEME.cyan} wrap="truncate-end">
+                            {rowPair.right}
+                          </Text>
+                        ) : null}
+                      </Box>
+                    );
+                  })
+                )}
+              </ScrollBox>
             </Box>
-            <Text dim={true}>
-              档案: {targetProfile ? `${targetProfile.name} (${targetProfile.provider})` : '无'}
-            </Text>
-            <ScrollBox flexDirection="column" height={Math.max(5, listHeight - 3)}>
-              {modelOptions.length === 0 ? (
-                <Text dim={true}>暂无可选模型，按 [r] 刷新。</Text>
-              ) : (
-                modelOptions.map((m, idx) => {
-                  const selected = idx === safeModelIdx;
-                  const current = targetMember
-                    ? targetMember.model === m.id
-                    : (activeConv?.model ?? state.selectedModel) === m.id;
-                  return (
-                    <Box
-                      key={m.id}
-                      flexDirection="row"
-                      justifyContent="space-between"
-                      onClick={() => {
-                        const effort = m.defaultReasoningEffort ?? availableEfforts[safeEffortIdx];
-                        actions.setOverlay(null);
-                        if (targetMember) void actions.switchSwarmMemberModel(targetMember.name, m.id, effort);
-                        else void actions.updateConversationModel(m.id, effort);
-                      }}
-                    >
-                      <Text bold={selected} color={selected ? THEME.accent : current ? THEME.emerald : undefined}>
-                        {selected ? '▸ ' : '  '}
-                        {m.label} ({m.id}) {current ? '[当前]' : ''}
-                      </Text>
-                      {selected && availableEfforts.length > 0 ? (
-                        <Text color={THEME.cyan}>力度: [{availableEfforts[safeEffortIdx]}]</Text>
-                      ) : null}
-                    </Box>
-                  );
-                })
-              )}
-            </ScrollBox>
-          </Box>
-        ) : null}
+          );
+        })() : null}
 
-        {overlay === 'node_picker' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.cyan}>
-                本地与 SSH 执行节点 ({state.nodes.length})
-              </Text>
-              <Text dim={true}>Enter 连接/断开 · r 刷新 · Esc 关闭</Text>
+        {overlay === 'node_picker' ? (() => {
+          const hdr = fitHeaderPair(
+            `本地与 SSH 执行节点 (${state.nodes.length})`,
+            'Enter 连接/断开 · r 刷新 · Esc 关闭',
+            innerWidth,
+          );
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.cyan} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
+              </Box>
+              <ScrollBox flexDirection="column" height={listHeight}>
+                {state.nodes.length === 0 ? (
+                  <Text dim={true}>暂无已注册节点。</Text>
+                ) : (
+                  state.nodes.map((node, idx) => {
+                    const selected = idx === safeNodeIdx;
+                    const stats: string[] = [];
+                    if (node.platform) stats.push(node.platform);
+                    if (node.cpuPct !== null && node.cpuPct !== undefined) stats.push(`cpu ${Math.round(node.cpuPct)}%`);
+                    if (node.memPct !== null && node.memPct !== undefined) stats.push(`mem ${Math.round(node.memPct)}%`);
+                    if (node.latencyMs !== null && node.latencyMs !== undefined) stats.push(`${node.latencyMs}ms`);
+                    const rowPair = fitHeaderPair(
+                      `${selected ? '▸ ' : '  '}${statusDot(node.status)} ${node.name} (${node.kind}) · ${node.status}`,
+                      `${node.host ?? 'local'}${stats.length ? ` · ${stats.join(' ')}` : ''}`,
+                      innerWidth,
+                    );
+                    return (
+                      <Box
+                        key={node.id}
+                        flexDirection="row"
+                        justifyContent="space-between"
+                        gap={1}
+                        onClick={() => {
+                          if (node.status.toLowerCase() === 'connected') void actions.disconnectNode(node.id);
+                          else void actions.connectNode(node.id);
+                        }}
+                      >
+                        <Text bold={selected} color={selected ? THEME.accent : statusToneColor(node.status)} wrap="truncate-end">
+                          {rowPair.left}
+                        </Text>
+                        <Text dim={true} wrap="truncate-end">
+                          {rowPair.right}
+                        </Text>
+                      </Box>
+                    );
+                  })
+                )}
+              </ScrollBox>
             </Box>
-            <ScrollBox flexDirection="column" height={listHeight}>
-              {state.nodes.length === 0 ? (
-                <Text dim={true}>暂无已注册节点。</Text>
-              ) : (
-                state.nodes.map((node, idx) => {
-                  const selected = idx === safeNodeIdx;
-                  const stats: string[] = [];
-                  if (node.platform) stats.push(node.platform);
-                  if (node.cpuPct !== null && node.cpuPct !== undefined) stats.push(`cpu ${Math.round(node.cpuPct)}%`);
-                  if (node.memPct !== null && node.memPct !== undefined) stats.push(`mem ${Math.round(node.memPct)}%`);
-                  if (node.latencyMs !== null && node.latencyMs !== undefined) stats.push(`${node.latencyMs}ms`);
-                  return (
-                    <Box
-                      key={node.id}
-                      flexDirection="row"
-                      justifyContent="space-between"
-                      onClick={() => {
-                        if (node.status.toLowerCase() === 'connected') void actions.disconnectNode(node.id);
-                        else void actions.connectNode(node.id);
-                      }}
-                    >
-                      <Text bold={selected} color={selected ? THEME.accent : statusToneColor(node.status)}>
-                        {selected ? '▸ ' : '  '}
-                        {statusDot(node.status)} {node.name} ({node.kind}) · {node.status}
-                      </Text>
-                      <Text dim={true}>
-                        {fitWidth(`${node.host ?? 'local'}${stats.length ? ` · ${stats.join(' ')}` : ''}`, Math.floor(innerWidth * 0.45))}
-                      </Text>
-                    </Box>
-                  );
-                })
-              )}
-            </ScrollBox>
-          </Box>
-        ) : null}
+          );
+        })() : null}
 
-        {overlay === 'help' ? (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.accent}>
-                CrossNode TUI 快捷键与命令速查
-              </Text>
-              <Text dim={true}>Esc / ? / q 关闭</Text>
+        {overlay === 'help' ? (() => {
+          const hdr = fitHeaderPair('CrossNode TUI 快捷键与命令速查', 'Esc / ? / q 关闭', innerWidth);
+          return (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                <Text bold={true} color={THEME.accent} wrap="truncate-end">
+                  {hdr.left}
+                </Text>
+                <Text dim={true} wrap="truncate-end">
+                  {hdr.right}
+                </Text>
+              </Box>
+              <Box flexDirection="column">
+                <Text bold={true} color={THEME.cyan}>常用指令（TUI 斜杠指令 / CLI 同名子命令）</Text>
+                <Text>  /new (/chat)                新建会话（先选主 Agent、模型与思考力度）</Text>
+                <Text>  /resume (/sessions)         恢复或切换会话（CLI: crossnode sessions|resume）</Text>
+                <Text>  /projects (/project /proj)  管理与注册项目目录（CLI: crossnode projects）</Text>
+                <Text>  /agents (/members)          扫描发现、注册与测试 Agent 成员（CLI: crossnode agents）</Text>
+                <Text>  /model (/effort)            调整当前会话模型与思考力度（Shift+Tab 快切）</Text>
+                <Text>  /swarm (/team) · Ctrl+S     打开 / 退出 Swarm 蜂群面板</Text>
+                <Text>  /nodes (/ssh)               管理本地与 SSH 远程节点（CLI: crossnode nodes）</Text>
+                <Text>  /bg (/ps) · Ctrl+G/O        全局后台任务监管与跳转返回</Text>
+                <Text>  /quota · /memory · /home    额度面板(Ctrl+D) / 记忆搜索(Ctrl+M) / 返回首页</Text>
+              </Box>
+              <Box flexDirection="column">
+                <Text bold={true} color={THEME.cyan}>对话与安全快捷键</Text>
+                <Text>  首页直接输入回车            暂存草稿并弹窗选择主 Agent 后发送（Esc 取消保留原稿）</Text>
+                <Text>  Ctrl+P / Ctrl+T             展开上下文 / 展开工具与 Diff</Text>
+                <Text>  Ctrl+Y / Ctrl+N             批准 / 拒绝待确认工具审批（Esc 关闭任意浮层）</Text>
+                <Text>  ↑(空框) / Esc×2 / Ctrl+C×2  编辑末条插话 / 取消回复 / 退出（后台任务继续运行）</Text>
+              </Box>
             </Box>
-            <Box flexDirection="column">
-              <Text bold={true} color={THEME.cyan}>常用指令（TUI 斜杠指令 / CLI 同名子命令）</Text>
-              <Text>  /new (/chat)                新建会话（先选主 Agent、模型与思考力度）</Text>
-              <Text>  /resume (/sessions)         恢复或切换会话（CLI: crossnode sessions|resume）</Text>
-              <Text>  /projects (/project /proj)  管理与注册项目目录（CLI: crossnode projects）</Text>
-              <Text>  /agents (/members)          扫描发现、注册与测试 Agent 成员（CLI: crossnode agents）</Text>
-              <Text>  /model (/effort)            调整当前会话模型与思考力度（Shift+Tab 快切）</Text>
-              <Text>  /swarm (/team) · Ctrl+S     打开 / 退出 Swarm 蜂群面板</Text>
-              <Text>  /nodes (/ssh)               管理本地与 SSH 远程节点（CLI: crossnode nodes）</Text>
-              <Text>  /bg (/ps) · Ctrl+G/O        全局后台任务监管与跳转返回</Text>
-              <Text>  /quota · /memory · /home    额度面板(Ctrl+D) / 记忆搜索(Ctrl+M) / 返回首页</Text>
-            </Box>
-            <Box flexDirection="column">
-              <Text bold={true} color={THEME.cyan}>对话与安全快捷键</Text>
-              <Text>  首页直接输入回车            暂存草稿并弹窗选择主 Agent 后发送（Esc 取消保留原稿）</Text>
-              <Text>  Ctrl+P / Ctrl+T             展开上下文 / 展开工具与 Diff</Text>
-              <Text>  Ctrl+Y / Ctrl+N             批准 / 拒绝待确认工具审批（Esc 关闭任意浮层）</Text>
-              <Text>  ↑(空框) / Esc×2 / Ctrl+C×2  编辑末条插话 / 取消回复 / 退出（后台任务继续运行）</Text>
-            </Box>
-          </Box>
-        ) : null}
+          );
+        })() : null}
       </Box>
     </Box>
   );

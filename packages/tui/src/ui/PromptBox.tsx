@@ -4,6 +4,7 @@ import {
   Ansi,
   Box,
   Text,
+  stringWidth,
   useInput,
   type Color,
   type InputEvent,
@@ -391,28 +392,31 @@ export function PromptBox({
       borderColor={THEME.border}
       paddingX={1}
       flexDirection="column"
-      width="100%"
     >
       {matchedCommands.map((item, idx) => {
         const selected = idx === safeCmdIdx;
         const aliasTag =
           item.aliases && item.aliases.length > 0 ? ` (${item.aliases.slice(0, 2).join(', ')})` : '';
+        const popupInner = Math.max(20, maxWidthColumns - 4);
+        const cmdW = stringWidth(`${selected ? '▸ ' : '  '}${item.cmd}${aliasTag}`);
+        const descMax = Math.max(8, popupInner - cmdW - 2);
         return (
           <Box
             key={item.cmd}
             flexDirection="row"
             justifyContent="space-between"
+            gap={1}
             onClick={() => runSlashCommand(item)}
           >
             <Box flexDirection="row">
-              <Text bold={selected} color={selected ? THEME.accent : THEME.cyan}>
+              <Text bold={selected} color={selected ? THEME.accent : THEME.cyan} wrap="truncate-end">
                 {selected ? '▸ ' : '  '}
                 {item.cmd}
               </Text>
-              {aliasTag ? <Text dim={true}>{aliasTag}</Text> : null}
+              {aliasTag ? <Text dim={true} wrap="truncate-end">{aliasTag}</Text> : null}
             </Box>
-            <Text dim={!selected}>
-              {fitWidth(item.desc, Math.max(16, maxWidthColumns - 30))}
+            <Text dim={!selected} wrap="truncate-end">
+              {fitWidth(item.desc, descMax)}
             </Text>
           </Box>
         );
@@ -430,7 +434,6 @@ export function PromptBox({
         borderColor={isActive ? borderColor : THEME.border}
         paddingX={1}
         flexDirection="column"
-        width="100%"
       >
         <Ansi>{display}</Ansi>
       </Box>

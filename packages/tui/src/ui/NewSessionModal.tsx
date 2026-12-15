@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiProject, TuiState } from '../core/types.js';
-import { THEME, clampIndex, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
+import { THEME, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
 
 type ProjectChoice =
   | { kind: 'project'; project: TuiProject; label: string; detail: string }
@@ -313,12 +313,35 @@ export function NewSessionModal({
   const projectSummary = chosenProject
     ? `${chosenProject.label} (${chosenProject.detail})`
     : state.cwdResolution.reason;
+  const headerTitle =
+    step === 'project'
+      ? '新建会话 · 步骤 1/2 确认目标项目'
+      : stagedPrompt
+        ? '新建会话 · 选择主 Agent 后发送'
+        : '新建会话 · 选择主 Agent';
+  const modalHeader = fitHeaderPair(headerTitle, 'Esc 取消', innerWidth);
+  const projDetailMax = Math.min(24, Math.floor(innerWidth * 0.36));
+  const projLabelMax = Math.max(12, innerWidth - projDetailMax - 2);
+  const targetRow = fitHeaderPair(`目标项目: ${projectSummary}`, '[p 更换项目]', innerWidth);
+  const agentDetailMax = Math.min(32, Math.floor(innerWidth * 0.46));
+  const agentLabelMax = Math.max(12, innerWidth - agentDetailMax - 2);
+  const summaryInner = Math.max(20, innerWidth - 4);
+  const modelHintRight =
+    availableModels.length > 1
+      ? `←→ / m 切换 (${availableModels.length})`
+      : 'r 刷新模型';
+  const modelRow = fitHeaderPair(`模型: ${effectiveModel || '默认模型'}`, modelHintRight, summaryInner);
+  const effortRow = fitHeaderPair(
+    `思考力度: ${effectiveEffort}`,
+    `e / Shift+Tab 切换 (${effortChoices.join('/')})`,
+    summaryInner,
+  );
 
   return (
     <Box
       flexDirection="column"
       flexGrow={1}
-      width="100%"
+      width={columns}
       alignItems="center"
       justifyContent="center"
       paddingX={2}
@@ -331,15 +354,13 @@ export function NewSessionModal({
         paddingX={1}
         paddingY={0}
       >
-        <Box flexDirection="row" justifyContent="space-between" width="100%">
-          <Text bold={true} color={THEME.accent}>
-            {step === 'project'
-              ? '新建会话 · 步骤 1/2 确认目标项目'
-              : stagedPrompt
-                ? '新建会话 · 选择主 Agent 后发送'
-                : '新建会话 · 选择主 Agent'}
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text bold={true} color={THEME.accent} wrap="truncate-end">
+            {modalHeader.left}
           </Text>
-          <Text dim={true}>Esc 取消</Text>
+          <Text dim={true} wrap="truncate-end">
+            {modalHeader.right}
+          </Text>
         </Box>
 
         {stagedPrompt ? (
@@ -365,11 +386,12 @@ export function NewSessionModal({
                       setStep('agent');
                     }}
                   >
-                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                      {selected ? '▸ ' : '  '}
-                      {fitWidth(choice.label, Math.max(20, innerWidth - 26))}
+                    <Text bold={selected} color={selected ? THEME.accent : undefined} wrap="truncate-end">
+                      {fitWidth(`${selected ? '▸ ' : '  '}${choice.label}`, projLabelMax)}
                     </Text>
-                    <Text dim={true}>{fitWidth(choice.detail, 24)}</Text>
+                    <Text dim={true} wrap="truncate-end">
+                      {fitWidth(choice.detail, projDetailMax)}
+                    </Text>
                   </Box>
                 );
               })}
@@ -380,12 +402,14 @@ export function NewSessionModal({
           </Box>
         ) : (
           <Box flexDirection="column" marginTop={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text dim={true}>
-                目标项目: {fitWidth(projectSummary, Math.max(18, innerWidth - 22))}
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text dim={true} wrap="truncate-end">
+                {targetRow.left}
               </Text>
               <Box onClick={() => setStep('project')}>
-                <Text color={THEME.cyan}>[p 更换项目]</Text>
+                <Text color={THEME.cyan} wrap="truncate-end">
+                  {targetRow.right}
+                </Text>
               </Box>
             </Box>
 
@@ -404,14 +428,13 @@ export function NewSessionModal({
                     justifyContent="space-between"
                     onClick={() => setAgentIdx(idx)}
                   >
-                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                      {selected ? '▸ ' : '  '}
-                      {fitWidth(profile.name, Math.max(16, innerWidth - 34))}
+                    <Text bold={selected} color={selected ? THEME.accent : undefined} wrap="truncate-end">
+                      {fitWidth(`${selected ? '▸ ' : '  '}${profile.name}`, agentLabelMax)}
                     </Text>
-                    <Text dim={!selected} color={selected ? THEME.cyan : undefined}>
+                    <Text dim={!selected} color={selected ? THEME.cyan : undefined} wrap="truncate-end">
                       {fitWidth(
                         `${profile.provider} · ${profile.model ?? 'default'} · ${profile.nodeId ?? 'local'}`,
-                        32,
+                        agentDetailMax,
                       )}
                     </Text>
                   </Box>
@@ -432,27 +455,21 @@ export function NewSessionModal({
                 borderColor={THEME.border}
                 paddingX={1}
               >
-                <Box flexDirection="row" justifyContent="space-between">
-                  <Box flexDirection="row" gap={1}>
-                    <Text dim={true}>模型:</Text>
-                    <Text bold={true} color={THEME.accent}>
-                      {fitWidth(effectiveModel || '默认模型', Math.max(16, innerWidth - 36))}
-                    </Text>
-                  </Box>
-                  <Text dim={true}>
-                    {availableModels.length > 1
-                      ? `←→ / m 切换 (${availableModels.length})`
-                      : 'r 刷新模型'}
+                <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                  <Text bold={true} color={THEME.accent} wrap="truncate-end">
+                    {modelRow.left}
+                  </Text>
+                  <Text dim={true} wrap="truncate-end">
+                    {modelRow.right}
                   </Text>
                 </Box>
-                <Box flexDirection="row" justifyContent="space-between">
-                  <Box flexDirection="row" gap={1}>
-                    <Text dim={true}>思考力度:</Text>
-                    <Text bold={true} color={THEME.cyan}>
-                      {effectiveEffort}
-                    </Text>
-                  </Box>
-                  <Text dim={true}>e / Shift+Tab 切换 ({effortChoices.join('/')})</Text>
+                <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                  <Text bold={true} color={THEME.cyan} wrap="truncate-end">
+                    {effortRow.left}
+                  </Text>
+                  <Text dim={true} wrap="truncate-end">
+                    {effortRow.right}
+                  </Text>
                 </Box>
               </Box>
             ) : null}

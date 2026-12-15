@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiAgentProvider, TuiState } from '../core/types.js';
-import { THEME, clampIndex, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
+import { THEME, clampIndex, fitHeaderPair, fitWidth, formatShortPath, isModifiedKey } from './theme.js';
 
 const PROVIDERS: readonly TuiAgentProvider[] = [
   'claude',
@@ -242,12 +242,27 @@ export function AgentsManagerOverlay({
   const boxWidth = Math.max(50, Math.min(columns - 6, 88));
   const innerWidth = boxWidth - 4;
   const maxRows = Math.max(5, Math.min(12, rows - 12));
+  const agentHeaderTitle =
+    mode === 'discover'
+      ? '成员管理 (/agents) · 自动扫描本机 CLI'
+      : mode === 'add'
+        ? '成员管理 (/agents) · 手动注册新成员'
+        : '成员管理 (/agents · /members)';
+  const agentHeader = fitHeaderPair(
+    agentHeaderTitle,
+    mode === 'list' ? 'Esc 关闭' : 'Esc 返回列表',
+    innerWidth,
+  );
+  const discRightMax = Math.min(34, Math.floor(innerWidth * 0.46));
+  const discLeftMax = Math.max(12, innerWidth - discRightMax - 2);
+  const profRightMax = Math.min(38, Math.floor(innerWidth * 0.48));
+  const profLeftMax = Math.max(12, innerWidth - profRightMax - 2);
 
   return (
     <Box
       flexDirection="column"
       flexGrow={1}
-      width="100%"
+      width={columns}
       alignItems="center"
       justifyContent="center"
       paddingX={2}
@@ -259,15 +274,13 @@ export function AgentsManagerOverlay({
         flexDirection="column"
         paddingX={1}
       >
-        <Box flexDirection="row" justifyContent="space-between" width="100%">
-          <Text bold={true} color={THEME.accent}>
-            {mode === 'discover'
-              ? '成员管理 (/agents) · 自动扫描本机 CLI'
-              : mode === 'add'
-                ? '成员管理 (/agents) · 手动注册新成员'
-                : '成员管理 (/agents · /members)'}
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text bold={true} color={THEME.accent} wrap="truncate-end">
+            {agentHeader.left}
           </Text>
-          <Text dim={true}>{mode === 'list' ? 'Esc 关闭' : 'Esc 返回列表'}</Text>
+          <Text dim={true} wrap="truncate-end">
+            {agentHeader.right}
+          </Text>
         </Box>
 
         {mode === 'confirm_delete' && selectedProfile ? (
@@ -292,14 +305,17 @@ export function AgentsManagerOverlay({
                     flexDirection="row"
                     justifyContent="space-between"
                   >
-                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                      {selected ? '▸ ' : '  '}
-                      {fitWidth(`${cand.name} (${cand.provider})`, Math.max(18, innerWidth - 36))}
+                    <Text bold={selected} color={selected ? THEME.accent : undefined} wrap="truncate-end">
+                      {fitWidth(`${selected ? '▸ ' : '  '}${cand.name} (${cand.provider})`, discLeftMax)}
                     </Text>
-                    <Text dim={!selected} color={cand.profileDraft ? THEME.emerald : THEME.amber}>
+                    <Text
+                      dim={!selected}
+                      color={cand.profileDraft ? THEME.emerald : THEME.amber}
+                      wrap="truncate-end"
+                    >
                       {fitWidth(
                         `${cand.version ?? ''} ${cand.executable ?? ''}`.trim() || '需额外配置',
-                        34,
+                        discRightMax,
                       )}
                     </Text>
                   </Box>
@@ -312,7 +328,7 @@ export function AgentsManagerOverlay({
           </Box>
         ) : mode === 'add' ? (
           <Box flexDirection="column" marginTop={1}>
-            <Box flexDirection="row" gap={1}>
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
               <Text dim={true}>类型 (←→切换):</Text>
               {PROVIDERS.map((p, idx) => {
                 const active = idx === providerIdx % PROVIDERS.length;
@@ -361,14 +377,13 @@ export function AgentsManagerOverlay({
                     justifyContent="space-between"
                     onClick={() => setSelectedIdx(idx)}
                   >
-                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                      {selected ? '▸ ' : '  '}
-                      {fitWidth(p.name, Math.max(16, innerWidth - 40))}
+                    <Text bold={selected} color={selected ? THEME.accent : undefined} wrap="truncate-end">
+                      {fitWidth(`${selected ? '▸ ' : '  '}${p.name}`, profLeftMax)}
                     </Text>
-                    <Text dim={!selected} color={selected ? THEME.cyan : undefined}>
+                    <Text dim={!selected} color={selected ? THEME.cyan : undefined} wrap="truncate-end">
                       {fitWidth(
                         `${p.provider} · ${p.model ?? 'default'} · ${p.reasoningEffort ?? '-'} · ${p.nodeId ?? 'local'}`,
-                        38,
+                        profRightMax,
                       )}
                     </Text>
                   </Box>
@@ -513,12 +528,19 @@ export function ProjectManagerOverlay({
   const boxWidth = Math.max(50, Math.min(columns - 6, 88));
   const innerWidth = boxWidth - 4;
   const maxRows = Math.max(5, Math.min(12, rows - 12));
+  const projHeader = fitHeaderPair(
+    '项目管理 (/projects)',
+    mode === 'list' ? 'Esc 关闭' : 'Esc 返回列表',
+    innerWidth,
+  );
+  const projRightMax = Math.min(30, Math.floor(innerWidth * 0.44));
+  const projLeftMax = Math.max(12, innerWidth - projRightMax - 2);
 
   return (
     <Box
       flexDirection="column"
       flexGrow={1}
-      width="100%"
+      width={columns}
       alignItems="center"
       justifyContent="center"
       paddingX={2}
@@ -530,11 +552,13 @@ export function ProjectManagerOverlay({
         flexDirection="column"
         paddingX={1}
       >
-        <Box flexDirection="row" justifyContent="space-between" width="100%">
-          <Text bold={true} color={THEME.accent}>
-            项目管理 (/projects)
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text bold={true} color={THEME.accent} wrap="truncate-end">
+            {projHeader.left}
           </Text>
-          <Text dim={true}>{mode === 'list' ? 'Esc 关闭' : 'Esc 返回列表'}</Text>
+          <Text dim={true} wrap="truncate-end">
+            {projHeader.right}
+          </Text>
         </Box>
 
         <Text dim={true}>{fitWidth(state.cwdResolution.reason, innerWidth)}</Text>
@@ -583,11 +607,12 @@ export function ProjectManagerOverlay({
                       void actions.selectProject(p.id, { openLatestConversation: false });
                     }}
                   >
-                    <Text bold={selected} color={selected ? THEME.accent : undefined}>
-                      {selected ? '▸ ' : '  '}
-                      {fitWidth(tags ? `${p.name} [${tags}]` : p.name, Math.max(20, innerWidth - 32))}
+                    <Text bold={selected} color={selected ? THEME.accent : undefined} wrap="truncate-end">
+                      {fitWidth(`${selected ? '▸ ' : '  '}${tags ? `${p.name} [${tags}]` : p.name}`, projLeftMax)}
                     </Text>
-                    <Text dim={true}>{fitWidth(formatShortPath(p.root), 30)}</Text>
+                    <Text dim={true} wrap="truncate-end">
+                      {fitWidth(formatShortPath(p.root), projRightMax)}
+                    </Text>
                   </Box>
                 );
               })

@@ -1867,8 +1867,8 @@ function layoutNode(
   // values. Per CSS, a % width resolves against the parent's content-box
   // width. If this node's width is indefinite, children's % widths are also
   // indefinite — do NOT fall through to the grandparent's size.
-  const ownerW = isDefined(width) ? width : NaN
-  const ownerH = isDefined(height) ? height : NaN
+  const ownerW = isMainRow ? innerMainSize : innerCrossSize
+  const ownerH = isMainRow ? innerCrossSize : innerMainSize
   const isWrap = style.flexWrap !== Wrap.NoWrap
   const gapCross = resolveGap(
     style,

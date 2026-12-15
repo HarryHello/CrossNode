@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { Ansi, Box, ScrollBox, Text, useInput } from '../ui-engine.js';
+import { Ansi, Box, ScrollBox, Text, stringWidth, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiState, TuiSwarmMember } from '../core/types.js';
 import { renderDiffAnsi, renderMarkdownAnsi } from './markdown.js';
 import {
   SWARM_TABS,
   THEME,
   clampIndex,
+  fitHeaderPair,
   fitWidth,
   formatClock,
   isModifiedKey,
@@ -341,19 +342,64 @@ export function SwarmViews({
   );
 
   const bodyWidth = Math.max(30, columns - 4);
+  const cardInnerWidth = Math.max(24, bodyWidth - 4);
   const splitInspector = columns >= 100;
+  const inspectorInnerWidth = splitInspector ? Math.max(20, bodyWidth - 29 - 4) : cardInnerWidth;
+  const navTabsWidth =
+    SWARM_TABS.reduce((sum, tab) => sum + stringWidth(`[${tab.key}] ${tab.label}`), 0) +
+    (SWARM_TABS.length - 1) * 2;
+  const navTitleBudget = Math.max(10, bodyWidth - 17 - navTabsWidth - 2);
+  const overviewHdr = snapshot
+    ? fitHeaderPair(
+        snapshot.goal || snapshot.title || 'Swarm 总览',
+        `${statusDot(snapshot.status)} ${snapshot.status} · Epoch ${snapshot.epoch ?? 0} · Wake ${snapshot.wakeCount ?? 0}/${snapshot.wakeLimit ?? '∞'}`,
+        cardInnerWidth,
+      )
+    : { left: '', right: '' };
+  const membersHdr = fitHeaderPair(
+    `成员状态 (${members.length})`,
+    cardInnerWidth >= 78
+      ? 'Enter 盯屏 · c 发消息 · m 切模型 · x 取消 · K 终止 · L 合入'
+      : 'Enter 盯屏 · c 消息 · m 模型 · x 取消 · K 杀 · L 合入',
+    cardInnerWidth,
+  );
+  const boardHdr = fitHeaderPair(
+    `讨论板 (${filteredBoard.length}) · 过滤: ${boardSenderFilter ? `@${boardSenderFilter}` : '全部'}`,
+    'f 切换发送者 · e/Enter 展开证据 · r 刷新',
+    cardInnerWidth,
+  );
+  const inspectorHdr = fitHeaderPair(
+    activeInspectorMember
+      ? `@${activeInspectorMember.name} · ${activeInspectorMember.provider}${activeInspectorMember.model ? `/${activeInspectorMember.model}` : ''}`
+      : '实时盯屏',
+    `跟随活跃: ${state.inspectorFollowActive ? '开' : '关'} (F)`,
+    inspectorInnerWidth,
+  );
+  const chatHdr = chatTargetMember
+    ? fitHeaderPair(`给 @${chatTargetMember} 发消息`, 'Enter 发送 · Esc 取消', cardInnerWidth)
+    : { left: '', right: '' };
+  const killHdr = killConfirmMember
+    ? fitHeaderPair(`确认终止成员 @${killConfirmMember}？`, 'y/Enter 确认 · n/Esc 取消', cardInnerWidth)
+    : { left: '', right: '' };
+  const landHdr = landPending
+    ? fitHeaderPair(
+        `合入计划 (${landPending.members.map(m => `@${m}`).join(', ')})`,
+        'y/Enter 执行合入 · n/Esc 取消',
+        cardInnerWidth,
+      )
+    : { left: '', right: '' };
 
   return (
     <Box flexDirection="column" flexGrow={1} paddingX={1} gap={1}>
       {/* Single minimalist 1-line Swarm nav header */}
-      <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
+      <Box flexDirection="row" justifyContent="space-between" paddingX={1} gap={1}>
         <Box flexDirection="row" gap={1}>
           <Box onClick={onExitSwarm}>
             <Text dim={true}>← Esc 返回对话</Text>
           </Box>
           <Text dim={true}>·</Text>
-          <Text bold={true} color={THEME.plum}>
-            {fitWidth(`◆ Swarm「${snapshot?.title || '蜂群'}」`, Math.max(14, bodyWidth - 46))}
+          <Text bold={true} color={THEME.plum} wrap="truncate-end">
+            {fitWidth(`◆ Swarm「${snapshot?.title || '蜂群'}」`, navTitleBudget)}
           </Text>
         </Box>
         <Box flexDirection="row" gap={2}>
@@ -401,13 +447,12 @@ export function SwarmViews({
       {snapshot && state.view === 'swarm_overview' ? (
         <Box flexDirection="column" flexGrow={1} gap={1}>
           <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.plum}>
-                {fitWidth(snapshot.goal || snapshot.title || 'Swarm 总览', Math.max(16, bodyWidth - 32))}
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text bold={true} color={THEME.plum} wrap="truncate-end">
+                {overviewHdr.left}
               </Text>
-              <Text color={statusToneColor(snapshot.status)}>
-                {statusDot(snapshot.status)} {snapshot.status} · Epoch {snapshot.epoch ?? 0} · Wake{' '}
-                {snapshot.wakeCount ?? 0}/{snapshot.wakeLimit ?? '∞'}
+              <Text color={statusToneColor(snapshot.status)} wrap="truncate-end">
+                {overviewHdr.right}
               </Text>
             </Box>
           </Box>
@@ -432,19 +477,26 @@ export function SwarmViews({
           ) : null}
 
           <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column" flexGrow={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.accent}>
-                成员状态 ({members.length})
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text bold={true} color={THEME.accent} wrap="truncate-end">
+                {membersHdr.left}
               </Text>
-              <Text dim={true}>Enter 盯屏 · c 发消息 · m 切模型 · x 取消 · K 终止 · L 合入</Text>
+              <Text dim={true} wrap="truncate-end">
+                {membersHdr.right}
+              </Text>
             </Box>
             <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(6, rows - 14)}>
               {members.map((m, idx) => {
                 const selected = idx === safeMemberIdx;
-                const nameCol = padWidth(`${selected ? '▸ ' : '  '}@${m.name}`, 20);
-                const roleCol = padWidth(m.role, 12);
-                const modelCol = padWidth(`${m.provider}${m.model ? `/${m.model}` : ''}`, 24);
-                const stateCol = padWidth(`${statusDot(m.state)} ${m.state}`, 14);
+                const wideRow = cardInnerWidth >= 86;
+                const nameW = wideRow ? 20 : 18;
+                const modelW = wideRow ? 24 : 22;
+                const stateW = wideRow ? 14 : 13;
+                const roleW = wideRow ? 12 : 10;
+                const nameCol = padWidth(`${selected ? '▸ ' : '  '}@${m.name}`, nameW);
+                const roleCol = padWidth(m.role, roleW);
+                const modelCol = padWidth(`${m.provider}${m.model ? `/${m.model}` : ''}`, modelW);
+                const stateCol = padWidth(`${statusDot(m.state)} ${m.state}`, stateW);
                 const wakeCol = padWidth(`w:${m.wakeCount ?? 0}`, 6);
                 const branchText = m.branch || m.checkoutId || '—';
                 return (
@@ -461,13 +513,15 @@ export function SwarmViews({
                       <Text bold={selected} color={selected ? THEME.accent : undefined}>
                         {nameCol}
                       </Text>
-                      <Text dim={true}>{roleCol}</Text>
+                      {wideRow ? <Text dim={true}>{roleCol}</Text> : null}
                       <Text>{modelCol}</Text>
                       <Text color={statusToneColor(m.state)}>{stateCol}</Text>
-                      {columns >= 100 ? (
+                      {wideRow && columns >= 100 ? (
                         <>
                           <Text dim={true}>{wakeCol}</Text>
-                          <Text dim={true}>{fitWidth(branchText, Math.max(8, bodyWidth - 82))}</Text>
+                          <Text dim={true} wrap="truncate-end">
+                            {fitWidth(branchText, Math.max(8, cardInnerWidth - 82))}
+                          </Text>
                         </>
                       ) : null}
                     </Box>
@@ -489,11 +543,13 @@ export function SwarmViews({
 
       {snapshot && state.view === 'swarm_board' ? (
         <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column" flexGrow={1}>
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={THEME.accent}>
-              讨论板 ({filteredBoard.length}) · 过滤: {boardSenderFilter ? `@${boardSenderFilter}` : '全部'}
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text bold={true} color={THEME.accent} wrap="truncate-end">
+              {boardHdr.left}
             </Text>
-            <Text dim={true}>f 切换发送者 · e/Enter 展开证据 · r 刷新</Text>
+            <Text dim={true} wrap="truncate-end">
+              {boardHdr.right}
+            </Text>
           </Box>
           <ScrollBox flexDirection="column" flexGrow={1} height={Math.max(8, rows - 8)}>
             {filteredBoard.length === 0 ? (
@@ -601,15 +657,13 @@ export function SwarmViews({
           )}
 
           <Box borderStyle="round" borderColor={THEME.border} flexGrow={1} flexDirection="column" paddingX={1}>
-            <Box flexDirection="row" justifyContent="space-between">
-              <Text bold={true} color={THEME.plum}>
-                {activeInspectorMember
-                  ? `@${activeInspectorMember.name} · ${activeInspectorMember.provider}${activeInspectorMember.model ? `/${activeInspectorMember.model}` : ''}`
-                  : '实时盯屏'}
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text bold={true} color={THEME.plum} wrap="truncate-end">
+                {inspectorHdr.left}
               </Text>
               <Box onClick={() => actions.toggleInspectorFollowActive()}>
-                <Text color={state.inspectorFollowActive ? THEME.emerald : THEME.muted}>
-                  跟随活跃: {state.inspectorFollowActive ? '开' : '关'} (F)
+                <Text color={state.inspectorFollowActive ? THEME.emerald : THEME.muted} wrap="truncate-end">
+                  {inspectorHdr.right}
                 </Text>
               </Box>
             </Box>
@@ -686,11 +740,13 @@ export function SwarmViews({
 
       {chatTargetMember ? (
         <Box borderStyle="round" borderColor={THEME.accent} paddingX={1} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={THEME.accent}>
-              给 @{chatTargetMember} 发消息
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text bold={true} color={THEME.accent} wrap="truncate-end">
+              {chatHdr.left}
             </Text>
-            <Text dim={true}>Enter 发送 · Esc 取消</Text>
+            <Text dim={true} wrap="truncate-end">
+              {chatHdr.right}
+            </Text>
           </Box>
           <Text>
             ❯ {chatDraft}
@@ -700,23 +756,27 @@ export function SwarmViews({
       ) : null}
 
       {killConfirmMember ? (
-        <Box borderStyle="round" borderColor={THEME.coral} paddingX={1} flexDirection="row" justifyContent="space-between">
-          <Text bold={true} color={THEME.coral}>
-            确认终止成员 @{killConfirmMember}？
+        <Box borderStyle="round" borderColor={THEME.coral} paddingX={1} flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text bold={true} color={THEME.coral} wrap="truncate-end">
+            {killHdr.left}
           </Text>
-          <Text dim={true}>y/Enter 确认 · n/Esc 取消</Text>
+          <Text dim={true} wrap="truncate-end">
+            {killHdr.right}
+          </Text>
         </Box>
       ) : null}
 
       {landPending ? (
         <Box borderStyle="round" borderColor={THEME.emerald} paddingX={1} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text bold={true} color={THEME.emerald}>
-              合入计划 ({landPending.members.map(m => `@${m}`).join(', ')})
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text bold={true} color={THEME.emerald} wrap="truncate-end">
+              {landHdr.left}
             </Text>
-            <Text dim={true}>y/Enter 执行合入 · n/Esc 取消</Text>
+            <Text dim={true} wrap="truncate-end">
+              {landHdr.right}
+            </Text>
           </Box>
-          <Text>{fitWidth(landPending.planText, bodyWidth)}</Text>
+          <Text>{fitWidth(landPending.planText, cardInnerWidth)}</Text>
         </Box>
       ) : null}
 

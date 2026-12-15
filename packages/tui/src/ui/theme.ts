@@ -47,6 +47,32 @@ export function padWidth(text: string, targetWidth: number): string {
   return clipped + ' '.repeat(limit - w);
 }
 
+/**
+ * Fit a left/right pair inside a fixed inner column width so the right hint
+ * never wraps or overflows past a bordered container's right edge.
+ */
+export function fitHeaderPair(
+  left: string,
+  right: string,
+  maxWidth: number,
+  gap = 2,
+): { left: string; right: string } {
+  const safeMax = Math.floor(maxWidth);
+  if (safeMax <= 0) return { left: '', right: '' };
+  const normalizedRight = right.replace(/\r?\n/g, ' ').trim();
+  const minLeft = Math.min(20, Math.floor(safeMax * 0.4));
+  const rightBudget = Math.max(8, safeMax - minLeft - gap);
+  const fittedRight =
+    stringWidth(normalizedRight) > rightBudget
+      ? fitWidth(normalizedRight, rightBudget)
+      : normalizedRight;
+  const leftBudget = Math.max(4, safeMax - stringWidth(fittedRight) - gap);
+  return {
+    left: fitWidth(left, leftBudget),
+    right: fittedRight,
+  };
+}
+
 export function clampIndex(index: number, length: number): number {
   if (length <= 0) return 0;
   if (index < 0) return 0;
