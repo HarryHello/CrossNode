@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { build } from 'esbuild';
+import { buildDesktopHost } from '../scripts/desktop-host-build.ts';
+import { ensureDaemonConnection } from '../packages/tui/src/transport/connection.ts';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket as NodeWebSocket } from 'ws';
@@ -175,4 +179,56 @@ test('headless host stays up for a client then exits and releases discovery and 
   assert.equal(await readDaemonEndpoint(fixture.state), null);
   if (process.platform !== 'win32')
     await assert.rejects(fs.stat(path.join(fixture.state, 'workbench-runtime', 'host.lock')), { code: 'ENOENT' });
+});
+
+test('startup reports the Host error without stack frames or credentials', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-error-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const workbenchScript = path.join(dir, 'host.mjs');
+  const stateDir = path.join(dir, 'state');
+  await fs.writeFile(path.join(dir, 'host.json'), JSON.stringify({ state_dir: stateDir }));
+  await fs.writeFile(workbenchScript, "throw new Error('invalid path token=hidden-secret')");
+  await assert.rejects(ensureDaemonConnection({ stateDir, workbenchScript }), (error: Error) => {
+    assert.match(error.message, /退出 \(1\).*\nError: invalid path/);
+    assert.doesNotMatch(error.message, /hidden-secret|at file:/);
+    return true;
+  });
+});
+
+test('installed TUI starts and shares the bundled Host without desktop environment', { timeout: 30000 }, async (t) => {
+  // Keep external Host dependencies resolvable from the staged runtime.
+  const dir = await fs.mkdtemp(path.resolve('tests/tui-installed-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const runtime = path.join(dir, 'Resources', 'runtime');
+  const entry = path.join(runtime, 'dist/tui/connect.mjs');
+  await buildDesktopHost(path.join(runtime, 'dist/native/workbench-host.mjs'), { installed: true });
+  await fs.writeFile(path.join(runtime, 'runtime-manifest.json'), '{}');
+  await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        import assert from 'node:assert/strict';
+        import { ensureDaemonConnection } from './packages/tui/src/transport/connection.ts';
+        const first = await ensureDaemonConnection({ idleExitMs: 500 });
+        assert.equal(first.status.headless, true);
+        const second = await ensureDaemonConnection();
+        assert.equal(first.status.pid, second.status.pid);
+        await second.client.call('projects.list', {});
+        first.close();
+        second.close();
+        console.log(first.status.pid);
+      `,
+    },
+    banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
+    bundle: true, platform: 'node', format: 'esm', outfile: entry,
+  });
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir };
+  delete env.CROSSNODE_INSTALLED_DATA;
+  delete env.CROSSNODE_PACKAGED;
+  delete env.CROSSNODE_WORKBENCH_ENTRY;
+  const { stdout } = await promisify(execFile)(process.execPath, [entry], { env, cwd: dir });
+  const pid = Number(stdout.trim());
+  assert.ok(pid > 0);
+  for (let i = 0; i < 100 && isPidAlive(pid); i++) await delay(100);
+  assert.equal(isPidAlive(pid), false);
 });

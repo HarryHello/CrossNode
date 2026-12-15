@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { open, readFile, unlink, type FileHandle } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CrossnodeClient } from '../../../client/src/index.ts';
 import { createNodeWsFactory } from '../../../client/src/node-ws.ts';
+import { sanitizeSwarmMemberError } from '../../../swarm/src/member-error.ts';
 import { applicationDataDirectory } from '../../../platform/src/paths.ts';
 import {
   readDaemonEndpoint,
@@ -36,6 +38,41 @@ function installedRuntime() {
   );
 }
 
+function installedDataDirectory() {
+  return (
+    process.env.CROSSNODE_INSTALLED_DATA ||
+    path.join(applicationDataDirectory({ requireWindowsLocalAppData: true }), 'installed', 'stable')
+  );
+}
+
+// An inherited file stays writable after the launching TUI exits. A pipe can break
+// while another client is still using the detached Host.
+async function startupLog() {
+  const file = path.join(os.tmpdir(), 'crossnode-host-' + randomUUID());
+  const handle = await open(file, 'wx+', 0o600);
+  try {
+    await unlink(file);
+    return handle;
+  } catch (error) {
+    await handle.close();
+    // Windows may only allow removal after the last handle closes.
+    await unlink(file).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function startupDetail(log: FileHandle) {
+  const { size } = await log.stat();
+  const length = Math.min(size, 8192);
+  const { buffer } = await log.read(Buffer.alloc(length), 0, length, size - length);
+  const lines = buffer
+    .toString()
+    .split(/\r?\n/)
+    .filter((line) => line.trim() && !/^\s+at /.test(line));
+  const message = lines.findLast((line) => /^\w*Error\b/.test(line)) ?? lines.at(-1);
+  return sanitizeSwarmMemberError({ message })?.message;
+}
+
 async function stateDirectory() {
   const data = applicationDataDirectory();
   const installed = installedRuntime();
@@ -44,7 +81,7 @@ async function stateDirectory() {
     .update(process.platform === 'win32' ? root.toLowerCase() : root)
     .digest('hex');
   const base = installed
-    ? (process.env.CROSSNODE_INSTALLED_DATA ?? path.join(data, 'installed', 'stable'))
+    ? installedDataDirectory()
     : path.join(data, 'workbenches', hash.slice(0, 24));
   const file = path.join(base, installed ? 'installed-config.json' : 'host.json');
   try {
@@ -148,41 +185,64 @@ export async function ensureDaemonConnection(
   if (!script || !existsSync(script))
     throw new Error('找不到 CrossNode Host，请设置 CROSSNODE_WORKBENCH_ENTRY。');
   const env = { ...process.env };
-  if (installed) env.CROSSNODE_PACKAGED = '1';
-  const args = [script, '--headless-daemon', '--idle-exit-ms', String(options.idleExitMs ?? 30000)];
+  if (installed) {
+    env.CROSSNODE_PACKAGED = '1';
+    env.CROSSNODE_INSTALLED_DATA = installedDataDirectory();
+    for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'NODE_INSPECT_RESUME_ON_START', 'V8_FLAGS'])
+      delete env[key];
+  }
+  const args = [
+    path.resolve(script),
+    '--headless-daemon',
+    '--idle-exit-ms',
+    String(options.idleExitMs ?? 30000),
+  ];
   if (options.stateDir || options.configPath) {
     const configPath = options.configPath ?? path.resolve(options.stateDir!, '..', 'host.json');
     await configuredState({ ...options, configPath });
-    args.push('--config', configPath);
+    args.push('--config', path.resolve(configPath));
   }
-  const child = spawn(process.execPath, args, {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    env,
-  });
-  let failure: Error | undefined;
-  child.once('error', (error) => {
-    failure = error;
-  });
-  let exited: string | undefined;
-  child.once('exit', (code, signal) => {
-    exited = signal ?? String(code);
-  });
-  child.unref();
-  const deadline = performance.now() + 15000;
-  while (performance.now() < deadline) {
-    await delay(150, undefined, { signal: options.signal });
-    if (failure) throw failure;
-    const ready = await discover(options);
-    if (ready) return ready;
-    if (exited)
-      throw new Error(
-        'CrossNode Host 启动后退出 (' + exited + ')，请检查 ' + script + ' 和 Host 配置。',
-      );
+  const log = await startupLog().catch(() => undefined);
+  try {
+    const child = spawn(process.execPath, args, {
+      cwd: packagedTree ? root : undefined,
+      detached: true,
+      stdio: ['ignore', 'ignore', log?.fd ?? 'ignore'],
+      windowsHide: true,
+      env,
+    });
+    let failure: Error | undefined;
+    child.once('error', (error) => {
+      failure = error;
+    });
+    let exited: string | undefined;
+    child.once('exit', (code, signal) => {
+      exited = signal ?? String(code);
+    });
+    child.unref();
+    const deadline = performance.now() + 15000;
+    while (performance.now() < deadline) {
+      await delay(150, undefined, { signal: options.signal });
+      if (failure) throw failure;
+      const ready = await discover(options);
+      if (ready) return ready;
+      if (exited) {
+        const detail = log && (await startupDetail(log).catch(() => undefined));
+        throw new Error(
+          'CrossNode Host 启动后退出 (' +
+            exited +
+            ')，请检查 ' +
+            script +
+            ' 和 Host 配置。' +
+            (detail ? '\n' + detail : ''),
+        );
+      }
+    }
+    throw new Error(
+      '15 秒内未能连接 CrossNode Host，请检查 Host 启动日志和状态目录 ' +
+        (await configuredState(options)),
+    );
+  } finally {
+    await log?.close();
   }
-  throw new Error(
-    '15 秒内未能连接 CrossNode Host，请检查 Host 启动日志和状态目录 ' +
-      (await configuredState(options)),
-  );
 }
