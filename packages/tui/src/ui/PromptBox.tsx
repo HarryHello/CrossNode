@@ -265,7 +265,10 @@ export function PromptBox({
   }, [value]);
   const safeCursor = Math.min(cursor, value.length);
 
-  const undo = React.useRef<{ text: string; cursor: number }[]>([]);
+  const undo = React.useRef<
+    ({ text: string; cursor: number } | { added: File[] } | { removed: File[] })[]
+  >([]);
+  const readingClipboard = React.useRef(0);
   const browsing = React.useRef<{
     items: string[];
     index: number;
@@ -309,6 +312,14 @@ export function PromptBox({
   };
   const undoEdit = () => {
     const last = undo.current.pop();
+    if (last && 'added' in last) {
+      attachments.remove(last.added);
+      return;
+    }
+    if (last && 'removed' in last) {
+      attachments.add(last.removed);
+      return;
+    }
     if (last) {
       localValue.current = last.text;
       onChange(last.text);
@@ -406,7 +417,8 @@ export function PromptBox({
       : slashMatches;
 
   // Reserve two border rows. Keep the caret visible across soft wraps and explicit newlines.
-  const innerWidth = Math.max(1, width - 4);
+  const inlineFiles = !fileRows && files.length ? '📎' + files.length + ' ' : '';
+  const innerWidth = Math.max(1, width - 4 - stringWidth(inlineFiles));
   const promptLayout = useMemo(() => {
     const options = INPUT_WRAP_OPTIONS;
     const limit = expanded
@@ -475,7 +487,7 @@ export function PromptBox({
   const inputCursorRef = useInputCursor(
     isActive && !search && !collapsed && (declareCursor ?? true),
     1 + promptLayout.caretLine,
-    2 + promptLayout.caretColumn,
+    2 + stringWidth(inlineFiles) + promptLayout.caretColumn,
   );
   const popupRows = Math.min(9, maxRows - 4 - display.length - fileRows);
   const showPopup =
@@ -572,19 +584,31 @@ export function PromptBox({
         return;
       }
       if ((key.ctrl || key.meta) && input === 'v') {
+        readingClipboard.current++;
         void clipboard()
           .then((data) => {
             if (!pasteAtCursor.current) return;
             if (typeof data === 'string') {
               if (data && !onPaste?.(data)) pasteAtCursor.current(data.replace(/\r\n?/g, '\n'));
-            } else if (allowFiles) attachments.add(data);
-            else onCommandError?.('当前输入仅支持文本');
+            } else if (allowFiles) {
+              undo.current.push({ added: data });
+              attachments.add(data);
+            } else onCommandError?.('当前输入仅支持文本');
           })
-          .catch((error) => onCommandError?.(String(error)));
+          .catch((error) => onCommandError?.(String(error)))
+          .finally(() => {
+            readingClipboard.current--;
+          });
+        return;
+      }
+      if (readingClipboard.current && (key.return || key.tab)) {
+        onCommandError?.('正在读取剪贴板，内容出现后再发送');
         return;
       }
       if (key.backspace && !value && files.length) {
-        attachments.remove(files.slice(-1));
+        const removed = files.slice(-1);
+        undo.current.push({ removed });
+        attachments.remove(removed);
         return;
       }
       // 2. Ctrl+C clears non-empty draft before propagating to App exit handler.
@@ -788,7 +812,7 @@ export function PromptBox({
 
   const lastClick = React.useRef({ at: 0, pos: -1 });
   const point = (x: number, y: number) =>
-    pointerOffset(value, innerWidth, promptLayout.offset + y - 1, x - 2);
+    pointerOffset(value, innerWidth, promptLayout.offset + y - 1, x - 2 - stringWidth(inlineFiles));
   const popupNode = showPopup ? (
     <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">
       {visibleRows(matchedCommands, safeCmdIdx, popupRows).map(({ item, idx }) => {
@@ -900,7 +924,7 @@ export function PromptBox({
         paddingX={1}
         flexDirection="column"
       >
-        <Ansi>{display.join('\n')}</Ansi>
+        <Ansi>{inlineFiles + display.join('\n')}</Ansi>
       </Box>
       {expanded ? (
         <Box height={1} onClick={() => onExpand?.(false)}>

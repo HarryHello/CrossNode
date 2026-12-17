@@ -18,6 +18,7 @@ const bundle = await build({
       import chalk from 'chalk';
       chalk.level = 3;
       import { LaunchpadView } from './ui/LaunchpadView.tsx';
+      import { AttachmentDraft } from './ui/AttachmentDraft.ts';
       import { PromptBox } from './ui/PromptBox.tsx';
       import StdinContext from './ink/components/StdinContext.js';
       import CursorDeclarationContext from './ink/components/CursorDeclarationContext.js';
@@ -344,17 +345,21 @@ const bundle = await build({
             columns={columns} rows={rows} isActive setDraft={()=>{}} onRequestNewSession={()=>{}}/>
         </Box>, columns);
       }
-      export async function editKeys(initial,keys,vim=false){
+      export async function editKeys(initial,keys,vim=false,attached=false){
+        let pending=attached?[new File(['x'],'one.txt')]:[];
+        const tray={get files(){return pending},add:list=>pending=pending.concat(list),remove:list=>pending=pending.filter(f=>!list.includes(f))};
         const stage=createStage();
         let draft=initial,expanded=false;
         const sent=[];
         const files=async()=>['src/','file.ts'];
         const paint=()=>stage.paint(<StdinContext.Provider value={stdinValue}>
-          <PromptBox value={draft} isActive commands={[]} popupPosition="above" width={60} maxRows={10}
+          <AttachmentDraft.Provider value={tray}>
+          <PromptBox value={draft} allowFiles isActive commands={[]} popupPosition="above" width={60} maxRows={attached?3:10}
             vim={vim} expanded={expanded} onExpand={next=>expanded=next}
             history={['new','older']} canQueue listFiles={files}
             onChange={next=>{draft=typeof next==='function'?next(draft):next}}
             onSubmit={(text,mode)=>sent.push([text,mode])}/>
+          </AttachmentDraft.Provider>
         </StdinContext.Provider>,60);
         paint();
         await Promise.resolve();
@@ -445,7 +450,7 @@ const {
   editKeys, submitSlash, nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows,
   promptCursorReport, overlayCursorReport, clickPromptControls, chatWithKeys, styledChat,
 } = mod.exports as {
-  editKeys(initial:string,keys:string[],vim?:boolean):Promise<{draft:string;sent:string[][]}>;
+  editKeys(initial:string,keys:string[],vim?:boolean,attached?:boolean):Promise<{draft:string;sent:string[][]}>;
   submitSlash(value:string,success?:boolean):Promise<{draft:string;events:string[][]}>;
   nested(width: string, direction: string): Frame;
   render(columns: number, view: string, overlay: string | null, rows?: number, extra?: object): Frame;
@@ -986,6 +991,12 @@ test('mouse selects and replaces text across wide and wrapped cells', async()=>{
 test('Vim normal mode moves, deletes, undoes and returns to insert', async()=>{
   assert.equal((await editKeys('one two',['escape','0','d','w'],true)).draft,'two');
   assert.equal((await editKeys('one two',['escape','d','d','u','0','i','x'],true)).draft,'xone two');
+});
+
+test('attachment-only submissions work after removing and undoing the last file',async()=>{
+  assert.deepEqual((await editKeys('', ['backspace','return'],false,true)).sent,[]);
+  assert.deepEqual((await editKeys('', ['backspace','ctrl+z','tab'],false,true)).sent,[['','queue']]);
+  assert.deepEqual((await editKeys('', ['return'],false,true)).sent,[['',undefined]]);
 });
 
 test('Tab completes files before queuing plain text', async () => {
