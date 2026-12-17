@@ -338,11 +338,12 @@ const bundle = await build({
       }
       export async function editKeys(initial,keys){
         const stage=createStage();
-        let draft=initial;
+        let draft=initial,expanded=false;
         const sent=[];
         const files=async()=>['src/','file.ts'];
         const paint=()=>stage.paint(<StdinContext.Provider value={stdinValue}>
           <PromptBox value={draft} isActive commands={[]} popupPosition="above" width={60} maxRows={10}
+            expanded={expanded} onExpand={next=>expanded=next}
             history={['new','older']} canQueue listFiles={files}
             onChange={next=>{draft=typeof next==='function'?next(draft):next}}
             onSubmit={(text,mode)=>sent.push([text,mode])}/>
@@ -351,9 +352,16 @@ const bundle = await build({
         await Promise.resolve();
         paint();
         for(const k of keys){
+          if(k.startsWith('paste:')){
+            const raw=k.slice(6);
+            emitter.emit('input',new InputEvent({kind:'key',fn:false,name:'',ctrl:false,shift:false,meta:false,
+              option:false,super:false,sequence:raw,raw,isPasted:true}));
+            paint();
+            continue;
+          }
           const name=k.split('+').pop();
           emitter.emit('input',new InputEvent({kind:'key',fn:false,name,ctrl:k.startsWith('ctrl+'),
-            shift:k.startsWith('shift+'),meta:false,option:false,super:false,
+            shift:k.startsWith('shift+'),meta:k.startsWith('alt+'),option:false,super:false,
             sequence:name.length===1?name:'',raw:'',isPasted:false}));
           paint();
         }
@@ -946,6 +954,13 @@ test('history restores the previous draft and search never submits', async () =>
   assert.equal((await editKeys('draft', ['up','down'])).draft, 'draft');
   assert.deepEqual(await editKeys('draft', ['ctrl+r','o','return']), {draft:'older',sent:[]});
   assert.equal((await editKeys('draft', ['ctrl+r','escape'])).draft, 'draft');
+});
+
+test('expanded draft keeps Enter local and Esc preserves a large pasted draft',async()=>{
+  assert.deepEqual(await editKeys('a',['alt+f','return','b','escape']),{draft:'a\nb',sent:[]});
+  const paste='中文\n'.repeat(50);
+  assert.deepEqual(await editKeys('', ['paste:'+paste,'escape']),{draft:paste,sent:[]});
+  assert.deepEqual((await editKeys('', ['paste:'+paste,'return'])).sent,[[paste.trim(),undefined]]);
 });
 
 test('Tab completes files before queuing plain text', async () => {

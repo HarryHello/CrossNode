@@ -1265,6 +1265,7 @@ export function Overlays({
                 <Text>  首页直接输入回车            暂存草稿并弹窗选择主 Agent 后发送（Esc 取消保留原稿）</Text>
                 <Text>  Ctrl+P / Ctrl+T             展开上下文 / 展开工具与 Diff</Text>
                 <Text>  Ctrl+Y / Ctrl+N             批准 / 拒绝待确认工具审批（Esc 关闭任意浮层）</Text>
+                <Text>  Alt+F / Ctrl+Shift+E 全屏编辑 · Alt+E 外部编辑器 · Alt+K 删至行尾</Text>
                 <Text>  Ctrl+V / Alt+V 粘贴文本、文件或图片 · 空框 Backspace 移除末项</Text>
                 <Text>  /attach 路径 · /detach 编号 · /preview 编号</Text>
                 <Text>  ↑↓ 会话输入历史 · Ctrl+R 搜索 · Ctrl+Z 撤销 · Ctrl+W 删词 · @ 路径补全</Text>

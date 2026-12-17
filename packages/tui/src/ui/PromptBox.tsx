@@ -1,5 +1,8 @@
 import { clipboard, preview } from '../core/clipboard.ts';
 import { AttachmentDraft } from './AttachmentDraft.ts';
+import instances from '../ink/instances.js';
+import { setClipboard } from '../ink/termio/osc.js';
+import { externalEdit } from '../core/editor.ts';
 import chalk from 'chalk';
 import React, { useMemo, useState } from 'react';
 import {
@@ -32,6 +35,8 @@ export interface PromptBoxProps {
   listFiles?: (path: string) => Promise<string[]>;
   canQueue?: boolean;
   allowFiles?: boolean;
+  expanded?: boolean;
+  onExpand?: (expanded: boolean) => void;
   onSubmit: (trimmedText: string, mode?: 'auto' | 'queue') => void;
   onCommandError?: (message: string) => void;
   commands: ReadonlyArray<SlashCommandItem>;
@@ -199,6 +204,8 @@ export function PromptBox({
   listFiles,
   canQueue,
   allowFiles,
+  expanded = false,
+  onExpand,
   onCommandError,
   commands,
   popupPosition,
@@ -216,6 +223,8 @@ export function PromptBox({
   onShiftTab,
   onExtraKey,
 }: PromptBoxProps): React.JSX.Element {
+  const [folded, setFolded] = useState<string | null>(null);
+  const collapsed = folded === value && !expanded;
   const attachments = React.useContext(AttachmentDraft);
   const files = allowFiles ? attachments.files : [];
   const fileRows = files.length && maxRows >= 4 ? 1 : 0;
@@ -270,9 +279,15 @@ export function PromptBox({
     else onChange(next);
     move(from + insert.length, false);
   };
+  const insertPaste = (text: string) => {
+    const normalized = text.replace(/\r\n?/g, '\n');
+    if (!expanded && (normalized.length > 1000 || normalized.split('\n').length > 5))
+      setFolded(value.slice(0, start) + normalized + value.slice(end));
+    edit(normalized);
+  };
   const pasteAtCursor = React.useRef<typeof edit | null>(null);
   React.useLayoutEffect(() => {
-    pasteAtCursor.current = isActive ? edit : null;
+    pasteAtCursor.current = isActive ? insertPaste : null;
     return () => {
       pasteAtCursor.current = null;
     };
@@ -358,11 +373,30 @@ export function PromptBox({
   const innerWidth = Math.max(1, width - 4);
   const promptLayout = useMemo(() => {
     const options = INPUT_WRAP_OPTIONS;
-    const limit = Math.max(1, Math.min(5, maxRows - 2 - fileRows));
+    const limit = expanded
+      ? Math.max(1, maxRows - 3 - fileRows)
+      : Math.max(1, Math.min(5, maxRows - 2 - fileRows));
+    if (collapsed)
+      return {
+        lines: [
+          fitWidth(
+            '❯ 草稿已折叠 · ' +
+              value.split('\n').length +
+              ' 行 · ' +
+              value.length +
+              ' 字符 · Esc 展开',
+            innerWidth,
+          ),
+        ],
+        caretLine: 0,
+        caretColumn: 0,
+        offset: 0,
+      };
     if (!value) {
       const placeholderText = fitWidth(placeholder, Math.max(1, innerWidth - 3));
       return {
         lines: [renderInputDisplay('', 0, isActive, placeholderText)],
+        offset: 0,
         caretLine: 0,
         caretColumn: stringWidth('❯ '),
       };
@@ -377,11 +411,23 @@ export function PromptBox({
     const caret = measurePromptCaret(value, safeCursor, isActive, innerWidth);
     const start = Math.max(0, caret.line - limit + 1);
     return {
+      offset: start,
       lines: lines.slice(start, start + limit),
       caretLine: caret.line - start,
       caretColumn: caret.column,
     };
-  }, [value, safeCursor, isActive, placeholder, innerWidth, maxRows, anchor, fileRows]);
+  }, [
+    value,
+    safeCursor,
+    isActive,
+    placeholder,
+    innerWidth,
+    maxRows,
+    anchor,
+    fileRows,
+    expanded,
+    collapsed,
+  ]);
   const display = search
     ? [
         fitWidth(
@@ -391,12 +437,13 @@ export function PromptBox({
       ]
     : promptLayout.lines;
   const inputCursorRef = useInputCursor(
-    isActive && !search && (declareCursor ?? true),
+    isActive && !search && !collapsed && (declareCursor ?? true),
     1 + promptLayout.caretLine,
     2 + promptLayout.caretColumn,
   );
   const popupRows = Math.min(9, maxRows - 4 - display.length - fileRows);
-  const showPopup = !search && matchedCommands.length > 0 && popupRows > 0;
+  const showPopup =
+    !expanded && !collapsed && !search && matchedCommands.length > 0 && popupRows > 0;
   const safeCmdIdx = clampIndex(cmdIdx, matchedCommands.length);
 
   const runSlashCommand = (item: SlashCommandItem, argsText?: string) => {
@@ -450,12 +497,44 @@ export function PromptBox({
           if (onPaste && onPaste(input)) {
             return;
           }
-          const normalized = input.replace(/\r\n?/g, '\n');
-          edit(normalized);
+          insertPaste(input);
         }
         return;
       }
 
+      if (collapsed) {
+        setFolded(null);
+        if (key.escape) return;
+      }
+      if (key.meta && input === 'e') {
+        try {
+          const next = externalEdit(value, instances.get(process.stdout));
+          if (next !== value) edit(next, 0, value.length);
+        } catch (error) {
+          onCommandError?.(String(error));
+        }
+        return;
+      }
+      if (
+        onExpand &&
+        ((key.ctrl && key.shift && input.toLowerCase() === 'e') || (key.meta && input === 'f'))
+      ) {
+        onExpand(!expanded);
+        return;
+      }
+      if (expanded && key.escape && anchor === null) {
+        onExpand?.(false);
+        return;
+      }
+      if (expanded && key.return && !key.ctrl) {
+        edit('\n');
+        return;
+      }
+      if (key.meta && input === 'k') {
+        const newline = value.indexOf('\n', safeCursor);
+        edit('', start, start !== end ? end : newline < 0 ? value.length : newline);
+        return;
+      }
       if ((key.ctrl || key.meta) && input === 'v') {
         void clipboard()
           .then((data) => {
@@ -474,6 +553,15 @@ export function PromptBox({
       }
       // 2. Ctrl+C clears non-empty draft before propagating to App exit handler.
       if (key.ctrl && input === 'c') {
+        if (start !== end) {
+          event.stopImmediatePropagation();
+          void setClipboard(value.slice(start, end))
+            .then((raw) => {
+              if (raw) process.stdout.write(raw);
+            })
+            .catch((error) => onCommandError?.(String(error)));
+          return;
+        }
         if (value.length > 0) {
           onChange('');
           setCursor(0);
@@ -612,6 +700,7 @@ export function PromptBox({
             return;
           }
         }
+        if (expanded) onExpand?.(false);
         onSubmit(trimmed);
         return;
       }
@@ -642,7 +731,7 @@ export function PromptBox({
       } else if (key.upArrow || key.downArrow) {
         const next = lineIdx + (key.upArrow ? -1 : 1);
         if (next >= 0 && next < lines.length) move(cursorFromLineCol(lines, next, col), key.shift);
-        else if (!key.shift) {
+        else if (!key.shift && !expanded) {
           if (key.upArrow && !value && onUpAtTopEmpty) onUpAtTopEmpty();
           else if (key.downArrow && !value && onDownAtBottom) onDownAtBottom();
           else navigate(key.upArrow ? 1 : -1);
@@ -725,6 +814,7 @@ export function PromptBox({
         </Box>
       ) : null}
       <Box
+        height={expanded ? Math.max(3, maxRows - fileRows - 1) : undefined}
         ref={inputCursorRef}
         borderStyle="round"
         borderColor={isActive ? borderColor : THEME.border}
@@ -733,6 +823,22 @@ export function PromptBox({
       >
         <Ansi>{display.join('\n')}</Ansi>
       </Box>
+      {expanded ? (
+        <Box height={1} onClick={() => onExpand?.(false)}>
+          <Text color={THEME.cyan} wrap="truncate-end">
+            {fitWidth(
+              '第 ' +
+                value.slice(0, safeCursor).split('\n').length +
+                ' / ' +
+                value.split('\n').length +
+                ' 行 · ' +
+                Array.from(value).length +
+                ' 字符 · Esc 收起 · Ctrl+Enter 发送',
+              innerWidth,
+            )}
+          </Text>
+        </Box>
+      ) : null}
       {popupPosition === 'below' ? popupNode : null}
     </Box>
   );

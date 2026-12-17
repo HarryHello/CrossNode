@@ -64,6 +64,7 @@ export function ChatView({
   onRequestNewSession,
   onOpenModelPicker,
 }: ChatViewProps): React.JSX.Element {
+  const [expanded,setExpanded]=useState(false);
   const scrollRef = useRef<ScrollBoxHandle>(null);
   const [contextExpanded, setContextExpanded] = useState(false);
   const [showToolDetails, setShowToolDetails] = useState(false);
@@ -480,6 +481,7 @@ export function ChatView({
 
   return (
     <Box flexDirection="column" flexGrow={1} flexBasis={0} width={columns}>
+      {!expanded && <>
       <ScrollBox
         ref={scrollRef}
         stickyScroll={true}
@@ -872,6 +874,7 @@ export function ChatView({
         );
       })() : null}
 
+      </>}
       {/* Bottom full-width rounded PromptBox + 1-line dst footer */}
       <Box flexDirection="column" flexShrink={0} paddingX={1}>
         <PromptBox
@@ -887,7 +890,9 @@ export function ChatView({
           commands={commands}
           popupPosition="above"
           width={Math.max(1, columns - 2)}
-          maxRows={promptRows}
+          expanded={expanded}
+          onExpand={setExpanded}
+          maxRows={expanded?rows:promptRows}
           placeholder={
             editingInterjectionId
               ? '编辑插话内容，Enter 保存，Esc 取消...'
@@ -905,6 +910,7 @@ export function ChatView({
           onExtraKey={handleExtraKey}
         />
 
+        {!expanded && <>
         <Box flexDirection="row" paddingX={1} height={1} flexShrink={0}>
           <ContextBar usage={state.contextUsage} width={Math.max(1, columns - 4)} />
         </Box>
@@ -944,6 +950,7 @@ export function ChatView({
             </Box>
           );
         })()}
+        </>}
       </Box>
     </Box>
   );

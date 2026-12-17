@@ -169,6 +169,7 @@ export function LaunchpadView({
     onRequestNewSession(trimmed);
   };
 
+  const [expanded,setExpanded]=useState(false);
   const inputWidth = Math.max(1, Math.min(columns - 6, 76));
   const compactHero = columns < 62 || rows < 28 || (draft.length > 0 && rows < 36);
   const showTips = rows >= 22;
@@ -188,10 +189,10 @@ export function LaunchpadView({
 
   return (
     <Box flexDirection="column" flexGrow={1} flexBasis={0} width={columns}>
-      <Box flexGrow={1} />
+      {!expanded && <Box flexGrow={1} />}
 
       <Box flexDirection="column" alignItems="center" gap={rows < 22 ? 0 : 1}>
-        <BrandArt variant={compactHero ? 'compact' : 'hero'} columns={columns} />
+        {!expanded && <BrandArt variant={compactHero ? 'compact' : 'hero'} columns={columns} />}
 
         <Box flexDirection="column" alignItems="center">
           <PromptBox
@@ -202,14 +203,17 @@ export function LaunchpadView({
             onSubmit={handleSubmitMessage}
             commands={commands}
             popupPosition="below"
-            width={inputWidth}
-            maxRows={Math.max(3, promptRows)}
+            expanded={expanded}
+            onExpand={setExpanded}
+            width={expanded ? columns : inputWidth}
+            maxRows={expanded ? rows : Math.max(3, promptRows)}
             placeholder="说点什么，或输入 / 看命令..."
             borderColor={THEME.border}
             isActive={isActive && focusZone === 'input'}
             onDownAtBottom={() => setFocusZone('links')}
           />
 
+          {!expanded && <>
           <ModelEffortControls
             modelName={modelName}
             effortName={effortName}
@@ -229,8 +233,10 @@ export function LaunchpadView({
               {fitWidth(state.cwdResolution.reason, Math.max(24, columns - 10))}
             </Text>
           </Box>
+          </>}
         </Box>
 
+        {!expanded && <>
         <Box
           flexDirection="row"
           justifyContent="center"
@@ -274,8 +280,10 @@ export function LaunchpadView({
             )}
           </Text>
         </Box>}
+        </>}
       </Box>
 
+      {!expanded && <>
       <Box flexGrow={1} />
 
       <Box
@@ -302,6 +310,7 @@ export function LaunchpadView({
           </Box>
         </Box>
       </Box>
+      </>}
     </Box>
   );
 }
