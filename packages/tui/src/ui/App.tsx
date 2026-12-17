@@ -319,7 +319,10 @@ export function App({
         aliases: ['/swarms', '/team'],
         desc: '蜂群面板 · /swarm <任务> 启动或追加任务',
         run: (arg) => {
-          if (arg) return store.actions.runCommand('swarm', arg);
+          if (arg) return store.actions.runCommand('swarm', arg, undefined, draftFiles.files).then(ok => {
+            if (ok) draftFiles.remove(draftFiles.files);
+            return ok;
+          });
           store.actions.setOverlay(null);
           if (!state.activeSwarmId && state.swarms[0]) {
             void store.actions.refreshSwarm(state.swarms[0].id);

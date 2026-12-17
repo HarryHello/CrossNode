@@ -493,6 +493,7 @@ export interface TuiActions {
     name: string,
     arg?: string,
     ceiling?: 'read_only' | 'workspace_full',
+    files?: File[],
   ): Promise<boolean>;
   loadControls(id: string, profile: string): Promise<void>;
   readSidecar(id: string): Promise<{ done: boolean; text: string }>;

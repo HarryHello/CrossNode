@@ -71,6 +71,7 @@ export async function executeSessionCommand(
   caps: Controls | undefined,
   profiles: RpcData<'agent_profiles.list'>,
   ceiling?: Ceiling,
+  upload?: (projectId: string) => Promise<{ attachments?: { artifact_id: string }[] }>,
 ): Promise<CommandReport | undefined> {
   if (!['model', 'effort', 'swarm'].includes(name)) {
     const entry = sessionCommands(caps).find((item) => item.name === name);
@@ -179,7 +180,12 @@ export async function executeSessionCommand(
     const { slots, mentioned } = extractSwarmSlots(arg, profiles);
     const common = { authorized_slots: slots, idempotency_key: randomUUID() };
     if (running) {
-      await client.call('swarm.send', { ...common, swarm_id: running.id, text: arg });
+      await client.call('swarm.send', {
+        ...common,
+        ...(await upload?.(c.project_id)),
+        swarm_id: running.id,
+        text: arg,
+      });
       return;
     }
     const auth = c.settings.authorization;
@@ -196,6 +202,7 @@ export async function executeSessionCommand(
       };
     await client.call('swarm.start', {
       ...common,
+      ...(await upload?.(c.project_id)),
       host_conversation_id: conversation_id,
       project_id: c.project_id,
       prompt: arg,

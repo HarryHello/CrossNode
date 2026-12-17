@@ -1411,7 +1411,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
           .join('\n\n'),
       };
     },
-    async runCommand(name, arg = '', ceiling) {
+    async runCommand(name, arg = '', ceiling, files) {
       const id = state.activeConversationId;
       if (!id || state.view !== 'chat') {
         actions.showToast('请先打开会话', 'warn');
@@ -1431,6 +1431,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
           state.controls,
           profiles,
           ceiling,
+          files?.length ? projectId => upload(projectId, files) : undefined,
         );
         if (state.activeConversationId !== id) return true;
         if (result) {

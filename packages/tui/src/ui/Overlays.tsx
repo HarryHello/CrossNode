@@ -1,3 +1,4 @@
+import {AttachmentDraft} from './AttachmentDraft.ts';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Ansi, Box, ScrollBox, Text, stringWidth, useInput } from '../ui-engine.js';
 import type { ScrollBoxHandle } from '../ui-engine.js';
@@ -597,6 +598,7 @@ export function Overlays({
   );
 
 
+  const draftFiles = React.useContext(AttachmentDraft);
   const report = state.commandReport;
   const reportRef = React.useRef<ScrollBoxHandle>(null);
   const [answer, setAnswer] = useState('');
@@ -633,9 +635,12 @@ export function Overlays({
       else if (report?.swarmTask && (input === '1' || input === '2')) {
         const task = report.swarmTask;
         void actions
-          .runCommand('swarm', task, input === '1' ? 'read_only' : 'workspace_full')
+          .runCommand('swarm', task, input === '1' ? 'read_only' : 'workspace_full', draftFiles.files)
           .then((ok) => {
-            if (ok) clearSwarmDraft(task);
+            if (ok) {
+              draftFiles.remove(draftFiles.files);
+              clearSwarmDraft(task);
+            }
           });
       }
     },

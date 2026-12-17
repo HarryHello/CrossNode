@@ -57,9 +57,22 @@ function fixture(provider: 'claude' | 'codex' | 'dsh' | 'antigravity' = 'claude'
       }
     },
   };
+  const uploads: string[] = [];
   const run = (name: string, arg = '', permission?: 'read_only' | 'workspace_full') =>
-    executeSessionCommand(client as never, 'c', name, arg, caps, [profile] as never, permission);
-  return { run, calls, chat, swarms, caps, last: () => calls.at(-1)! };
+    executeSessionCommand(
+      client as never,
+      'c',
+      name,
+      arg,
+      caps,
+      [profile] as never,
+      permission,
+      async (project) => {
+        uploads.push(project);
+        return { attachments: [{ artifact_id: 'img' }] };
+      },
+    );
+  return { run, calls, chat, swarms, caps, uploads, last: () => calls.at(-1)! };
 }
 
 test('desktop session commands have a TUI entry and provider commands follow capabilities', async () => {
@@ -113,13 +126,16 @@ test('swarm requires a ceiling before start, passes mentions and routes follow-u
   f.swarms.push({ host_conversation_id: 'other', status: 'active' });
   assert.ok((await f.run('swarm', '@Tester task'))?.swarmTask);
   assert.equal(f.last().method, 'swarm.list');
+  assert.equal(f.uploads.length, 0);
   await f.run('swarm', '@Tester task', 'read_only');
   assert.equal(f.last().method, 'swarm.start');
+  assert.deepEqual(f.last().p.attachments, [{ artifact_id: 'img' }]);
   assert.equal(f.last().p.permission_ceiling, 'read_only');
   assert.equal((f.last().p.authorized_slots as unknown[]).length, 1);
   f.swarms.push({ id: 's', host_conversation_id: 'c', status: 'active' });
   await f.run('swarm', 'more');
   assert.equal(f.last().method, 'swarm.send');
+  assert.deepEqual(f.last().p.attachments, [{ artifact_id: 'img' }]);
   assert.equal(f.last().p.text, 'more');
 });
 test('context, diff, rename and side question call dedicated APIs', async () => {
