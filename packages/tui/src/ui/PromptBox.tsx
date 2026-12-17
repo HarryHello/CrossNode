@@ -1,3 +1,5 @@
+import { clipboard, preview } from '../core/clipboard.ts';
+import { AttachmentDraft } from './AttachmentDraft.ts';
 import chalk from 'chalk';
 import React, { useMemo, useState } from 'react';
 import {
@@ -29,6 +31,7 @@ export interface PromptBoxProps {
   history?: string[];
   listFiles?: (path: string) => Promise<string[]>;
   canQueue?: boolean;
+  allowFiles?: boolean;
   onSubmit: (trimmedText: string, mode?: 'auto' | 'queue') => void;
   onCommandError?: (message: string) => void;
   commands: ReadonlyArray<SlashCommandItem>;
@@ -195,6 +198,7 @@ export function PromptBox({
   history,
   listFiles,
   canQueue,
+  allowFiles,
   onCommandError,
   commands,
   popupPosition,
@@ -212,6 +216,9 @@ export function PromptBox({
   onShiftTab,
   onExtraKey,
 }: PromptBoxProps): React.JSX.Element {
+  const attachments = React.useContext(AttachmentDraft);
+  const files = allowFiles ? attachments.files : [];
+  const fileRows = files.length && maxRows >= 4 ? 1 : 0;
   const [cursor, setCursor] = useState(() => value.length);
   const [cmdIdx, setCmdIdx] = useState(0);
   const [pickedFor, setPickedFor] = useState<string | null>(null);
@@ -263,6 +270,13 @@ export function PromptBox({
     else onChange(next);
     move(from + insert.length, false);
   };
+  const pasteAtCursor = React.useRef<typeof edit | null>(null);
+  React.useLayoutEffect(() => {
+    pasteAtCursor.current = isActive ? edit : null;
+    return () => {
+      pasteAtCursor.current = null;
+    };
+  });
   const recall = (text: string, pos = text.length) => {
     undo.current = [];
     localValue.current = text;
@@ -344,7 +358,7 @@ export function PromptBox({
   const innerWidth = Math.max(1, width - 4);
   const promptLayout = useMemo(() => {
     const options = INPUT_WRAP_OPTIONS;
-    const limit = Math.max(1, Math.min(5, maxRows - 2));
+    const limit = Math.max(1, Math.min(5, maxRows - 2 - fileRows));
     if (!value) {
       const placeholderText = fitWidth(placeholder, Math.max(1, innerWidth - 3));
       return {
@@ -367,7 +381,7 @@ export function PromptBox({
       caretLine: caret.line - start,
       caretColumn: caret.column,
     };
-  }, [value, safeCursor, isActive, placeholder, innerWidth, maxRows, anchor]);
+  }, [value, safeCursor, isActive, placeholder, innerWidth, maxRows, anchor, fileRows]);
   const display = search
     ? [
         fitWidth(
@@ -381,7 +395,7 @@ export function PromptBox({
     1 + promptLayout.caretLine,
     2 + promptLayout.caretColumn,
   );
-  const popupRows = Math.min(9, maxRows - 4 - display.length);
+  const popupRows = Math.min(9, maxRows - 4 - display.length - fileRows);
   const showPopup = !search && matchedCommands.length > 0 && popupRows > 0;
   const safeCmdIdx = clampIndex(cmdIdx, matchedCommands.length);
 
@@ -442,6 +456,22 @@ export function PromptBox({
         return;
       }
 
+      if ((key.ctrl || key.meta) && input === 'v') {
+        void clipboard()
+          .then((data) => {
+            if (!pasteAtCursor.current) return;
+            if (typeof data === 'string') {
+              if (data && !onPaste?.(data)) pasteAtCursor.current(data.replace(/\r\n?/g, '\n'));
+            } else if (allowFiles) attachments.add(data);
+            else onCommandError?.('当前输入仅支持文本');
+          })
+          .catch((error) => onCommandError?.(String(error)));
+        return;
+      }
+      if (key.backspace && !value && files.length) {
+        attachments.remove(files.slice(-1));
+        return;
+      }
       // 2. Ctrl+C clears non-empty draft before propagating to App exit handler.
       if (key.ctrl && input === 'c') {
         if (value.length > 0) {
@@ -550,13 +580,18 @@ export function PromptBox({
       }
 
       if (key.tab) {
-        if (canQueue && token === undefined && !value.startsWith('/') && value.trim())
+        if (
+          canQueue &&
+          token === undefined &&
+          !value.startsWith('/') &&
+          (value.trim() || files.length)
+        )
           onSubmit(value.trim(), 'queue');
         return;
       }
       if (key.return) {
         const trimmed = value.trim();
-        if (!trimmed) return;
+        if (!trimmed && !files.length) return;
         if (trimmed.startsWith('/')) {
           const spaceIdx = trimmed.search(/\s/);
           const cmdToken = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
@@ -667,6 +702,28 @@ export function PromptBox({
   return (
     <Box flexDirection="column" flexShrink={0} width={width}>
       {popupPosition === 'above' ? popupNode : null}
+      {fileRows ? (
+        <Box
+          height={1}
+          paddingX={1}
+          onClick={() => {
+            const file = files.at(-1);
+            if (file) void preview(file).catch((error) => onCommandError?.(String(error)));
+          }}
+        >
+          <Text color={THEME.cyan} wrap="truncate-end">
+            {fitWidth(
+              '附件 ' +
+                files.length +
+                ' · ' +
+                files
+                  .map((file, i) => i + 1 + ' ' + file.name.replace(/[\x00-\x1f]/g, ' '))
+                  .join(' · '),
+              innerWidth,
+            )}
+          </Text>
+        </Box>
+      ) : null}
       <Box
         ref={inputCursorRef}
         borderStyle="round"

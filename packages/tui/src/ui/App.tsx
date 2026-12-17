@@ -1,3 +1,5 @@
+import { AttachmentDraft } from './AttachmentDraft.ts';
+import { localFile, preview } from '../core/clipboard.ts';
 import {sessionCommands} from '../core/session-commands.ts';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
@@ -51,6 +53,17 @@ export function App({
   const lastCtrlCRef = useRef(0);
 
   const draftKey = state.activeConversationId ?? '__default__';
+  const [attachments, setAttachments] = useState<Record<string, File[]>>({});
+  const fileKey = state.view === 'launchpad' ? '__home__' : draftKey;
+  const draftFiles = useMemo(() => ({
+    files: attachments[fileKey] ?? [],
+    add: (files: File[]) => setAttachments(prev => ({
+      ...prev, [fileKey]: [...(prev[fileKey] ?? []), ...files],
+    })),
+    remove: (files: File[]) => setAttachments(prev => ({
+      ...prev, [fileKey]: (prev[fileKey] ?? []).filter(file => !files.includes(file)),
+    })),
+  }), [attachments, fileKey]);
   const activeChatDraft = draftsByConversation[draftKey] ?? '';
   const activeEditingInterjectionId = editingInterjectionByConv[draftKey] ?? null;
   const setActiveEditingInterjectionId = useCallback(
@@ -162,10 +175,11 @@ export function App({
     const sent = stagedPrompt;
     setStagedPrompt(null);
     setReturnToNewSessionAfterAgents(false);
-    if (sent) {
+    if (sent !== null) {
+      draftFiles.remove(draftFiles.files);
       setHomeDraft(prev => (prev.trim() === sent.trim() ? '' : prev));
     }
-  }, [stagedPrompt]);
+  }, [stagedPrompt, draftFiles]);
 
   const handleOpenAgentsFromNewSession = useCallback(() => {
     setReturnToNewSessionAfterAgents(true);
@@ -196,6 +210,34 @@ export function App({
 
   const commands = useMemo<ReadonlyArray<SlashCommandItem>>(
     () => [
+      {
+        cmd: '/attach', desc: '添加本机文件 <路径>', required: true,
+        run: async path => {
+          draftFiles.add([await localFile(path!)]);
+          return true;
+        },
+      },
+      {
+        cmd: '/detach', desc: '移除附件 [编号，默认最后一个，all 全部]',
+        run: async index => {
+          if (index === 'all') draftFiles.remove(draftFiles.files);
+          else {
+            const file = draftFiles.files[Number(index ?? draftFiles.files.length) - 1];
+            if (!file) throw Error('没有这个附件');
+            draftFiles.remove([file]);
+          }
+          return true;
+        },
+      },
+      {
+        cmd: '/preview', desc: '预览图片 [附件编号，默认最后一个]',
+        run: async index => {
+          const file = draftFiles.files[Number(index ?? draftFiles.files.length) - 1];
+          if (!file) throw Error('没有这个附件');
+          await preview(file);
+          return true;
+        },
+      },
       {
         cmd: '/new',
         aliases: ['/chat', '/clear'],
@@ -343,6 +385,7 @@ export function App({
       },
     ],
     [
+      draftFiles,
       state.controls,
       state.view,
       handleRequestNewSession,
@@ -424,6 +467,7 @@ export function App({
   const overlayActive = state.overlay !== null;
 
   return (
+    <AttachmentDraft.Provider value={draftFiles}>
     <AlternateScreen mouseTracking={true}>
       <Box flexDirection="column" height={rows} width={columns}>
         {overlayActive ? (
@@ -507,5 +551,6 @@ export function App({
         ) : null}
       </Box>
     </AlternateScreen>
+    </AttachmentDraft.Provider>
   );
 }

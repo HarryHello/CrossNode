@@ -19,6 +19,7 @@ import type {
 import { BrandArt } from './BrandArt.js';
 import { ContextBar } from './ContextBar.js';
 import { ModelEffortControls } from './ModelEffortControls.js';
+import { AttachmentDraft } from './AttachmentDraft.ts';
 import { PromptBox, type SlashCommandItem } from './PromptBox.js';
 import { useInputCursor } from './input-cursor.ts';
 import { renderDiffAnsi, renderMarkdownAnsi } from './markdown.js';
@@ -393,6 +394,7 @@ export function ChatView({
   };
 
   const reportInputError = React.useCallback((message: string) => actions.showToast(message, 'warn'), [actions]);
+  const attachments = React.useContext(AttachmentDraft);
   const inputHistory = useMemo(() => [...new Set(state.messages
     .filter(m => m.role === 'user' && m.text.trim())
     .map(m => m.text).reverse())], [state.messages]);
@@ -423,9 +425,10 @@ export function ChatView({
 
     const submittedText = draft;
     submittingRef.current = true;
-    const promise = isRunning ? actions.interject(trimmed, mode) : actions.sendMessage(trimmed);
+    const promise = isRunning ? actions.interject(trimmed, mode, attachments.files) : actions.sendMessage(trimmed, attachments.files);
     void promise
       .then(() => {
+        attachments.remove(attachments.files);
         setDraft(prev => (prev === submittedText ? '' : prev));
       })
       .catch(error => actions.showToast(String(error), 'error'))
@@ -878,6 +881,7 @@ export function ChatView({
           key={JSON.stringify([state.activeConversationId, editingInterjectionId])}
           history={activeQuestion || editingInterjectionId ? undefined : inputHistory}
           listFiles={activeQuestion || editingInterjectionId ? undefined : actions.listPromptFiles}
+          allowFiles={!activeQuestion && !editingInterjectionId}
           canQueue={isRunning && !editingInterjectionId && !activeQuestion}
           onSubmit={handleSubmit}
           commands={commands}

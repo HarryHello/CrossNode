@@ -165,7 +165,6 @@ export function LaunchpadView({
   );
 
   const handleSubmitMessage = (trimmed: string) => {
-    if (!trimmed) return;
     // Preserve draft in staging and open Desktop-consistent Main Agent picker
     onRequestNewSession(trimmed);
   };
@@ -199,6 +198,7 @@ export function LaunchpadView({
             value={draft}
             onChange={setDraft}
             onCommandError={message=>actions.showToast(message,'warn')}
+            allowFiles
             onSubmit={handleSubmitMessage}
             commands={commands}
             popupPosition="below"

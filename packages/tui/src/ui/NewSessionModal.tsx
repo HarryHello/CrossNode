@@ -1,3 +1,4 @@
+import { AttachmentDraft } from './AttachmentDraft.ts';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from '../ui-engine.js';
 import type { TuiActions, TuiProject, TuiState } from '../core/types.js';
@@ -198,6 +199,7 @@ export function NewSessionModal({
     if (next) setSelectedEffort(next);
   };
 
+  const {files} = React.useContext(AttachmentDraft);
   const confirmCreate = () => {
     if (submittingRef.current || !activeProfile) return;
     const target = chosenProject ?? projectChoices[0];
@@ -212,11 +214,12 @@ export function NewSessionModal({
         model: effectiveModel || undefined,
         reasoningEffort: effectiveEffort || undefined,
         initialText: stagedPrompt ?? undefined,
+        files: stagedPrompt !== null ? files : undefined,
       })
       .then(() => {
         onSubmitted();
       })
-      .catch(() => {})
+      .catch(error => actions.showToast(String(error), 'error'))
       .finally(() => {
         submittingRef.current = false;
         setSubmitting(false);
@@ -316,7 +319,7 @@ export function NewSessionModal({
   const headerTitle =
     step === 'project'
       ? '新建会话 · 步骤 1/2 确认目标项目'
-      : stagedPrompt
+      : stagedPrompt !== null
         ? '新建会话 · 选择主 Agent 后发送'
         : '新建会话 · 选择主 Agent';
   const modalHeader = fitHeaderPair(headerTitle, 'Esc 取消', innerWidth);
@@ -363,10 +366,10 @@ export function NewSessionModal({
           </Text>
         </Box>
 
-        {stagedPrompt ? (
+        {stagedPrompt !== null ? (
           <Box marginTop={0} paddingX={0}>
             <Text color={THEME.amber}>暂存草稿: </Text>
-            <Text>{fitWidth(stagedPrompt, innerWidth - 12)}</Text>
+            <Text>{fitWidth([files.length ? files.length + ' 个附件' : '', stagedPrompt].join(' ').trim(), innerWidth - 12)}</Text>
           </Box>
         ) : null}
 
@@ -480,7 +483,7 @@ export function NewSessionModal({
                   ? '正在创建会话...'
                   : isRegisterRow
                     ? 'Enter 进入成员管理 (/agents) · Esc 取消'
-                    : stagedPrompt
+                    : stagedPrompt !== null
                       ? 'Enter 创建会话并发送草稿 · ←→ 模型 · e 力度 · p 项目 · Esc 取消'
                       : 'Enter 创建空白会话 · ←→ 模型 · e 力度 · p 项目 · Esc 取消'}
               </Text>
