@@ -10,6 +10,7 @@ export interface LaunchpadViewProps {
   state: TuiState;
   actions: TuiActions;
   commands: ReadonlyArray<SlashCommandItem>;
+  vim?:boolean;
   draft: string;
   setDraft: (next: string | ((prev: string) => string)) => void;
   columns: number;
@@ -31,6 +32,7 @@ export function LaunchpadView({
   state,
   actions,
   commands,
+  vim,
   draft,
   setDraft,
   columns,
@@ -196,6 +198,7 @@ export function LaunchpadView({
 
         <Box flexDirection="column" alignItems="center">
           <PromptBox
+            vim={vim}
             value={draft}
             onChange={setDraft}
             onCommandError={message=>actions.showToast(message,'warn')}

@@ -39,6 +39,7 @@ export interface ChatViewProps {
   state: TuiState;
   actions: TuiActions;
   commands: ReadonlyArray<SlashCommandItem>;
+  vim?:boolean;
   draft: string;
   setDraft: (next: string | ((prev: string) => string)) => void;
   editingInterjectionId: string | null;
@@ -54,6 +55,7 @@ export function ChatView({
   state,
   actions,
   commands,
+  vim,
   draft,
   setDraft,
   editingInterjectionId,
@@ -878,6 +880,7 @@ export function ChatView({
       {/* Bottom full-width rounded PromptBox + 1-line dst footer */}
       <Box flexDirection="column" flexShrink={0} paddingX={1}>
         <PromptBox
+            vim={vim}
           value={draft}
           onChange={setDraft}
           onCommandError={reportInputError}

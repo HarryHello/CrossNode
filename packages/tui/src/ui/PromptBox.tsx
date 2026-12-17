@@ -1,5 +1,6 @@
 import { clipboard, preview } from '../core/clipboard.ts';
 import { AttachmentDraft } from './AttachmentDraft.ts';
+import { normalKey, type VimMode } from './vim.ts';
 import instances from '../ink/instances.js';
 import { setClipboard } from '../ink/termio/osc.js';
 import { externalEdit } from '../core/editor.ts';
@@ -34,6 +35,7 @@ export interface PromptBoxProps {
   history?: string[];
   listFiles?: (path: string) => Promise<string[]>;
   canQueue?: boolean;
+  vim?: boolean;
   allowFiles?: boolean;
   expanded?: boolean;
   onExpand?: (expanded: boolean) => void;
@@ -226,6 +228,7 @@ export function PromptBox({
   history,
   listFiles,
   canQueue,
+  vim,
   allowFiles,
   expanded = false,
   onExpand,
@@ -246,11 +249,13 @@ export function PromptBox({
   onShiftTab,
   onExtraKey,
 }: PromptBoxProps): React.JSX.Element {
+  const [mode, setMode] = useState<VimMode>('insert');
+  React.useEffect(() => setMode('insert'), [vim]);
   const [folded, setFolded] = useState<string | null>(null);
   const collapsed = folded === value && !expanded;
   const attachments = React.useContext(AttachmentDraft);
   const files = allowFiles ? attachments.files : [];
-  const fileRows = files.length && maxRows >= 4 ? 1 : 0;
+  const fileRows = (files.length || vim) && maxRows >= 4 ? 1 : 0;
   const [cursor, setCursor] = useState(() => value.length);
   const [cmdIdx, setCmdIdx] = useState(0);
   const [pickedFor, setPickedFor] = useState<string | null>(null);
@@ -301,6 +306,14 @@ export function PromptBox({
     if (from === value.length && to === from) onChange((prev) => prev + insert);
     else onChange(next);
     move(from + insert.length, false);
+  };
+  const undoEdit = () => {
+    const last = undo.current.pop();
+    if (last) {
+      localValue.current = last.text;
+      onChange(last.text);
+      move(last.cursor, false);
+    }
   };
   const insertPaste = (text: string) => {
     const normalized = text.replace(/\r\n?/g, '\n');
@@ -611,16 +624,21 @@ export function PromptBox({
         return;
       }
       if (key.ctrl && input === 'z') {
-        const last = undo.current.pop();
-        if (last) {
-          localValue.current = last.text;
-          onChange(last.text);
-          move(last.cursor, false);
-        }
+        undoEdit();
         return;
       }
       if (key.escape && anchor !== null) {
         setAnchor(null);
+        return;
+      }
+      if (vim && key.escape) {
+        setMode('normal');
+        return;
+      }
+      if (vim && mode !== 'insert' && input && !isModifiedKey(key) && !key.return && !key.tab) {
+        setMode(
+          normalKey(input, mode, value, safeCursor, (pos) => move(pos, false), edit, undoEdit),
+        );
         return;
       }
       if (key.meta && key.upArrow && onUpAtTopEmpty && !value) {
@@ -826,17 +844,24 @@ export function PromptBox({
             if (file) void preview(file).catch((error) => onCommandError?.(String(error)));
           }}
         >
-          <Text color={THEME.cyan} wrap="truncate-end">
-            {fitWidth(
-              '附件 ' +
-                files.length +
-                ' · ' +
-                files
-                  .map((file, i) => i + 1 + ' ' + file.name.replace(/[\x00-\x1f]/g, ' '))
-                  .join(' · '),
-              innerWidth,
-            )}
-          </Text>
+          {vim && (
+            <Text bold color={THEME.accent}>
+              {mode.toUpperCase() + ' '}
+            </Text>
+          )}
+          {!!files.length && (
+            <Text color={THEME.cyan} wrap="truncate-end">
+              {fitWidth(
+                '附件 ' +
+                  files.length +
+                  ' · ' +
+                  files
+                    .map((file, i) => i + 1 + ' ' + file.name.replace(/[\x00-\x1f]/g, ' '))
+                    .join(' · '),
+                innerWidth,
+              )}
+            </Text>
+          )}
         </Box>
       ) : null}
       <Box

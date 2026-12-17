@@ -344,14 +344,14 @@ const bundle = await build({
             columns={columns} rows={rows} isActive setDraft={()=>{}} onRequestNewSession={()=>{}}/>
         </Box>, columns);
       }
-      export async function editKeys(initial,keys){
+      export async function editKeys(initial,keys,vim=false){
         const stage=createStage();
         let draft=initial,expanded=false;
         const sent=[];
         const files=async()=>['src/','file.ts'];
         const paint=()=>stage.paint(<StdinContext.Provider value={stdinValue}>
           <PromptBox value={draft} isActive commands={[]} popupPosition="above" width={60} maxRows={10}
-            expanded={expanded} onExpand={next=>expanded=next}
+            vim={vim} expanded={expanded} onExpand={next=>expanded=next}
             history={['new','older']} canQueue listFiles={files}
             onChange={next=>{draft=typeof next==='function'?next(draft):next}}
             onSubmit={(text,mode)=>sent.push([text,mode])}/>
@@ -445,7 +445,7 @@ const {
   editKeys, submitSlash, nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows,
   promptCursorReport, overlayCursorReport, clickPromptControls, chatWithKeys, styledChat,
 } = mod.exports as {
-  editKeys(initial:string,keys:string[]):Promise<{draft:string;sent:string[][]}>;
+  editKeys(initial:string,keys:string[],vim?:boolean):Promise<{draft:string;sent:string[][]}>;
   submitSlash(value:string,success?:boolean):Promise<{draft:string;events:string[][]}>;
   nested(width: string, direction: string): Frame;
   render(columns: number, view: string, overlay: string | null, rows?: number, extra?: object): Frame;
@@ -981,6 +981,11 @@ test('mouse selects and replaces text across wide and wrapped cells', async()=>{
   assert.equal((await editKeys('中文abc',['mouse:4,1,8','x'])).draft,'xabc');
   assert.equal((await editKeys('one two',['mouse:9,1','mouse:9,1','x'])).draft,'one x');
   assert.equal((await editKeys('a'.repeat(54)+'bc',['mouse:3,2','x'])).draft,'a'.repeat(54)+'bxc');
+});
+
+test('Vim normal mode moves, deletes, undoes and returns to insert', async()=>{
+  assert.equal((await editKeys('one two',['escape','0','d','w'],true)).draft,'two');
+  assert.equal((await editKeys('one two',['escape','d','d','u','0','i','x'],true)).draft,'xone two');
 });
 
 test('Tab completes files before queuing plain text', async () => {

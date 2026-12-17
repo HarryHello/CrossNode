@@ -35,6 +35,7 @@ export function App({
   const [modelPickerTargetMember, setModelPickerTargetMember] = useState<string | null>(null);
   const [stagedPrompt, setStagedPrompt] = useState<string | null>(initialStagedPrompt ?? null);
   const [returnToNewSessionAfterAgents, setReturnToNewSessionAfterAgents] = useState(false);
+  const [vim,setVim]=useState(false);
   const [homeDraft, setHomeDraft] = useState(initialStagedPrompt ?? '');
   const appliedInitialOverlayRef = useRef(false);
 
@@ -211,6 +212,10 @@ export function App({
   const commands = useMemo<ReadonlyArray<SlashCommandItem>>(
     () => [
       {
+        cmd: '/vim', desc: vim?'关闭 Vim 编辑模式':'开启 Vim 编辑模式', noArgs:true,
+        run: ()=>setVim(prev=>!prev),
+      },
+      {
         cmd: '/attach', desc: '添加本机文件 <路径>', required: true,
         run: async path => {
           draftFiles.add([await localFile(path!)]);
@@ -385,6 +390,7 @@ export function App({
       },
     ],
     [
+      vim,
       draftFiles,
       state.controls,
       state.view,
@@ -501,6 +507,7 @@ export function App({
             state={state}
             actions={store.actions}
             commands={commands}
+            vim={vim}
             draft={homeDraft}
             setDraft={setHomeDraft}
             columns={columns}
@@ -514,6 +521,7 @@ export function App({
             state={state}
             actions={store.actions}
             commands={commands}
+            vim={vim}
             draft={activeChatDraft}
             setDraft={setActiveChatDraft}
             editingInterjectionId={activeEditingInterjectionId}
