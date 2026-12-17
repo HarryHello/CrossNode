@@ -869,7 +869,7 @@ export function ChatView({
             </Box>
             {state.interjections.slice(-2).map((item, idx) => (
               <Text key={item.id} dim={true}>
-                {fitWidth(`  #${idx + 1} [${item.mode === 'queue' ? '下一轮 · ' : ''}${item.status}] ${item.text}`, contentWidth)}
+                {fitWidth(`  #${idx + 1} [${item.mode === 'queue' ? '下一轮 · ' : ''}${item.status}] ${item.attachmentNames?.length ? '📎 ' + item.attachmentNames.join(', ') + ' ' : ''}${item.text}`, contentWidth)}
               </Text>
             ))}
           </Box>

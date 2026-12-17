@@ -211,6 +211,7 @@ export interface TuiTurnMessage {
 }
 
 export interface TuiInterjection {
+  attachmentNames?: string[];
   id: string;
   text: string;
   mode: 'auto' | 'queue' | 'steer';

@@ -485,6 +485,31 @@ test('home submit restores a cwd project, opens it and sends exactly once with t
   assert.equal(store.getState().isSending, false);
 });
 
+test('attachment-only creation reuses completed uploads after a partial failure', async (t) => {
+  const {client,calls}=fixture();
+  const store=createTuiStore({client,cwd:'/solo'});
+  t.after(()=>store.dispose());
+  await store.start();
+  const uploads:string[]=[];
+  client.uploadAttachment=async(project,file)=>{
+    uploads.push(project+'/'+file.name);
+    if(uploads.length===2)throw Error('offline');
+    return {id:project+'-'+file.name};
+  };
+  const files=[new File(['a'],'a'),new File(['b'],'b')];
+  const opts={projectId:'solo',profileId:'profile',files};
+  await assert.rejects(store.actions.createConversation(opts), /offline/);
+  assert.equal(calls.some(c=>c.method==='conversations.create'),false);
+  await store.actions.createConversation(opts);
+  const sends=calls.filter(c=>c.method==='conversations.send');
+  assert.equal(sends.length,1);
+  assert.deepEqual(sends[0].params.attachments,[{artifact_id:'solo-a'},{artifact_id:'solo-b'}]);
+  assert.deepEqual(uploads,['solo/a','solo/b','solo/b']);
+  await store.actions.selectConversation('two');
+  await store.actions.interject('follow up','queue',files);
+  assert.deepEqual(uploads.slice(-2),['parent/a','parent/b']);
+});
+
 test('profile defaults and effort cycling stay local on home and persist in chat', async (t) => {
   const { client, calls } = fixture();
   const store = createTuiStore({ client, cwd: '/solo' });

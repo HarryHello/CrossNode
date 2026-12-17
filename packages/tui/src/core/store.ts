@@ -873,6 +873,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
         .map((q) => ({
           id: q.id,
           text: q.text,
+          attachmentNames: q.attachments?.map(a => a.name ?? a.artifact_id),
           status: q.status,
           createdAt: q.created_at,
           position: q.sequence,
