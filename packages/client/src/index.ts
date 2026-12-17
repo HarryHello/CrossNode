@@ -358,6 +358,19 @@ export class CrossnodeClient {
     }
     return parseRpcEnvelope<T>(value, requestId, response.status);
   }
+  async uploadAttachment(projectId: string, file: File, requestId: string) {
+    const mime = file.type || 'application/octet-stream';
+    const query = new URLSearchParams({
+      project_id: projectId, name: file.name, mime_type: mime, request_id: requestId,
+    });
+    const response = await fetch(this.base + '/attachments/upload?' + query, {
+      method: 'POST', redirect: 'error', credentials: 'same-origin',
+      headers: { ...this.headers, 'Content-Type': mime, 'X-Crossnode-Request-Id': requestId },
+      body: file,
+    });
+    if (!response.ok) return responseError(response, requestId);
+    return parseRpcEnvelope<{ id: string }>(await response.json(), requestId, response.status);
+  }
   async getTerminalPathStatus(signal?: AbortSignal): Promise<TerminalPathStatus> {
     const response = await fetch(this.base + '/terminal/path', {
       credentials: 'same-origin', redirect: 'error', headers: this.headers, signal,

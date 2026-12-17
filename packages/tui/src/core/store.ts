@@ -32,7 +32,7 @@ import type {
 
 type Client = Pick<
   CrossnodeClient,
-  'call' | 'managementEvents' | 'events' | 'sessionEvents' | 'close'
+  'uploadAttachment' | 'call' | 'managementEvents' | 'events' | 'sessionEvents' | 'close'
 >;
 type Snapshot = RpcData<'swarm.snapshot'>;
 type Project = RpcData<'projects.list'>[number];
@@ -136,7 +136,10 @@ function messages(
       });
       continue;
     }
-    if (turn.text) rows.push({ ...base, id: turn.id + ':user', role: 'user', text: turn.text });
+    if (turn.text || turn.attachments?.length) rows.push({
+      ...base, id: turn.id + ':user', role: 'user', text: turn.text,
+      attachmentNames: turn.attachments?.map(a => a.name ?? a.artifact_id),
+    });
     const toolCalls = calls.get(turn.id);
     const streaming = turn.session_id === active;
     const text =
@@ -1009,8 +1012,24 @@ export function createTuiStore(options: Options = {}): TuiStore {
       idempotency_key: randomUUID(),
     };
   }
-  async function sendTurn(text: string) {
-    const params = turn(text);
+  const uploaded = new WeakMap<File, Map<string, string>>();
+  async function upload(projectId: string, files: File[] = []) {
+    const attachments = [];
+    for (const file of files) {
+      const ids = uploaded.get(file) ?? new Map<string, string>();
+      uploaded.set(file, ids);
+      let id = ids.get(projectId);
+      if (!id) {
+        const result = await client.uploadAttachment(projectId, file, randomUUID());
+        id = result.id;
+        ids.set(projectId, id);
+      }
+      attachments.push({ artifact_id: id });
+    }
+    return attachments.length ? { attachments } : {};
+  }
+  async function sendTurn(text: string, files?: File[]) {
+    const params = { ...turn(text), ...await upload(project(), files) };
     const result = await client.call('conversations.send', params);
     if (state.activeConversationId === params.conversation_id) {
       const chat = conversation(result.conversation);
@@ -1148,7 +1167,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
     async createConversation(opts?: TuiCreateConversationOptions) {
       await startup;
       if (lifetime.signal.aborted) return;
-      patch({ isSending: Boolean(opts?.initialText?.trim()) });
+      patch({ isSending: Boolean(opts?.initialText?.trim() || opts?.files?.length) });
       try {
         let targetProjectId = opts?.projectId;
         if (!targetProjectId) {
@@ -1167,6 +1186,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
         if (!targetObj?.open) {
           await client.call('projects.open', { project_id: targetProjectId });
         }
+        await upload(targetProjectId, opts?.files);
         const created = await createChat(opts?.profileId, {
           projectId: targetProjectId,
           model: opts?.model,
@@ -1198,8 +1218,8 @@ export function createTuiStore(options: Options = {}): TuiStore {
           pendingApprovals: [],
         });
         syncStreams();
-        if (opts?.initialText?.trim()) {
-          await sendTurn(opts.initialText.trim());
+        if (opts?.initialText?.trim() || opts?.files?.length) {
+          await sendTurn(opts.initialText?.trim() ?? '', opts.files);
         } else {
           await refresh();
           await loadChat(chat.id);
@@ -1428,10 +1448,10 @@ export function createTuiStore(options: Options = {}): TuiStore {
         patch({ isSending: false });
       }
     },
-    async sendMessage(text) {
+    async sendMessage(text, files) {
       patch({ isSending: true });
       try {
-        await sendTurn(text);
+        await sendTurn(text, files);
       } finally {
         patch({ isSending: false });
       }
@@ -1444,9 +1464,11 @@ export function createTuiStore(options: Options = {}): TuiStore {
       const { entries } = await client.call('files.list', { project_id: project(), path });
       return entries.map(entry => entry.path + (entry.kind === 'directory' ? '/' : ''));
     },
-    async interject(text, mode = 'auto') {
-      await client.call('conversations.interject', { ...turn(text), mode });
-      await refresh();
+    async interject(text, mode = 'auto', files) {
+      await client.call('conversations.interject', {
+        ...turn(text), mode, ...await upload(project(), files),
+      });
+      await refresh().catch(report);
     },
     async interjectionAction(id, action, text) {
       const params = { id, conversation_id: active().id };

@@ -116,6 +116,7 @@ export interface TuiCreateConversationOptions {
   reasoningEffort?: string;
   title?: string;
   initialText?: string;
+  files?: File[];
 }
 
 export interface TuiRegisterAgentInput {
@@ -197,6 +198,7 @@ export interface TuiTurnMessage {
   id: string;
   turnId?: string;
   role: 'user' | 'assistant' | 'system' | 'tool';
+  attachmentNames?: string[];
   text: string;
   createdAt?: string;
   status?: 'streaming' | 'completed' | 'failed' | 'cancelled';
@@ -493,10 +495,10 @@ export interface TuiActions {
   ): Promise<boolean>;
   loadControls(id: string, profile: string): Promise<void>;
   readSidecar(id: string): Promise<{ done: boolean; text: string }>;
-  sendMessage(text: string): Promise<void>;
+  sendMessage(text: string, files?: File[]): Promise<void>;
   cancelActiveTurn(): Promise<void>;
   listPromptFiles(path: string): Promise<string[]>;
-  interject(text: string, mode?: 'auto' | 'queue' | 'steer'): Promise<void>;
+  interject(text: string, mode?: 'auto' | 'queue' | 'steer', files?: File[]): Promise<void>;
   interjectionAction(
     interjectionId: string,
     action: 'pause' | 'resume' | 'cancel' | 'send_now' | 'edit',

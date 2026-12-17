@@ -548,7 +548,7 @@ export function ChatView({
                   ❯
                 </Text>
                 <Box flexGrow={1}>
-                  <Text color={THEME.userText}>{msg.text}</Text>
+                  <Text color={THEME.userText}>{[msg.text, ...(msg.attachmentNames ?? []).map(name => '📎 ' + name)].filter(Boolean).join('\n')}</Text>
                 </Box>
               </Box>
             );

@@ -293,6 +293,9 @@ function fixture() {
     }
   }
   const client = {
+    async uploadAttachment(projectId: string, file: File) {
+      return { id: projectId + '-' + file.name };
+    },
     call: call as CrossnodeClient['call'],
     managementEvents: (_?: number, signal?: AbortSignal) => stream('system', signal),
     events: (id: string, _?: number, signal?: AbortSignal) => stream(id, signal),
@@ -600,6 +603,9 @@ test('launchpad, background attention, inspector, board, member commands and ret
   assert.equal(getState().view, 'chat');
   assert.equal(events.listenerCount('worker-live'), 0);
   await actions.interject('continue', 'queue');
+  await actions.interject('', 'auto', [new File(['abc'], 'data.txt')]);
+  const withFile = calls.filter(c => c.method === 'conversations.interject').at(-1)!;
+  assert.deepEqual(withFile.params.attachments, [{ artifact_id: 'solo-data.txt' }]);
   await actions.interjectionAction('i', 'edit', 'edited');
   assert.equal(
     calls.find((c) => c.method === 'conversations.interject')?.params.expected_revision,
