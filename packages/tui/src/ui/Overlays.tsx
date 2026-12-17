@@ -22,6 +22,8 @@ import {
 import { measureEndCaret, useInputCursor } from './input-cursor.ts';
 
 export interface OverlaysProps {
+  stageCommand: (cmd: string) => void;
+  clearSwarmDraft: (task: string) => void;
   state: TuiState;
   actions: TuiActions;
   commands: ReadonlyArray<SlashCommandItem>;
@@ -44,6 +46,7 @@ interface PaletteEntry {
 }
 
 export function Overlays({
+  stageCommand, clearSwarmDraft,
   state,
   actions,
   commands,
@@ -138,11 +141,15 @@ export function Overlays({
   }, [overlay]);
 
   const paletteEntries = useMemo<PaletteEntry[]>(() => {
-    const entries: PaletteEntry[] = commands.map(c => ({
+    const entries: PaletteEntry[] = commands.map((c) => ({
       id: `cmd:${c.cmd}`,
       label: `${c.cmd}${c.aliases?.length ? ` (${c.aliases.join(', ')})` : ''} — ${c.desc}`,
       detail: '命令',
-      run: () => c.run(),
+      run: () => {
+        if (c.required) return stageCommand(c.cmd);
+        actions.setOverlay(null);
+        void c.run();
+      },
     }));
     for (const p of state.projects) {
       entries.push({
@@ -183,7 +190,7 @@ export function Overlays({
     return entries.filter(
       e => e.label.toLowerCase().includes(q) || e.detail.toLowerCase().includes(q),
     );
-  }, [commands, paletteQuery, state.projects, state.conversations, state.swarms, actions]);
+  }, [commands, stageCommand, paletteQuery, state.projects, state.conversations, state.swarms, actions]);
 
   const visibleConversations = useMemo(
     () => (state.conversations.length > 0 ? state.conversations : state.allConversations),
@@ -589,7 +596,64 @@ export function Overlays({
     { isActive: overlay === 'help' },
   );
 
+
+  const report = state.commandReport;
+  const reportRef = React.useRef<ScrollBoxHandle>(null);
+  const [answer, setAnswer] = useState('');
+  useEffect(() => {
+    setAnswer('');
+    const id = report?.sidecar;
+    if (overlay !== 'command_report' || !id) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const { text, done } = await actions.readSidecar(id);
+        if (disposed) return;
+        setAnswer(text);
+        if (!done) timer = setTimeout(read, 1500);
+      } catch (error) {
+        if (!disposed) setAnswer(String(error));
+      }
+    };
+    void read();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [overlay, report, actions]);
+  useInput(
+    (input, key, event) => {
+      if (event.isPasted || key.isPasted) return;
+      if (key.escape || input === 'q') actions.setOverlay(null);
+      else if (key.upArrow || key.pageUp)
+        reportRef.current?.scrollBy(key.pageUp ? -listHeight : -1);
+      else if (key.downArrow || key.pageDown)
+        reportRef.current?.scrollBy(key.pageDown ? listHeight : 1);
+      else if (report?.swarmTask && (input === '1' || input === '2')) {
+        const task = report.swarmTask;
+        void actions
+          .runCommand('swarm', task, input === '1' ? 'read_only' : 'workspace_full')
+          .then((ok) => {
+            if (ok) clearSwarmDraft(task);
+          });
+      }
+    },
+    { isActive: overlay === 'command_report' },
+  );
   if (!overlay) return null;
+  if (overlay === 'command_report' && report)
+    return (
+      <Box flexDirection="column" height={rows} width={columns} borderStyle="round" paddingX={1}>
+        <Text bold color={THEME.accent}>
+          {report.title}
+        </Text>
+        <ScrollBox ref={reportRef} flexDirection="column" flexBasis={0} flexGrow={1}>
+          <Text>{answer || report.text}</Text>
+        </ScrollBox>
+        <Text dim>↑↓ 滚动 · Esc 关闭</Text>
+      </Box>
+    );
 
   if (overlay === 'new_session') {
     return (
@@ -1183,13 +1247,15 @@ export function Overlays({
                 </Text>
               </Box>
               <Box flexDirection="column">
-                <Text bold={true} color={THEME.cyan}>常用指令（TUI 斜杠指令 / CLI 同名子命令）</Text>
-                <Text>  /new (/chat)                新建会话（先选主 Agent、模型与思考力度）</Text>
+                <Text bold={true} color={THEME.cyan}>常用指令 · 输入 / 查看当前会话支持的全部命令</Text>
+                <Text>  /new (/chat /clear)         新建会话（先选主 Agent、模型与思考力度）</Text>
                 <Text>  /resume (/sessions)         恢复或切换会话（CLI: crossnode sessions|resume）</Text>
                 <Text>  /projects (/project /proj)  管理与注册项目目录（CLI: crossnode projects）</Text>
                 <Text>  /agents (/members)          扫描发现、注册与测试 Agent 成员（CLI: crossnode agents）</Text>
                 <Text>  /model (/effort)            调整当前会话模型与思考力度（Shift+Tab 快切）</Text>
-                <Text>  /swarm (/team) · Ctrl+S     打开 / 退出 Swarm 蜂群面板</Text>
+                <Text>  /swarm [任务]               打开蜂群面板或发送任务（@ 指定成员）</Text>
+                <Text>  /context (/usage) · /diff   查看上下文用量或会话改动</Text>
+                <Text>  /plan · /goal · /compact    规划、持续目标、压缩（按成员能力提供）</Text>
                 <Text>  /nodes (/ssh)               管理本地与 SSH 远程节点（CLI: crossnode nodes）</Text>
                 <Text>  /bg (/ps) · Ctrl+G/O        全局后台任务监管与跳转返回</Text>
                 <Text>  /quota · /memory · /home    额度面板(Ctrl+D) / 记忆搜索(Ctrl+M) / 返回首页</Text>
@@ -1199,6 +1265,8 @@ export function Overlays({
                 <Text>  首页直接输入回车            暂存草稿并弹窗选择主 Agent 后发送（Esc 取消保留原稿）</Text>
                 <Text>  Ctrl+P / Ctrl+T             展开上下文 / 展开工具与 Diff</Text>
                 <Text>  Ctrl+Y / Ctrl+N             批准 / 拒绝待确认工具审批（Esc 关闭任意浮层）</Text>
+                <Text>  ↑↓ 会话输入历史 · Ctrl+R 搜索 · Ctrl+Z 撤销 · Ctrl+W 删词 · @ 路径补全</Text>
+                <Text>  运行中 Enter 自动插话或排队 · Tab 下一轮 · Alt+↑ 编辑末条插话</Text>
                 <Text>  ↑(空框) / Esc×2 / Ctrl+C×2  编辑末条插话 / 取消回复 / 退出（后台任务继续运行）</Text>
               </Box>
             </Box>

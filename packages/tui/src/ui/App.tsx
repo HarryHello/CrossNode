@@ -1,3 +1,4 @@
+import {sessionCommands} from '../core/session-commands.ts';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlternateScreen,
@@ -180,14 +181,37 @@ export function App({
     }
   }, [returnToNewSessionAfterAgents, store.actions]);
 
+  const profileRevision = state.profiles.find((p) => p.id === activeConv?.agentProfileId)?.revision;
+  useEffect(() => {
+    if (state.view === 'chat' && activeConv?.agentProfileId)
+      void store.actions.loadControls(activeConv.id, activeConv.agentProfileId);
+  }, [
+    state.view,
+    activeConv?.id,
+    activeConv?.agentProfileId,
+    activeConv?.model,
+    profileRevision,
+    store.actions,
+  ]);
+
   const commands = useMemo<ReadonlyArray<SlashCommandItem>>(
     () => [
       {
         cmd: '/new',
-        aliases: ['/chat'],
+        aliases: ['/chat', '/clear'],
         desc: '新建对话（选择主 Agent 与模型）',
         run: () => handleRequestNewSession(undefined),
       },
+      ...(state.view === 'chat'
+        ? sessionCommands(state.controls).map((item): SlashCommandItem => ({
+            cmd: '/' + item.name,
+            aliases: item.aliases?.map((alias) => '/' + alias),
+            desc: item.description,
+            required: item.required,
+            noArgs: item.noArgs,
+            run: (arg) => store.actions.runCommand(item.name, arg),
+          }))
+        : []),
       {
         cmd: '/resume',
         aliases: ['/sessions', '/ls'],
@@ -232,15 +256,23 @@ export function App({
       },
       {
         cmd: '/model',
-        aliases: ['/models', '/effort'],
+        aliases: ['/models'],
         desc: '切换当前会话模型与思考力度',
-        run: () => handleOpenModelPicker(undefined),
+        run: (arg) =>
+          arg ? store.actions.runCommand('model', arg) : handleOpenModelPicker(undefined),
+      },
+      {
+        cmd: '/effort',
+        desc: '设置思考力度 [级别]',
+        run: (arg) =>
+          arg ? store.actions.runCommand('effort', arg) : handleOpenModelPicker(undefined),
       },
       {
         cmd: '/swarm',
         aliases: ['/swarms', '/team'],
-        desc: '打开 Swarm 蜂群面板 (Ctrl+S)',
-        run: () => {
+        desc: '蜂群面板 · /swarm <任务> 启动或追加任务',
+        run: (arg) => {
+          if (arg) return store.actions.runCommand('swarm', arg);
           store.actions.setOverlay(null);
           if (!state.activeSwarmId && state.swarms[0]) {
             void store.actions.refreshSwarm(state.swarms[0].id);
@@ -262,7 +294,7 @@ export function App({
       },
       {
         cmd: '/quota',
-        aliases: ['/usage', '/dashboard'],
+        aliases: ['/dashboard'],
         desc: '各厂商额度面板 (Ctrl+D)',
         run: () => {
           store.actions.setOverlay('quota_dashboard');
@@ -291,7 +323,6 @@ export function App({
       },
       {
         cmd: '/home',
-        aliases: ['/clear'],
         desc: '返回启动首页',
         run: () => {
           store.actions.setOverlay(null);
@@ -312,6 +343,8 @@ export function App({
       },
     ],
     [
+      state.controls,
+      state.view,
       handleRequestNewSession,
       store.actions,
       handleOpenModelPicker,
@@ -395,6 +428,17 @@ export function App({
       <Box flexDirection="column" height={rows} width={columns}>
         {overlayActive ? (
           <Overlays
+            stageCommand={(cmd) => {
+              store.actions.setOverlay(null);
+              if (activeChatDraft.trim())
+                store.actions.showToast('请先处理当前草稿，再输入 ' + cmd, 'warn');
+              else setActiveChatDraft(cmd + ' ');
+            }}
+            clearSwarmDraft={(task) =>
+              setActiveChatDraft((prev) =>
+                prev.trim().replace(/^\/(swarm|swarms|team)\s+/i, '') === task ? '' : prev,
+              )
+            }
             state={state}
             actions={store.actions}
             commands={commands}

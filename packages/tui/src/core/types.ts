@@ -26,6 +26,7 @@ export type PrimaryView =
 
 export type OverlayKind =
   | null
+  | 'command_report'
   | 'command_palette'
   | 'new_session'
   | 'session_picker'
@@ -395,6 +396,8 @@ export interface TuiReturnLocation {
 }
 
 export interface TuiState {
+  controls?: import('./session-commands.ts').Controls;
+  commandReport?: import('./session-commands.ts').CommandReport;
   connectionPhase: ConnectionPhase;
   connectionError: string | null;
   daemonStatus: DaemonStatus | null;
@@ -468,7 +471,10 @@ export interface TuiActions {
   registerProject(rootPath: string, name?: string): Promise<string>;
   ensureNoFolderProject(): Promise<string>;
   removeProject(projectId: string): Promise<void>;
-  selectConversation(conversationId: string, opts?: { rememberReturn?: boolean; targetView?: PrimaryView }): Promise<void>;
+  selectConversation(
+    conversationId: string,
+    opts?: { rememberReturn?: boolean; targetView?: PrimaryView },
+  ): Promise<void>;
   createConversation(opts?: TuiCreateConversationOptions): Promise<void>;
   startChatWithMessage(text: string): Promise<void>;
   selectAgentProfile(profileId: string): Promise<void>;
@@ -480,8 +486,16 @@ export interface TuiActions {
   jumpToBackgroundRun(run: TuiBackgroundRun): Promise<void>;
   returnToPreviousLocation(): Promise<void>;
 
+  runCommand(
+    name: string,
+    arg?: string,
+    ceiling?: 'read_only' | 'workspace_full',
+  ): Promise<boolean>;
+  loadControls(id: string, profile: string): Promise<void>;
+  readSidecar(id: string): Promise<{ done: boolean; text: string }>;
   sendMessage(text: string): Promise<void>;
   cancelActiveTurn(): Promise<void>;
+  listPromptFiles(path: string): Promise<string[]>;
   interject(text: string, mode?: 'auto' | 'queue' | 'steer'): Promise<void>;
   interjectionAction(
     interjectionId: string,
@@ -509,7 +523,11 @@ export interface TuiActions {
   sendSwarmMemberMessage(memberName: string, text: string): Promise<void>;
   cancelSwarmMember(memberName: string, reason?: string): Promise<void>;
   killSwarmMember(memberName: string): Promise<void>;
-  switchSwarmMemberModel(memberName: string, model: string, reasoningEffort?: string): Promise<void>;
+  switchSwarmMemberModel(
+    memberName: string,
+    model: string,
+    reasoningEffort?: string,
+  ): Promise<void>;
   runSwarmLandPlan(memberNames: string[]): Promise<string>;
   runSwarmLandExecute(memberNames: string[]): Promise<string>;
 

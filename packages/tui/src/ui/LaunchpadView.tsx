@@ -198,6 +198,7 @@ export function LaunchpadView({
           <PromptBox
             value={draft}
             onChange={setDraft}
+            onCommandError={message=>actions.showToast(message,'warn')}
             onSubmit={handleSubmitMessage}
             commands={commands}
             popupPosition="below"

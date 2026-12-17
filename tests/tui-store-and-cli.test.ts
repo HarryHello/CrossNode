@@ -953,3 +953,33 @@ test('symmetric CLI subcommands and aliases work end-to-end with injected daemon
   const bg = JSON.parse((await runCli(['bg', '--json'])).output);
   assert.equal(bg.running, true);
 });
+
+test('TUI discards late profile capabilities after navigation and respects Host feature flags', async t => {
+  const {client,events}=fixture();
+  const original=client.call;
+  let first=true;
+  client.call=(async(method:string,params:never)=>{
+    if(method==='system.capabilities')return {features:{conversation_plan_mode:true,conversation_goals:true,conversation_native_compaction:false}};
+    if(method==='agent_profiles.controls'){
+      const slow=first;
+      first=false;
+      if(slow)await once(events,'resolve-controls');
+      return {provider:slow?'claude':'codex',functions:{plan:{supported:true},goal:{supported:true},compact:{supported:true}}};
+    }
+    return original(method as never,params);
+  }) as CrossnodeClient['call'];
+  const store=createTuiStore({client,cwd:'/solo'});
+  t.after(()=>store.dispose());
+  await store.start();
+  await store.actions.selectConversation('one');
+  const slow=store.actions.loadControls('one','profile');
+  await store.actions.selectConversation('two');
+  await store.actions.loadControls('two','profile');
+  events.emit('resolve-controls');
+  await slow;
+  assert.equal(store.getState().controls?.provider,'codex');
+  assert.equal(store.getState().controls?.functions.compact.supported,false);
+  assert.equal(store.getState().controls?.functions.plan.supported,true);
+  store.actions.setView('launchpad');
+  assert.equal(store.getState().controls,undefined);
+});

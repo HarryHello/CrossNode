@@ -336,6 +336,51 @@ const bundle = await build({
             columns={columns} rows={rows} isActive setDraft={()=>{}} onRequestNewSession={()=>{}}/>
         </Box>, columns);
       }
+      export async function editKeys(initial,keys){
+        const stage=createStage();
+        let draft=initial;
+        const sent=[];
+        const files=async()=>['src/','file.ts'];
+        const paint=()=>stage.paint(<StdinContext.Provider value={stdinValue}>
+          <PromptBox value={draft} isActive commands={[]} popupPosition="above" width={60} maxRows={10}
+            history={['new','older']} canQueue listFiles={files}
+            onChange={next=>{draft=typeof next==='function'?next(draft):next}}
+            onSubmit={(text,mode)=>sent.push([text,mode])}/>
+        </StdinContext.Provider>,60);
+        paint();
+        await Promise.resolve();
+        paint();
+        for(const k of keys){
+          const name=k.split('+').pop();
+          emitter.emit('input',new InputEvent({kind:'key',fn:false,name,ctrl:k.startsWith('ctrl+'),
+            shift:k.startsWith('shift+'),meta:false,option:false,super:false,
+            sequence:name.length===1?name:'',raw:'',isPasted:false}));
+          paint();
+        }
+        stage.unmount();
+        return {draft,sent};
+      }
+      export async function submitSlash(value,success){
+        const stage=createStage();
+        const events=[];
+        let draft=value;
+        const commands=[
+          {cmd:'/compact',desc:'压缩',run:async arg=>{events.push(['compact',arg]);return success;}},
+          {cmd:'/rename',desc:'重命名',required:true,run:async arg=>{events.push(['rename',arg]);return true;}},
+          {cmd:'/context',aliases:['/usage'],desc:'用量',run:()=>{events.push(['context']);}}
+        ];
+        const element=<StdinContext.Provider value={stdinValue}>
+          <PromptBox isActive value={value} commands={commands} width={70} maxRows={20}
+            onChange={next=>{draft=typeof next==='function'?next(draft):next;}}
+            onSubmit={text=>events.push(['send',text])} onCommandError={()=>events.push(['error'])}
+            popupPosition="above"/>
+        </StdinContext.Provider>;
+        stage.paint(element,70);
+        press('return','\\r');
+        await Promise.resolve();
+        stage.unmount();
+        return {draft,events};
+      }
       export function questionCarousel(columns, rows, extra, downs) {
         const stage = createStage();
         const state = makeState('chat', null, extra);
@@ -376,9 +421,11 @@ compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])(
 );
 type Frame = string[][];
 const {
-  nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows,
+  editKeys, submitSlash, nested, render, editor, promptCursor, launchpad, questionCarousel, visibleRows,
   promptCursorReport, overlayCursorReport, clickPromptControls, chatWithKeys, styledChat,
 } = mod.exports as {
+  editKeys(initial:string,keys:string[]):Promise<{draft:string;sent:string[][]}>;
+  submitSlash(value:string,success?:boolean):Promise<{draft:string;events:string[][]}>;
   nested(width: string, direction: string): Frame;
   render(columns: number, view: string, overlay: string | null, rows?: number, extra?: object): Frame;
   editor(value: string, columns: number, maxRows: number): Frame;
@@ -877,4 +924,31 @@ test('chat footer only shows a remote node when the conversation project is boun
     projects: [{ id: 'demo', name: 'CrossNode', root: '/demo', nodeId: 'rainyun' }],
   });
   assert.match(linesOf(bound), /rainyun/);
+});
+
+test('Enter uses exact slash commands, keeps rejected drafts and leaves paths alone', async () => {
+  assert.deepEqual(await submitSlash('/compact 重点', true), {draft:'',events:[['compact','重点']]});
+  assert.equal((await submitSlash('/compact 重点', false)).draft, '/compact 重点');
+  assert.deepEqual(await submitSlash('/rename'), {draft:'/rename ',events:[]});
+  assert.deepEqual((await submitSlash('/usage')).events, [['context']]);
+  assert.deepEqual(await submitSlash('/comp'), {draft:'/comp',events:[['error']]});
+  assert.deepEqual((await submitSlash('/tmp/a.ts')).events, [['send','/tmp/a.ts']]);
+});
+
+test('prompt editing preserves multiline suffixes and Unicode selections', async () => {
+  assert.equal((await editKeys('前\n你好!', ['left','ctrl+u'])).draft, '前\n!');
+  assert.equal((await editKeys('A🙂', ['shift+left','x'])).draft, 'Ax');
+  assert.equal((await editKeys('A🙂', ['shift+left','x','ctrl+z'])).draft, 'A🙂');
+  assert.equal((await editKeys('one two', ['ctrl+w'])).draft, 'one ');
+});
+
+test('history restores the previous draft and search never submits', async () => {
+  assert.equal((await editKeys('draft', ['up','down'])).draft, 'draft');
+  assert.deepEqual(await editKeys('draft', ['ctrl+r','o','return']), {draft:'older',sent:[]});
+  assert.equal((await editKeys('draft', ['ctrl+r','escape'])).draft, 'draft');
+});
+
+test('Tab completes files before queuing plain text', async () => {
+  assert.deepEqual(await editKeys('@fi', ['tab']), {draft:'@file.ts ',sent:[]});
+  assert.deepEqual((await editKeys('later', ['tab'])).sent, [['later','queue']]);
 });

@@ -1,3 +1,4 @@
+import { executeSessionCommand } from './session-commands.ts';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type {
@@ -117,6 +118,24 @@ function messages(
   const rows: TuiTurnMessage[] = [];
   for (const turn of turns) {
     const base = { turnId: turn.id, createdAt: turn.created_at };
+    if (turn.kind === 'compact') {
+      const label =
+        turn.status === 'succeeded'
+          ? '上下文已压缩'
+          : turn.status === 'failed'
+            ? '上下文压缩失败'
+            : turn.status === 'cancelled'
+              ? '压缩已取消'
+              : '正在压缩上下文…';
+      rows.push({
+        ...base,
+        id: turn.id,
+        role: 'assistant',
+        text: label,
+        error: turn.error?.message,
+      });
+      continue;
+    }
     if (turn.text) rows.push({ ...base, id: turn.id + ':user', role: 'user', text: turn.text });
     const toolCalls = calls.get(turn.id);
     const streaming = turn.session_id === active;
@@ -597,6 +616,8 @@ export function createTuiStore(options: Options = {}): TuiStore {
   function patch(data: Partial<TuiState>) {
     if (lifetime.signal.aborted) return;
     if ('activeConversationId' in data) {
+      data.controls = undefined;
+      data.commandReport = undefined;
       contextRequest++;
       contextTurn = undefined;
       liveTurn = undefined;
@@ -1036,6 +1057,8 @@ export function createTuiStore(options: Options = {}): TuiStore {
     return data;
   }
 
+  let controlsRequest = 0;
+  let commandFeatures: RpcData<'system.capabilities'>['features'] | undefined;
   const actions: TuiActions = {
     setView(view) {
       // Returning home uses the new-chat draft and picker, independent of the last conversation.
@@ -1267,8 +1290,18 @@ export function createTuiStore(options: Options = {}): TuiStore {
       const report = await client.call('agent_profiles.probe', { id: profileId });
       const rec = object(report);
       const ok = rec.ready === true || rec.ok === true || rec.available === true;
-      const ver = typeof rec.cli_version === 'string' ? rec.cli_version : typeof rec.version === 'string' ? rec.version : '';
-      const msg = typeof rec.message === 'string' ? rec.message : typeof rec.reason === 'string' ? rec.reason : '';
+      const ver =
+        typeof rec.cli_version === 'string'
+          ? rec.cli_version
+          : typeof rec.version === 'string'
+            ? rec.version
+            : '';
+      const msg =
+        typeof rec.message === 'string'
+          ? rec.message
+          : typeof rec.reason === 'string'
+            ? rec.reason
+            : '';
       const summary = [ok ? '可用' : '需检查', ver, msg].filter(Boolean).join(' · ');
       actions.showToast(`成员检测: ${summary || '已完成'}`, ok ? 'success' : 'warn');
       return summary;
@@ -1311,6 +1344,90 @@ export function createTuiStore(options: Options = {}): TuiStore {
       }
       patch({ previousLocation: null });
     },
+    async loadControls(id, agent_profile_id) {
+      const request = ++controlsRequest;
+      patch({ controls: undefined });
+      try {
+        const [controls, flags] = await Promise.all([
+          client.call('agent_profiles.controls', { agent_profile_id }),
+          commandFeatures ??
+            client.call('system.capabilities', {}).then((server) => server.features),
+        ]);
+        if (
+          request !== controlsRequest ||
+          state.activeConversationId !== id ||
+          active().agentProfileId !== agent_profile_id
+        )
+          return;
+        commandFeatures = flags;
+        const { plan, compact, goal } = controls.functions;
+        patch({
+          controls: {
+            ...controls,
+            functions: {
+              plan: { ...plan, supported: plan.supported && flags.conversation_plan_mode },
+              compact: {
+                ...compact,
+                supported: compact.supported && flags.conversation_native_compaction,
+              },
+              goal: { ...goal, supported: goal.supported && flags.conversation_goals },
+            },
+          },
+        });
+      } catch (error) {
+        if (request === controlsRequest && state.activeConversationId === id) report(error);
+      }
+    },
+    async readSidecar(conversation_id) {
+      const turns = await client.call('conversations.messages', { conversation_id, limit: 50 });
+      const done =
+        turns.length > 0 &&
+        !['accepted', 'preparing', 'running', 'cancelling'].includes(turns.at(-1)!.status);
+      return {
+        done,
+        text: turns
+          .map((t) => t.text + '\n\n' + (t.assistant_text || t.error?.message || t.status))
+          .join('\n\n'),
+      };
+    },
+    async runCommand(name, arg = '', ceiling) {
+      const id = state.activeConversationId;
+      if (!id || state.view !== 'chat') {
+        actions.showToast('请先打开会话', 'warn');
+        return false;
+      }
+      if (state.isSending) {
+        actions.showToast('正在提交，请稍候', 'warn');
+        return false;
+      }
+      patch({ isSending: true, overlay: null });
+      try {
+        const result = await executeSessionCommand(
+          client,
+          id,
+          name,
+          arg,
+          state.controls,
+          profiles,
+          ceiling,
+        );
+        if (state.activeConversationId !== id) return true;
+        if (result) {
+          patch({ commandReport: result, overlay: 'command_report' });
+          return !result.swarmTask;
+        }
+        actions.showToast('/' + name + ' 已提交', 'success');
+        await refresh().catch(report);
+        if (name === 'swarm' && state.activeConversationId === id && state.activeSwarmId)
+          actions.setView('swarm_overview');
+        return true;
+      } catch (error) {
+        report(error);
+        return false;
+      } finally {
+        patch({ isSending: false });
+      }
+    },
     async sendMessage(text) {
       patch({ isSending: true });
       try {
@@ -1322,6 +1439,10 @@ export function createTuiStore(options: Options = {}): TuiStore {
     async cancelActiveTurn() {
       await client.call('conversations.cancel', { conversation_id: active().id });
       await refresh();
+    },
+    async listPromptFiles(path) {
+      const { entries } = await client.call('files.list', { project_id: project(), path });
+      return entries.map(entry => entry.path + (entry.kind === 'directory' ? '/' : ''));
     },
     async interject(text, mode = 'auto') {
       await client.call('conversations.interject', { ...turn(text), mode });

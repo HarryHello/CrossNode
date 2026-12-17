@@ -392,7 +392,12 @@ export function ChatView({
     setDraft(last.text);
   };
 
-  const handleSubmit = (trimmed: string) => {
+  const reportInputError = React.useCallback((message: string) => actions.showToast(message, 'warn'), [actions]);
+  const inputHistory = useMemo(() => [...new Set(state.messages
+    .filter(m => m.role === 'user' && m.text.trim())
+    .map(m => m.text).reverse())], [state.messages]);
+
+  const handleSubmit = (trimmed: string, mode: 'auto' | 'queue' = 'auto') => {
     if (submittingRef.current) return;
     if (editingInterjectionId) {
       const targetId = editingInterjectionId;
@@ -404,7 +409,7 @@ export function ChatView({
           setEditingInterjectionId(null);
           setDraft(prev => (prev === submittedText ? '' : prev));
         })
-        .catch(() => {})
+        .catch(error => actions.showToast(String(error), 'error'))
         .finally(() => {
           submittingRef.current = false;
         });
@@ -418,12 +423,12 @@ export function ChatView({
 
     const submittedText = draft;
     submittingRef.current = true;
-    const promise = isRunning ? actions.interject(trimmed, 'auto') : actions.sendMessage(trimmed);
+    const promise = isRunning ? actions.interject(trimmed, mode) : actions.sendMessage(trimmed);
     void promise
       .then(() => {
         setDraft(prev => (prev === submittedText ? '' : prev));
       })
-      .catch(() => {})
+      .catch(error => actions.showToast(String(error), 'error'))
       .finally(() => {
         submittingRef.current = false;
       });
@@ -857,7 +862,7 @@ export function ChatView({
             </Box>
             {state.interjections.slice(-2).map((item, idx) => (
               <Text key={item.id} dim={true}>
-                {fitWidth(`  #${idx + 1} [${item.status}] ${item.text}`, contentWidth)}
+                {fitWidth(`  #${idx + 1} [${item.mode === 'queue' ? '下一轮 · ' : ''}${item.status}] ${item.text}`, contentWidth)}
               </Text>
             ))}
           </Box>
@@ -869,6 +874,11 @@ export function ChatView({
         <PromptBox
           value={draft}
           onChange={setDraft}
+          onCommandError={reportInputError}
+          key={JSON.stringify([state.activeConversationId, editingInterjectionId])}
+          history={activeQuestion || editingInterjectionId ? undefined : inputHistory}
+          listFiles={activeQuestion || editingInterjectionId ? undefined : actions.listPromptFiles}
+          canQueue={isRunning && !editingInterjectionId && !activeQuestion}
           onSubmit={handleSubmit}
           commands={commands}
           popupPosition="above"
@@ -878,7 +888,7 @@ export function ChatView({
             editingInterjectionId
               ? '编辑插话内容，Enter 保存，Esc 取消...'
               : isRunning
-                ? '运行中：输入可插话队列，Esc×2 取消当前回复...'
+                ? 'Enter 自动投递 · Tab 排到下一轮 · Esc×2 取消回复'
                 : '说点什么，或输入 / 看命令...'
           }
           borderColor={editingInterjectionId ? THEME.cyan : THEME.border}
@@ -887,7 +897,7 @@ export function ChatView({
           onEscapeWhenEmpty={handleEscapeWhenEmpty}
           onClearDraft={handleClearDraft}
           onPaste={handlePaste}
-          onUpAtTopEmpty={handleUpEditInterjection}
+          onUpAtTopEmpty={state.interjections.length && !editingInterjectionId ? handleUpEditInterjection : undefined}
           onExtraKey={handleExtraKey}
         />
 
