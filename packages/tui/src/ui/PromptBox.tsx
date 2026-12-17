@@ -153,6 +153,29 @@ function renderInputDisplay(
     .join('\n');
 }
 
+// Use the same physical wrapping as the painted prompt. Never split a wide grapheme.
+function pointerOffset(value: string, width: number, row: number, column: number) {
+  let base = 0;
+  const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  for (const line of value.split('\n')) {
+    const wrapped = wrapAnsi('  ' + line, width, INPUT_WRAP_OPTIONS).split('\n');
+    if (row < wrapped.length) {
+      const index = Math.max(0, row);
+      let offset = wrapped.slice(0, index).join('').length;
+      let cells = 0;
+      for (const { segment } of segments.segment(wrapped[index] ?? '')) {
+        cells += stringWidth(segment);
+        if (cells > column) break;
+        offset += segment.length;
+      }
+      return base + Math.max(0, offset - 2);
+    }
+    row -= wrapped.length;
+    base += line.length + 1;
+  }
+  return value.length;
+}
+
 function measurePromptCaret(
   value: string,
   cursor: number,
@@ -745,6 +768,9 @@ export function PromptBox({
     { isActive },
   );
 
+  const lastClick = React.useRef({ at: 0, pos: -1 });
+  const point = (x: number, y: number) =>
+    pointerOffset(value, innerWidth, promptLayout.offset + y - 1, x - 2);
   const popupNode = showPopup ? (
     <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">
       {visibleRows(matchedCommands, safeCmdIdx, popupRows).map(({ item, idx }) => {
@@ -816,6 +842,34 @@ export function PromptBox({
       <Box
         height={expanded ? Math.max(3, maxRows - fileRows - 1) : undefined}
         ref={inputCursorRef}
+        onClick={(e) => {
+          if (!isActive || search) return;
+          if (collapsed) {
+            setFolded(null);
+            return;
+          }
+          const pos = point(e.localCol, e.localRow);
+          const now = Date.now();
+          if (lastClick.current.pos === pos && now - lastClick.current.at < 400) {
+            const word = new Intl.Segmenter(undefined, { granularity: 'word' })
+              .segment(value)
+              .containing(pos);
+            if (word) {
+              setAnchor(word.index);
+              setCursor(word.index + word.segment.length);
+            }
+          } else move(pos, e.shift);
+          lastClick.current = { at: now, pos };
+        }}
+        onDragStart={
+          isActive && !search && !collapsed
+            ? (e) => {
+                setAnchor(point(e.localCol + e.startCol - e.col, e.localRow + e.startRow - e.row));
+                setCursor(point(e.localCol, e.localRow));
+              }
+            : undefined
+        }
+        onDragMove={(e) => setCursor(point(e.localCol, e.localRow))}
         borderStyle="round"
         borderColor={isActive ? borderColor : THEME.border}
         paddingX={1}

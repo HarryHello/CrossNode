@@ -22,7 +22,8 @@ const bundle = await build({
       import StdinContext from './ink/components/StdinContext.js';
       import CursorDeclarationContext from './ink/components/CursorDeclarationContext.js';
       import { nodeCache } from './ink/node-cache.ts';
-      import { dispatchClick } from './ink/hit-test.ts';
+      import { DragEvent } from './ink/events/drag-event.ts';
+      import { dispatchClick, dispatchDragEvent, findDragTarget } from './ink/hit-test.ts';
       import { EventEmitter } from './ink/events/emitter.js';
       import { InputEvent } from './ink/events/input-event.ts';
       import { LegacyRoot } from 'react-reconciler/constants.js';
@@ -88,6 +89,13 @@ const bundle = await build({
             if (!lastScreen) return '';
             const cell = cellAt(lastScreen, x, y);
             return cell ? stylePool.get(cell.styleId).map(code => code.code).join('') : '';
+          },
+          mouse(x,y,to){
+            if(to===undefined)return dispatchClick(root,x,y,false,0);
+            const node=findDragTarget(root,x,y);
+            if(!node)throw Error('no drag target');
+            dispatchDragEvent(node,new DragEvent('dragstart',to,y,x,y));
+            dispatchDragEvent(node,new DragEvent('dragend',to,y,x,y));
           },
           clickText(text) {
             const nodeText = node => node.nodeName === '#text'
@@ -352,6 +360,11 @@ const bundle = await build({
         await Promise.resolve();
         paint();
         for(const k of keys){
+          if(k.startsWith('mouse:')){
+            stage.mouse(...k.slice(6).split(',').map(Number));
+            paint();
+            continue;
+          }
           if(k.startsWith('paste:')){
             const raw=k.slice(6);
             emitter.emit('input',new InputEvent({kind:'key',fn:false,name:'',ctrl:false,shift:false,meta:false,
@@ -961,6 +974,13 @@ test('expanded draft keeps Enter local and Esc preserves a large pasted draft',a
   const paste='中文\n'.repeat(50);
   assert.deepEqual(await editKeys('', ['paste:'+paste,'escape']),{draft:paste,sent:[]});
   assert.deepEqual((await editKeys('', ['paste:'+paste,'return'])).sent,[[paste.trim(),undefined]]);
+});
+
+test('mouse selects and replaces text across wide and wrapped cells', async()=>{
+  assert.equal((await editKeys('中文abc',['mouse:8,1','x'])).draft,'中文xabc');
+  assert.equal((await editKeys('中文abc',['mouse:4,1,8','x'])).draft,'xabc');
+  assert.equal((await editKeys('one two',['mouse:9,1','mouse:9,1','x'])).draft,'one x');
+  assert.equal((await editKeys('a'.repeat(54)+'bc',['mouse:3,2','x'])).draft,'a'.repeat(54)+'bxc');
 });
 
 test('Tab completes files before queuing plain text', async () => {
