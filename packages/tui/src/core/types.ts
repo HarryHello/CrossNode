@@ -46,7 +46,8 @@ export type TuiAgentProvider =
   | 'antigravity'
   | 'minimax'
   | 'zcode'
-  | 'grok';
+  | 'grok'
+  | 'pi';
 
 export interface TuiToast {
   id: number;

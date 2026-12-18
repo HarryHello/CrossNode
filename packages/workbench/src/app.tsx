@@ -28,6 +28,7 @@ import './styles-paper-sheet.css';
 import './styles-context-breakdown.css';
 import './styles-swarm-member-telemetry.css';
 import './styles-swarm-member-chat.css';
+import './styles-background-tasks.css';
 import { AppUpdateObserver } from './ui-app-updates.tsx';
 import { BetaWatermark } from './ui-beta-watermark.tsx';
 import {
@@ -69,7 +70,7 @@ function EntryPoint() {
       if (event.key !== TYPOGRAPHY_STORAGE_KEY && event.key !== null) return;
       applyTypographyToDocument(readStoredTypography());
     };
-    const guardStrayArrowInsert = (event: InputEvent) => {
+    const blockStrayArrowControlInsert = (event: InputEvent) => {
       if (isStrayArrowControlInsert(event.inputType, event.data)) {
         event.preventDefault();
       }
@@ -78,13 +79,13 @@ function EntryPoint() {
     window.addEventListener('storage', syncTheme);
     window.addEventListener('storage', syncPalette);
     window.addEventListener('storage', syncTypography);
-    document.addEventListener('beforeinput', guardStrayArrowInsert, true);
+    document.addEventListener('beforeinput', blockStrayArrowControlInsert, { capture: true });
     return () => {
       window.removeEventListener('hashchange', changed);
       window.removeEventListener('storage', syncTheme);
       window.removeEventListener('storage', syncPalette);
       window.removeEventListener('storage', syncTypography);
-      document.removeEventListener('beforeinput', guardStrayArrowInsert, true);
+      document.removeEventListener('beforeinput', blockStrayArrowControlInsert, { capture: true });
     };
   }, []);
   const target = parseBrowserDockRoute(hash);

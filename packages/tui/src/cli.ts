@@ -28,6 +28,7 @@ const VALID_PROVIDERS: ReadonlySet<TuiAgentProvider> = new Set([
   'minimax',
   'zcode',
   'grok',
+  'pi',
   'dsh',
 ]);
 

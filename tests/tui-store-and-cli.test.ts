@@ -929,6 +929,8 @@ test('symmetric CLI subcommands and aliases work end-to-end with injected daemon
     ).output,
   );
   assert.equal(addedAgent.name, 'CLI Claude');
+  const pi = await runCli(['agents', 'add', '--provider', 'pi', '--name', 'CLI Pi', '--json']);
+  assert.equal(JSON.parse(pi.output).provider, 'pi');
 
   const probed = JSON.parse((await runCli(['agents', 'probe', 'CLI Claude', '--json'])).output);
   assert.equal(probed.ready, true);

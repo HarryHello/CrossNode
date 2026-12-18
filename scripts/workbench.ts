@@ -13,6 +13,8 @@ import { resolveDefaultWorkbenchConfig } from './workbench-storage.ts';
 import { resolveInstalledWorkbenchConfig } from './installed-workbench-storage.ts';
 import { assertInstalledUpdateComplete } from './installed-update-state.ts';
 import { assertUpdateSchemaCompatible } from '../packages/coordinator/src/update-coordinator.ts';
+import { NativeBrowserRuntime } from '../packages/coordinator/src/native-browser-runtime.ts';
+import { NativeDesktopTransport } from '../packages/coordinator/src/native-desktop-transport.ts';
 import { NativeUpdateControl } from '../packages/coordinator/src/native-update-control.ts';
 import { ApplicationConnectionLease } from '../packages/connection-service/src/application.ts';
 import { type HostLock, acquireDesktopLock, acquireHostLock } from '../packages/p0-host/src/lock.ts';
@@ -136,6 +138,7 @@ const startPostActivationServices = () => {
       serverRef!.backend.connectionAuthentication.restore(undefined, signal),
     ).start();
   }
+  void serverRef.backend.mobile?.restore();
 };
 const activationGate = protectedArchive
   ? BetaActivationGate.createFromProtectedRuntime({
@@ -156,6 +159,19 @@ const server = new WorkbenchServer(
         : {}) },
 );
 serverRef = server;
+// Only the matching desktop shell speaks this private protocol. No public CDP port.
+const nativeTransport = desktop && process.platform === 'win32' && process.env.CROSSNODE_NATIVE_BROWSER === 'webview2-v1'
+  ? new NativeDesktopTransport({ send: (frame) => { process.stdout.write(JSON.stringify(frame) + '\n'); } })
+  : undefined;
+const nativeBrowsers = nativeTransport && new NativeBrowserRuntime(nativeTransport);
+if (nativeBrowsers) {
+  server.backend.browsers.setNativeRuntime(nativeBrowsers);
+  nativeTransport.subscribe(({ event }) => {
+    if (event === 'ready' && nativeBrowsers.ownerProfiles)
+      void server.backend.taskBrowsers.cleanupRetiredProfiles().catch(() => {});
+    if (event === 'disconnected') server.backend.browsers.setNativeRuntime(undefined);
+  });
+}
 const backendReady = performance.now();
 // Stable per-storage loopback port lets WebView2 keep HTTP disk cache and V8
 // bytecode cache across launches, falling back transparently to port 0 if busy.
@@ -244,9 +260,14 @@ function stop(): Promise<void> {
     // until application-bound bridge workers and owned backend work have stopped.
     const results = await Promise.allSettled([
       shutdownStep('daemon.remove', () => removeOwnedDaemonEndpoint(config.state_dir, process.pid, server.getTuiToken())),
+      shutdownStep('mobile.close', async () => server.backend.mobile?.close()),
+    ]);
+    results.push(...(await Promise.allSettled([
       shutdownStep('application.release', async () => applicationLease?.close()),
       shutdownStep('workbench.close', () => server.close()),
-    ]);
+    ])));
+    if (nativeBrowsers) results.push(...await Promise.allSettled([shutdownStep('browser.dispose', () => nativeBrowsers.dispose())]));
+    nativeTransport?.dispose();
     results.push(...(await Promise.allSettled([shutdownStep('host.close', () => host.close())])));
     await closeProtectedArchive();
     await Promise.all(
@@ -334,14 +355,17 @@ if (desktop) {
       if (!line) continue;
       try {
         const frame: unknown = JSON.parse(line);
-        // Silently ignore retired native_browser:1 frames from older desktop shells during rolling upgrades.
-        if (frame && typeof frame === 'object' && (frame as { native_browser?: unknown }).native_browser === 1) continue;
+        if (frame && typeof frame === 'object' && (frame as { native_browser?: unknown }).native_browser === 1) {
+          nativeTransport?.receive(frame);
+          continue;
+        }
         if (!updates.handle(frame)) invalidInput();
       } catch { invalidInput(); }
     }
   });
   process.stdin.resume();
   process.stdin.once('end', () => {
+    nativeTransport?.dispose('Desktop parent pipe closed.');
     void stop();
   });
 }

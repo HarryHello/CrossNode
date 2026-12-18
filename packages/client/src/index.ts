@@ -26,6 +26,15 @@ export type {
   SessionEvent,
   Conversation,
   ConversationTurn,
+  BackgroundTaskAction,
+  BackgroundTaskCategory,
+  BackgroundTaskItem,
+  BackgroundTaskNavigation,
+  BackgroundTaskStatus,
+  BackgroundTaskStopOutcome,
+  BackgroundTaskStopResult,
+  BackgroundTaskTier,
+  BackgroundTasksListResult,
   HistoryDocumentResult,
   HistorySearchHit,
   HistorySearchResult,
@@ -170,6 +179,8 @@ const WS_LARGE_PAYLOAD_METHODS = new Set<string>([
 const WS_MAX_RPC_PARAMS_CHARS = 512 * 1024;
 
 const IDEMPOTENT_READ_EXACT = new Set<Procedure>([
+  'mobile.status',
+  'mobile.devices.list',
   'system.capabilities',
   'system.diagnostics',
   'system.events',
@@ -196,6 +207,8 @@ const IDEMPOTENT_READ_EXACT = new Set<Procedure>([
   'agent_profiles.models',
   'agent_profiles.controls',
   'agent_profiles.account',
+  'agent_updates.inventory',
+  'agent_updates.get',
 ]);
 
 /**

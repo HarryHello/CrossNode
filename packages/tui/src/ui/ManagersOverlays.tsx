@@ -11,6 +11,7 @@ const PROVIDERS: readonly TuiAgentProvider[] = [
   'minimax',
   'zcode',
   'grok',
+  'pi',
   'dsh',
 ];
 

@@ -608,3 +608,86 @@ export function parseSwarmBoardBodyPrefix(body: string): { done: boolean; body: 
   };
 }
 
+export interface SwarmMemberTierLike {
+  name: string;
+  role: string;
+  depth: number;
+  spawned_by?: string | null;
+  member_state: string;
+  checkout_id?: string | null;
+}
+
+export interface SwarmWorkstreamTierRef {
+  owner?: string | null;
+  checkout_id?: string | null;
+}
+
+export interface PartitionedSwarmMembers<T extends SwarmMemberTierLike = SwarmMemberTierLike> {
+  current: T[];
+  standby: T[];
+  retired: T[];
+}
+
+const CURRENT_ROUND_BUSY_OR_ISSUE_STATES = new Set([
+  'working',
+  'queued',
+  'spawning',
+  'killing',
+  'failed',
+  'unknown',
+]);
+
+/**
+ * Partitions Swarm members into three UI tiers (`current`, `standby`, `retired`) using only
+ * live member state and active workstream references (never guessing from `epoch`).
+ * Preserves each member's original order within its tier.
+ */
+export function partitionSwarmMembers<T extends SwarmMemberTierLike>(
+  members: readonly T[],
+  workstreams: readonly SwarmWorkstreamTierRef[],
+): PartitionedSwarmMembers<T> {
+  const referencedOwners = new Set<string>();
+  const referencedCheckouts = new Set<string>();
+  for (const ws of workstreams) {
+    if (ws.owner) referencedOwners.add(ws.owner);
+    if (ws.checkout_id && ws.checkout_id !== 'primary') {
+      referencedCheckouts.add(ws.checkout_id);
+    }
+  }
+
+  const noWorkstreams = workstreams.length === 0;
+  const currentNames = new Set<string>();
+  for (const member of members) {
+    if (member.member_state === 'killed') continue;
+    const isCoordinator = member.role === 'coordinator' || member.depth === 0;
+    const isBusyOrIssue = CURRENT_ROUND_BUSY_OR_ISSUE_STATES.has(member.member_state);
+    const isReferenced =
+      referencedOwners.has(member.name) ||
+      (Boolean(member.checkout_id) &&
+        member.checkout_id !== 'primary' &&
+        referencedCheckouts.has(member.checkout_id!));
+    if (isCoordinator || isBusyOrIssue || noWorkstreams || isReferenced) {
+      currentNames.add(member.name);
+    }
+  }
+
+  const current: T[] = [];
+  const standby: T[] = [];
+  const retired: T[] = [];
+  for (const member of members) {
+    if (member.member_state === 'killed') {
+      retired.push(member);
+      continue;
+    }
+    const helperUnderCurrent =
+      member.depth === 2 && Boolean(member.spawned_by) && currentNames.has(member.spawned_by!);
+    if (currentNames.has(member.name) || helperUnderCurrent) {
+      current.push(member);
+    } else {
+      standby.push(member);
+    }
+  }
+
+  return { current, standby, retired };
+}
+
