@@ -273,21 +273,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             window_state::place(&window, monitor.as_ref(), saved)?;
             *shell.normal.lock().unwrap() = window_state::capture(&window, false).ok().or(saved);
             let host_wait_started = Instant::now();
-            let (first, mut output, host_ready_ms) = match rx.recv_timeout(Duration::from_secs(60)) {
+            // Tauri panics on a setup error inside AppKit's launch callback.
+            // A failed child handshake must leave through the normal exit path.
+            let handshake = || -> Result<_, Box<dyn std::error::Error>> {
+                let (first, output, ready_ms) = rx.recv_timeout(Duration::from_secs(60))?;
+                let value: Value = serde_json::from_slice(&first?)?;
+                let launch: tauri::Url = value["desktop_launch"].as_str().ok_or("Missing Owner launch URL")?.parse()?;
+                if launch.scheme() != "http" || launch.host_str() != Some("127.0.0.1") {
+                    return Err("Invalid local Owner origin".into());
+                }
+                Ok((launch, output, ready_ms))
+            };
+            let (launch, mut output, host_ready_ms) = match handshake() {
                 Ok(ready) => ready,
-                Err(_) => {
+                Err(error) => {
+                    shell.closing.store(true, Ordering::Release);
                     setup_host.stop();
-                    return Err("Host startup timed out; inspect desktop-host.log".into());
+                    if let Ok(mut file) = fs::OpenOptions::new().append(true).open(shell.control.join("desktop-host.log")) {
+                        let _ = writeln!(file, "Desktop Host startup failed: {error}");
+                    }
+                    app.handle().exit(1);
+                    return Ok(());
                 }
             };
             let host_wait_ms = host_wait_started.elapsed().as_millis() as u64;
-            let first = match first {
-                Ok(frame) => frame,
-                Err(error) => { setup_host.stop(); return Err(error.into()); }
-            };
-            let value: Value = serde_json::from_slice(&first)?;
-            let launch: tauri::Url = value["desktop_launch"].as_str().ok_or("Host did not return an Owner launch URL")?.parse()?;
-            if launch.scheme() != "http" || launch.host_str() != Some("127.0.0.1") { setup_host.stop(); return Err("Invalid local Owner origin".into()); }
             let origin = launch.origin().ascii_serialization();
             app.manage(OwnerOrigin(origin.clone()));
             app.add_capability(tauri::ipc::CapabilityBuilder::new("macos-owner")

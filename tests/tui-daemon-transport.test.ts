@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import * as fs from 'node:fs/promises';
@@ -231,4 +232,56 @@ test('installed TUI starts and shares the bundled Host without desktop environme
   assert.ok(pid > 0);
   for (let i = 0; i < 100 && isPidAlive(pid); i++) await delay(100);
   assert.equal(isPidAlive(pid), false);
+});
+
+test('macOS desktop attaches to a TUI Host and detaches without taking its lock', {
+  skip: process.platform !== 'darwin', timeout: 30000,
+}, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-desktop-'));
+  const fixture = await createFixture(path.join(dir, 'fixture'));
+  const args = ['scripts/workbench.ts', '--config', fixture.hostFile];
+  const env = { ...process.env, CROSSNODE_SERVICE_DIR: path.join(dir, 'service') };
+  const daemon = spawn(process.execPath, [...args, '--headless-daemon'], {
+    env, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  const stopped = once(daemon, 'exit');
+  t.after(async () => {
+    if (daemon.connected) daemon.send({ type: 'shutdown' });
+    await stopped;
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  let record = await readDaemonEndpoint(fixture.state);
+  while (!record && daemon.exitCode === null && !t.signal.aborted) {
+    await delay(50);
+    record = await readDaemonEndpoint(fixture.state);
+  }
+  assert.ok(record);
+  const desktop = () => spawn(process.execPath, [...args, '--desktop'], { env });
+  const lock = path.join(fixture.state, 'workbench-runtime', 'host.lock');
+  const original = await fs.readFile(lock, 'utf8');
+  for (const invalid of [{pid: process.pid}, {token: '0'.repeat(64)}, {mode: 'desktop' as const}]) {
+    await writeDaemonEndpoint(fixture.state, { ...record, ...invalid });
+    const denied = desktop();
+    denied.stdin.end();
+    assert.notEqual((await once(denied, 'exit'))[0], 0);
+    assert.equal(denied.stdout.read(), null);
+    assert.equal(await fs.readFile(lock, 'utf8'), original);
+  }
+  await writeDaemonEndpoint(fixture.state, record);
+  for (const shutdown of ['shutdown\n', '']) {
+    const shell = desktop();
+    t.after(() => { shell.stdin.end(); });
+    const exited = once(shell, 'exit');
+    const lines = createInterface({ input: shell.stdout });
+    const [frame] = await once(lines, 'line');
+    const launch = new URL(JSON.parse(frame).desktop_launch);
+    assert.equal(launch.origin, record.endpoint);
+    assert.equal(frame.includes(record.token), false);
+    assert.equal((await fetch(launch, { redirect: 'manual' })).status, 303);
+    shell.stdin.end(shutdown);
+    assert.equal((await exited)[0], 0);
+    assert.equal(daemon.exitCode, null);
+    assert.deepEqual(await readDaemonEndpoint(fixture.state), record);
+    assert.equal(await fs.readFile(lock, 'utf8'), original);
+  }
 });

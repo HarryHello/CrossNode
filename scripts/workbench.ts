@@ -3,7 +3,10 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Host, readConfig } from '../packages/p0-host/src/host.ts';
-import { writeDaemonEndpoint, removeOwnedDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { CrossnodeError } from '../packages/contracts/src/index.ts';
+import { readDaemonEndpoint, isPidAlive, writeDaemonEndpoint, removeOwnedDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
 import { WorkbenchServer } from '../packages/workbench/server.ts';
 import { BetaActivationGate } from '../packages/workbench/beta-activation-gate.ts';
 import { resolveDefaultWorkbenchConfig } from './workbench-storage.ts';
@@ -12,12 +15,64 @@ import { assertInstalledUpdateComplete } from './installed-update-state.ts';
 import { assertUpdateSchemaCompatible } from '../packages/coordinator/src/update-coordinator.ts';
 import { NativeUpdateControl } from '../packages/coordinator/src/native-update-control.ts';
 import { ApplicationConnectionLease } from '../packages/connection-service/src/application.ts';
-import { acquireDesktopLock, acquireHostLock } from '../packages/p0-host/src/lock.ts';
+import { type HostLock, acquireDesktopLock, acquireHostLock } from '../packages/p0-host/src/lock.ts';
 import {
   closeProtectedArchive,
   getProtectedArchive,
   isProtectedRuntime,
 } from '../packages/platform/src/protected-runtime.ts';
+
+// On macOS the shell owns this child and its pipes, never the pre-existing daemon.
+async function attachMacDesktop(stateDir: string) {
+  const record = await readDaemonEndpoint(stateDir);
+  if (!record || record.mode !== 'headless' || !isPidAlive(record.pid)) return false;
+  const lock = JSON.parse(await fs.readFile(path.join(stateDir, 'workbench-runtime', 'host.lock'), 'utf8'));
+  if (lock.pid !== record.pid) return false;
+  const headers = { Authorization: 'Bearer ' + record.token, 'X-Crossnode-Control': '1' };
+  const request = async (route: string, method: string) => {
+    const result = await fetch(record.endpoint + '/api/v1/tui/' + route, {
+      method, headers, redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!result.ok) throw new Error('Desktop attach ' + route + ' failed: HTTP ' + result.status);
+    return result.json();
+  };
+  const status = await request('status', 'GET');
+  if (status.pid !== record.pid || status.mode !== record.mode || status.endpoint !== record.endpoint)
+    return false;
+
+  // Hold a client connection across WebView loads and observe daemon shutdown.
+  const socket = new WebSocket(record.endpoint.replace('http:', 'ws:') + '/api/v1/ws', {
+    headers, handshakeTimeout: 5000,
+  });
+  const detach = () => {
+    process.stdin.pause();
+    socket.terminate();
+  };
+  try {
+    await once(socket, 'open');
+    socket.on('error', detach);
+    socket.once('close', () => process.stdin.pause());
+    const { code, launch_url } = await request('launch-code', 'POST');
+    if (socket.readyState !== WebSocket.OPEN || typeof code !== 'string' || !/^[\w-]+$/.test(code) ||
+        launch_url !== record.endpoint + '/launch/' + code)
+      throw new Error('Invalid desktop attachment response.');
+    process.stdin.once('end', detach).once('error', detach);
+    process.stdout.once('error', detach);
+    process.stdin.setEncoding('utf8');
+    let input = '';
+    process.stdin.on('data', chunk => {
+      input += chunk;
+      const lines = input.split('\n');
+      input = lines.pop()!;
+      if (lines.some(line => line.trim() === 'shutdown')) detach();
+    });
+    console.log(JSON.stringify({ desktop_launch: launch_url }));
+    return true;
+  } catch (error) {
+    detach();
+    throw error;
+  }
+}
 
 async function main() {
 const startupEntry = performance.now();
@@ -49,7 +104,14 @@ const idleExitMs = idleIndex < 0 ? 30_000 : Number(process.argv[idleIndex + 1]);
 if (daemon && (!Number.isFinite(idleExitMs) || idleExitMs < 0))
   throw new Error('--idle-exit-ms requires a non-negative duration.');
 const mode = desktop ? 'desktop' : 'headless';
-const applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
+let applicationLock: HostLock;
+try {
+  applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
+} catch (error) {
+  if (desktop && process.platform === 'darwin' && !isProtectedRuntime() &&
+      error instanceof CrossnodeError && error.code === 'BUSY' && await attachMacDesktop(config.state_dir)) return;
+  throw error;
+}
 const appLockReady = performance.now();
 let host: Host;
 try { host = await Host.open(config); }
