@@ -56,12 +56,37 @@ function freezeTree(value: unknown) {
   Object.freeze(value);
 }
 
+/** Deep-freeze a validated turn snapshot so identity caching cannot miss in-place edits. */
+function freezeTurnSnapshot(value: unknown) {
+  if (!value || typeof value !== 'object') return;
+  const seen = new WeakSet<object>();
+  const stack: object[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    for (const child of Object.values(current)) {
+      if (child && typeof child === 'object') stack.push(child as object);
+    }
+    Object.freeze(current);
+  }
+}
+
 /** Stores versioned extension definitions and scope bindings. */
 export class ExtensionRegistry {
   readonly db: DatabaseSync;
   private savepoint = 0;
+  private readonly localGeneration: StatementSync;
+  private readonly dataVersion: StatementSync;
+  private generationKey?: string;
   constructor(db: DatabaseSync) {
     this.db = db;
+    // TEMP triggers see writes on this connection. A nonce prevents a rolled-back
+    // generation from being reused by a different write after a savepoint.
+    db.exec(`CREATE TEMP TABLE IF NOT EXISTS extension_generation(
+      singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL, stamp TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO temp.extension_generation VALUES(1, 0, '');`);
     for (const table of ['extensions', 'extension_bindings'] as const) {
       db.exec(`CREATE TABLE IF NOT EXISTS ${table}(
         id TEXT PRIMARY KEY, definition_json TEXT NOT NULL, definition_hash TEXT NOT NULL,
@@ -73,7 +98,17 @@ export class ExtensionRegistry {
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT,
         PRIMARY KEY(id,revision)
       );`);
+      for (const name of [table, table + '_revisions']) {
+        for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+          db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS invalidate_${name}_${event}
+            AFTER ${event} ON main.${name} BEGIN
+              UPDATE extension_generation SET generation=generation+1, stamp=hex(randomblob(16));
+            END`);
+        }
+      }
     }
+    this.localGeneration = db.prepare('SELECT generation, stamp FROM temp.extension_generation WHERE singleton=1');
+    this.dataVersion = db.prepare('PRAGMA main.data_version');
   }
 
   create(input: unknown): ExtensionRecord {
@@ -313,6 +348,7 @@ export class ExtensionRegistry {
   private bundleCache = new Map<string, CachedSnapshotBundle>();
   private bundleCacheBytes = 0;
   private snapshotCache = new Map<string, { bundleKey: string; snapshot: ExtensionSnapshot }>();
+  private turnSnapshotValidationCache = new WeakMap<object, string>();
   private pinnedMetaStmts = new Map<string, StatementSync>();
   private fetchRevisionStmts = new Map<Table, StatementSync>();
 
@@ -532,6 +568,7 @@ export class ExtensionRegistry {
     const value = JSON.parse(raw);
     if (value?.storage === undefined)
       return forUse ? this.validateAssignments(this.parseSnapshot(value), false, revoked) : value;
+    this.syncGeneration();
     const { storage, extensions, bindings, ...base } = storedSnapshot.parse(value);
     const definitions = this.pinnedMetadata('extensions', extensions, forUse);
     const rules = this.pinnedMetadata('extension_bindings', bindings, forUse);
@@ -612,7 +649,34 @@ export class ExtensionRegistry {
   /** Session lifecycle checks must still examine every executable capability,
    * even if an earlier skill has already been withdrawn. */
   validateTurnSnapshot(input: unknown): void {
-    this.validateAssignments(this.parseSnapshot(input), false, new Map());
+    const cacheKey = input !== null && typeof input === 'object' ? input : undefined;
+    const generation = this.syncGeneration();
+    const cached = cacheKey && this.turnSnapshotValidationCache.get(cacheKey);
+    if (cached && cached === (input as ExtensionSnapshot).snapshot_hash) return;
+    if (cacheKey) this.turnSnapshotValidationCache.delete(cacheKey);
+    const snapshot = this.parseSnapshot(input);
+    this.validateAssignments(snapshot, false, new Map());
+    if (cacheKey) {
+      freezeTurnSnapshot(cacheKey);
+      if (generation === this.syncGeneration())
+        this.turnSnapshotValidationCache.set(cacheKey, snapshot.snapshot_hash);
+    }
+  }
+
+  private syncGeneration(): string {
+    // data_version changes only for commits by other connections.
+    const local = this.localGeneration.get()!;
+    const key = `${local.generation}:${local.stamp}:${this.dataVersion.get()!.data_version}`;
+    if (key !== this.generationKey) {
+      this.turnSnapshotValidationCache = new WeakMap();
+      this.snapshotCache.clear();
+      this.bundleCache.clear();
+      this.bundleCacheBytes = 0;
+      this.revisionCache.clear();
+      this.revisionCacheBytes = 0;
+      this.generationKey = key;
+    }
+    return key;
   }
   private parseSnapshot(input: unknown) {
     const snapshot = extensionSnapshotSchema.parse(input);
