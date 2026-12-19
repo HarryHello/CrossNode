@@ -1,10 +1,35 @@
-import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 
+export function runtimeIdentity(root: string) {
+  const runtime_root = realpathSync(root);
+  const manifest = path.join(runtime_root, 'runtime-manifest.json');
+  const bytes = existsSync(manifest) ? readFileSync(manifest) : null;
+  const pkg = path.join(runtime_root, 'package.json');
+  const version: string = (bytes && JSON.parse(bytes.toString()).version) ??
+    (existsSync(pkg) ? JSON.parse(readFileSync(pkg, 'utf8')).version : 'dev');
+  const build_id = bytes ? createHash('sha256').update(bytes).digest('hex') : 'dev';
+  return { version, build_id, runtime_root };
+}
+export type RuntimeIdentity = ReturnType<typeof runtimeIdentity>;
+
+export function sameRuntime(expected: RuntimeIdentity, actual: Partial<RuntimeIdentity>) {
+  return actual.version === expected.version && actual.build_id === expected.build_id &&
+    actual.runtime_root === expected.runtime_root;
+}
+
 export const daemonEndpointSchema = z.object({
+  // Keep the discovery protocol version readable by older clients.
   version: z.literal(1),
+  runtime_version: z.string().optional(),
+  build_id: z.string().optional(),
+  runtime_root: z.string().optional(),
+  // Publication snapshot only. Always query status before deciding to stop.
+  active_clients: z.number().optional(),
+  active_work: z.boolean().optional(),
   pid: z.number().int().positive(),
   mode: z.enum(['desktop', 'headless']),
   endpoint: z.string().url().refine((url) => {

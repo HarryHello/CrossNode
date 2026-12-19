@@ -1,3 +1,4 @@
+import { runtimeIdentity, type RuntimeIdentity } from './daemon-endpoint.ts';
 import { createServer } from 'node:http';
 import type { Server, ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -132,6 +133,8 @@ export class WorkbenchServer {
   private cookieName = 'crossnode_owner';
   private readonly tuiToken = randomBytes(32).toString('hex');
   private readonly mode: 'desktop' | 'headless';
+  private readonly runtime: RuntimeIdentity;
+  private readonly stopIdleDaemon?: () => void;
   private sseClients = 0;
   private previewSockets = 0;
   private activeHttpRequests = 0;
@@ -176,7 +179,10 @@ export class WorkbenchServer {
     });
   }
 
-  hasActiveWork() { return this.backend.hasActiveWork() || this.activeHttpRequests > 0; }
+  hasActiveWork() {
+    return this.activeHttpRequests > 0 ||
+      (this.stopIdleDaemon ? this.backend.hasHeadlessActiveWork() : this.backend.hasActiveWork());
+  }
 
   idleDurationMs(activeWork = this.hasActiveWork()) {
     if (this.activeClientCount() || activeWork) {
@@ -218,6 +224,8 @@ export class WorkbenchServer {
     host: Host,
     options: {
       mode?: 'desktop' | 'headless';
+      runtime?: RuntimeIdentity;
+      stopIdleDaemon?: () => void;
       assetsRoot?: string;
       protectedArchive?: ProtectedArchive;
       activationGate?: BetaActivationGate;
@@ -228,6 +236,8 @@ export class WorkbenchServer {
     } = {},
   ) {
     this.mode = options.mode ?? 'headless';
+    this.runtime = options.runtime ?? runtimeIdentity(fileURLToPath(new URL('../../', import.meta.url)));
+    this.stopIdleDaemon = options.stopIdleDaemon;
     this.wsTransport.onConnectionChange = () => this.clientChanged();
     this.initialProjectId = host.config.workspace.id;
     this.rpcGuard = options.rpcGuard;
@@ -736,11 +746,22 @@ export class WorkbenchServer {
             const activeWork = this.hasActiveWork();
             this.idleDurationMs(activeWork);
             json(200, {
+              ...this.runtime, can_stop_idle: !!this.stopIdleDaemon,
               pid: process.pid, mode: this.mode, endpoint: this.endpoint,
               active_ws_clients: this.wsTransport.connectionCount() + this.previewSockets, active_clients: this.activeClientCount(),
               active_work: activeWork,
               idle_since: this.idleStart === null ? null : new Date(performance.timeOrigin + this.idleStart).toISOString(),
             });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/v1/tui/stop-idle') {
+            // Only this authenticated request may be in flight. Recheck here so
+            // an intervening client or turn wins over a desktop handoff.
+            if (!this.stopIdleDaemon || this.activeHttpRequests !== 1 ||
+                this.activeClientCount() || this.backend.hasHeadlessActiveWork())
+              fail('BUSY', 'Host is not an idle daemon.');
+            json(200, { stopping: true });
+            this.stopIdleDaemon();
             return;
           }
           if (req.method === 'POST' && url.pathname === '/api/v1/tui/launch-code') {

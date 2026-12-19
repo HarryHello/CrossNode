@@ -91,6 +91,10 @@ test('local owner HTTP, WS and SSE share events while browser credentials remain
   assert.equal(wrongHost, 403);
   const status = await (await fetch(base + '/tui/status', { headers })).json();
   assert.equal(status.pid, process.pid);
+  assert.equal(status.version, JSON.parse(await fs.readFile('package.json', 'utf8')).version);
+  assert.equal(status.runtime_root, await fs.realpath('.'));
+  assert.equal(status.build_id, 'dev');
+  assert.equal(status.active_clients, 0);
   assert.equal(status.active_ws_clients, 0);
   assert.equal(status.active_work, false);
   const preparing = t.mock.method(server.backend.conversations, 'isBusy', () => true);
@@ -140,6 +144,50 @@ test('local owner HTTP, WS and SSE share events while browser credentials remain
     }
     for (let i = 0; server.activeClientCount() && i < 100; i++) await delay(20);
     assert.equal(server.activeClientCount(), 0);
+  }
+});
+
+test('headless idle ignores settled members and idle prewarms but protects queued and running work', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-standby-'));
+  const fixture = await createFixture(path.join(dir, 'fixture'));
+  const host = await Host.open(fixture.config);
+  const server = new WorkbenchServer(host, {
+    connectionServiceDirectory: path.join(dir, 'service'), allowQuotaReads: false,
+    stopIdleDaemon: () => assert.fail('must not stop busy host'),
+  });
+  const { backend } = server;
+  const prewarm = new AbortController();
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await fs.rm(dir, { recursive: true, force: true });
+    assert.equal(prewarm.signal.aborted, true);
+  });
+  await host.listen();
+  const { endpoint } = await server.listen();
+  // An unclaimed prewarm has no live agent session. Exercise the real pool shutdown.
+  backend.sessions.conversationRuntimes['freshPreparations'].set('idle', {
+    abort: prewarm, done: Promise.resolve(), provider: 'codex', node: 'local', mode: 'fresh',
+    directory: dir, profile: 'fixture', controls: '{}', claimed: false,
+    expiresAt: Date.now() + 300000, valid: () => true,
+  });
+  backend.db.exec(`CREATE TEMP TABLE swarm_members(member_state TEXT, active_session_id TEXT);
+    INSERT INTO swarm_members VALUES('waiting', NULL), ('waiting_for_user', NULL)`);
+  try {
+    assert.equal(backend.hasActiveWork(), true);
+    assert.equal(server.hasActiveWork(), false);
+    for (const state of ['spawning', 'queued', 'working', 'killing']) {
+      backend.db.prepare('UPDATE swarm_members SET member_state=?').run(state);
+      assert.equal(server.hasActiveWork(), true);
+    }
+    const busy = await fetch(endpoint + '/api/v1/tui/stop-idle', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + server.getTuiToken(), 'X-Crossnode-Control': '1' },
+    });
+    assert.equal((await busy.json()).error.code, 'BUSY');
+    backend.db.exec("UPDATE swarm_members SET member_state='waiting_for_user', active_session_id='live'");
+    assert.equal(server.hasActiveWork(), true);
+  } finally {
+    backend.db.exec('DROP TABLE temp.swarm_members');
   }
 });
 
@@ -239,7 +287,12 @@ test('macOS desktop attaches to a TUI Host and detaches without taking its lock'
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-desktop-'));
   const fixture = await createFixture(path.join(dir, 'fixture'));
-  const args = ['scripts/workbench.ts', '--config', fixture.hostFile];
+  const runtime = await fs.mkdtemp(path.resolve('tests/tui-handoff-'));
+  t.after(() => fs.rm(runtime, { recursive: true, force: true }));
+  const entry = await buildDesktopHost(path.join(runtime, 'dist/native/workbench-host.mjs'), { installed: true });
+  const manifest = path.join(runtime, 'runtime-manifest.json');
+  await fs.writeFile(manifest, JSON.stringify({ version: '0.4.1' }));
+  const args = [entry, '--config', fixture.hostFile];
   const env = { ...process.env, CROSSNODE_SERVICE_DIR: path.join(dir, 'service') };
   const daemon = spawn(process.execPath, [...args, '--headless-daemon'], {
     env, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
@@ -283,5 +336,39 @@ test('macOS desktop attaches to a TUI Host and detaches without taking its lock'
     assert.equal(daemon.exitCode, null);
     assert.deepEqual(await readDaemonEndpoint(fixture.state), record);
     assert.equal(await fs.readFile(lock, 'utf8'), original);
+  }
+
+  assert.equal(record.runtime_version, '0.4.1');
+  assert.match(record.build_id!, /^[a-f0-9]{64}$/);
+  assert.equal(record.runtime_root, await fs.realpath(runtime));
+  const headers = { Authorization: 'Bearer ' + record.token, 'X-Crossnode-Control': '1' };
+  const ws = new NodeWebSocket(record.endpoint.replace('http:', 'ws:') + '/api/v1/ws', { headers });
+  await once(ws, 'open');
+  try {
+    await fs.writeFile(manifest, JSON.stringify({ version: '0.4.1', revision: 2 }));
+    const denied = desktop();
+    let error = '';
+    denied.stderr.on('data', chunk => { error += chunk; });
+    denied.stdin.end();
+    assert.notEqual((await once(denied, 'close'))[0], 0);
+    assert.match(error, new RegExp('PID ' + daemon.pid + ' .*版本或构建不一致'));
+    assert.equal(daemon.exitCode, null);
+    assert.equal(await fs.readFile(lock, 'utf8'), original);
+  } finally {
+    ws.close();
+    await once(ws, 'close');
+  }
+  await fs.writeFile(manifest, JSON.stringify({ version: '0.5.1' }));
+  const replacement = desktop();
+  const exited = once(replacement, 'exit');
+  const lines = createInterface({ input: replacement.stdout });
+  try {
+    const [frame] = await once(lines, 'line');
+    assert.ok(JSON.parse(frame).desktop_launch);
+    assert.equal((await stopped)[0], 0);
+    assert.equal(JSON.parse(await fs.readFile(lock, 'utf8')).pid, replacement.pid);
+  } finally {
+    replacement.stdin.end('shutdown\n');
+    await exited;
   }
 });

@@ -3,10 +3,13 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Host, readConfig } from '../packages/p0-host/src/host.ts';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { CrossnodeError } from '../packages/contracts/src/index.ts';
-import { readDaemonEndpoint, isPidAlive, writeDaemonEndpoint, removeOwnedDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
+import { runtimeIdentity, sameRuntime, type RuntimeIdentity, readDaemonEndpoint, isPidAlive, writeDaemonEndpoint, removeOwnedDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
 import { WorkbenchServer } from '../packages/workbench/server.ts';
 import { BetaActivationGate } from '../packages/workbench/beta-activation-gate.ts';
 import { resolveDefaultWorkbenchConfig } from './workbench-storage.ts';
@@ -25,7 +28,7 @@ import {
 } from '../packages/platform/src/protected-runtime.ts';
 
 // On macOS the shell owns this child and its pipes, never the pre-existing daemon.
-async function attachMacDesktop(stateDir: string) {
+async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
   const record = await readDaemonEndpoint(stateDir);
   if (!record || record.mode !== 'headless' || !isPidAlive(record.pid)) return false;
   const lock = JSON.parse(await fs.readFile(path.join(stateDir, 'workbench-runtime', 'host.lock'), 'utf8'));
@@ -41,6 +44,40 @@ async function attachMacDesktop(stateDir: string) {
   const status = await request('status', 'GET');
   if (status.pid !== record.pid || status.mode !== record.mode || status.endpoint !== record.endpoint)
     return false;
+
+  if (!sameRuntime(runtime, status) ||
+      !sameRuntime(runtime, { ...record, version: record.runtime_version })) {
+    const mismatch = '后台 Host PID ' + record.pid + ' 与桌面版版本或构建不一致（' +
+      (status.version ?? '旧版') + ' / ' + runtime.version + '）。';
+    const busy = new Error(mismatch + '仍有客户端或任务，或无法确认空闲。请结束任务并关闭旧客户端后重试。');
+    if (status.active_clients !== 0 || status.active_work !== false) throw busy;
+    if (status.can_stop_idle === true) {
+      await request('stop-idle', 'POST').catch(() => { throw busy; });
+    } else {
+      // Legacy Hosts have no atomic stop-idle API. Never signal an arbitrary
+      // PID taken from a stale endpoint, or a manually started workbench.
+      if (status.can_stop_idle !== undefined) throw busy;
+      const owner = await promisify(execFile)('/bin/ps',
+        ['-ww', '-p', String(record.pid), '-o', 'uid=,command='], { timeout: 2000 })
+        .then(({ stdout }) => stdout.trim(), () => '');
+      if (Number(owner.split(/\s+/)[0]) !== process.getuid?.() ||
+          !/\/(?:workbench-host\.mjs|workbench\.ts) --headless-daemon(?:\s|$)/.test(owner)) throw busy;
+      const latest = await request('status', 'GET');
+      if (latest.pid !== record.pid || latest.mode !== 'headless' || latest.endpoint !== record.endpoint ||
+          latest.active_clients !== 0 || latest.active_work !== false) throw busy;
+      process.kill(record.pid, 'SIGTERM');
+    }
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+      try { await fs.stat(path.join(stateDir, 'workbench-runtime', 'host.lock')); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+      await delay(50);
+    }
+    throw new Error(mismatch + '旧 Host 尚未释放锁，请稍后重试。');
+  }
 
   // Hold a client connection across WebView loads and observe daemon shutdown.
   const socket = new WebSocket(record.endpoint.replace('http:', 'ws:') + '/api/v1/ws', {
@@ -80,6 +117,7 @@ async function main() {
 const startupEntry = performance.now();
 const nodeBootMs = Math.round(process.uptime() * 1000);
 const root = fileURLToPath(new URL('..', import.meta.url));
+const runtime = runtimeIdentity(root);
 const installed = process.env.CROSSNODE_PACKAGED === '1';
 await assertInstalledUpdateComplete();
 // Installed components share a stable service identity, independent of source checkouts.
@@ -110,9 +148,10 @@ let applicationLock: HostLock;
 try {
   applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
 } catch (error) {
-  if (desktop && process.platform === 'darwin' && !isProtectedRuntime() &&
-      error instanceof CrossnodeError && error.code === 'BUSY' && await attachMacDesktop(config.state_dir)) return;
-  throw error;
+  if (!desktop || process.platform !== 'darwin' || isProtectedRuntime() ||
+      !(error instanceof CrossnodeError) || error.code !== 'BUSY') throw error;
+  if (await attachMacDesktop(config.state_dir, runtime)) return;
+  applicationLock = await acquireDesktopLock(applicationState);
 }
 const appLockReady = performance.now();
 let host: Host;
@@ -150,7 +189,7 @@ const activationGate = protectedArchive
   : undefined;
 const server = new WorkbenchServer(
   host,
-  { mode, ...(previewAssets
+  { mode, runtime, stopIdleDaemon: daemon ? () => { void stop(); } : undefined, ...(previewAssets
     ? { assetsRoot: path.resolve(previewAssets) }
     : protectedArchive
       ? { protectedArchive, ...(activationGate ? { activationGate } : {}) }
@@ -255,6 +294,14 @@ function stop(): Promise<void> {
   return (stopping ??= (async () => {
     clearInterval(idleTimer);
     shutdownStarted = performance.now();
+    // Leave this unref'ed after cleanup to cover leaked handles as well as
+    // a stalled shutdown step. It never prolongs a normal exit.
+    setTimeout(() => {
+      console.error(JSON.stringify({ lifecycle: 'shutdown', stage: 'forced_exit',
+        elapsed_ms: Math.round(performance.now() - shutdownStarted!),
+        resources: process.getActiveResourcesInfo() }));
+      process.exit(1);
+    }, 10_000).unref();
     shutdownStage('request', 'begin');
     // Cancelling recovery precedes backend teardown; the Host remains available
     // until application-bound bridge workers and owned backend work have stopped.
@@ -303,6 +350,8 @@ function stop(): Promise<void> {
 try {
   await writeDaemonEndpoint(config.state_dir, {
     version: 1, pid: process.pid, mode, endpoint: launch.endpoint,
+    runtime_version: runtime.version, build_id: runtime.build_id, runtime_root: runtime.runtime_root,
+    active_clients: server.activeClientCount(), active_work: server.hasActiveWork(),
     token: server.getTuiToken(), started_at: new Date().toISOString(),
   });
 } catch (error) {
