@@ -1,5 +1,6 @@
+import { runtimeIdentity, type RuntimeIdentity } from './daemon-endpoint.ts';
 import { createServer } from 'node:http';
-import type { Server } from 'node:http';
+import type { Server, ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -129,6 +130,68 @@ export class WorkbenchServer {
   backend: Backend;
   private launchCodes = new Set<string>();
   private cookieName = 'crossnode_owner';
+  private readonly tuiToken = randomBytes(32).toString('hex');
+  private readonly mode: 'desktop' | 'headless';
+  private readonly runtime: RuntimeIdentity;
+  private readonly stopIdleDaemon?: () => void;
+  private sseClients = 0;
+  private previewSockets = 0;
+  private activeHttpRequests = 0;
+  private idleStart: number | null = null;
+
+  getTuiToken() { return this.tuiToken; }
+
+  activeClientCount() {
+    return this.wsTransport.connectionCount() + this.previewSockets + this.sseClients;
+  }
+
+  private clientChanged() {
+    this.idleStart = this.activeClientCount() || this.activeHttpRequests ? null : performance.now();
+  }
+
+  private trackHttpRequest(res: ServerResponse) {
+    this.activeHttpRequests++;
+    this.clientChanged();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.activeHttpRequests--;
+      this.clientChanged();
+    };
+    res.once('finish', release);
+    res.once('close', release);
+  }
+
+  private parseBearerAuth(header: string | undefined): { attempted: boolean; token: string } {
+    const trimmed = header?.trim() ?? '';
+    if (!/^bearer(?:\s|$)/i.test(trimmed)) return { attempted: false, token: '' };
+    return { attempted: true, token: trimmed.slice(6).trim() };
+  }
+
+  private trackStream(res: ServerResponse) {
+    this.sseClients++;
+    this.clientChanged();
+    res.once('close', () => {
+      this.sseClients--;
+      this.clientChanged();
+    });
+  }
+
+  hasActiveWork() {
+    return this.activeHttpRequests > 0 ||
+      (this.stopIdleDaemon ? this.backend.hasHeadlessActiveWork() : this.backend.hasActiveWork());
+  }
+
+  idleDurationMs(activeWork = this.hasActiveWork()) {
+    if (this.activeClientCount() || activeWork) {
+      this.idleStart = null;
+      return 0;
+    }
+    this.idleStart ??= performance.now();
+    return performance.now() - this.idleStart;
+  }
+
   private session = randomBytes(32).toString('base64url');
   private assetsRoot: string;
   private protectedArchive?: ProtectedArchive;
@@ -158,6 +221,9 @@ export class WorkbenchServer {
   constructor(
     host: Host,
     options: {
+      mode?: 'desktop' | 'headless';
+      runtime?: RuntimeIdentity;
+      stopIdleDaemon?: () => void;
       assetsRoot?: string;
       protectedArchive?: ProtectedArchive;
       activationGate?: BetaActivationGate;
@@ -167,6 +233,10 @@ export class WorkbenchServer {
       allowWsTransport?: boolean;
     } = {},
   ) {
+    this.mode = options.mode ?? 'headless';
+    this.runtime = options.runtime ?? runtimeIdentity(fileURLToPath(new URL('../../', import.meta.url)));
+    this.stopIdleDaemon = options.stopIdleDaemon;
+    this.wsTransport.onConnectionChange = () => this.clientChanged();
     this.initialProjectId = host.config.workspace.id;
     this.rpcGuard = options.rpcGuard;
     this.allowWsTransport = options.allowWsTransport ?? true;
@@ -346,14 +416,20 @@ export class WorkbenchServer {
           res.end();
           return;
         }
+        const bearerAuth = this.parseBearerAuth(req.headers.authorization);
+        const bearer = url.pathname.startsWith('/api/v1/') && bearerAuth.attempted;
+        if (bearer && req.headers.origin !== undefined)
+          fail('SCOPE_DENIED', 'Local bearer requests must omit Origin.');
         const cookie =
           (req.headers.cookie ?? '')
             .split(';')
             .map((s) => s.trim())
             .find((s) => s.startsWith(this.cookieName + '='))
             ?.slice(this.cookieName.length + 1) ?? '';
-        if (!this.session || !equal(cookie, this.session))
+        if (!this.session || (bearer ? !equal(bearerAuth.token, this.tuiToken)
+          : url.pathname.startsWith('/api/v1/tui/') || !equal(cookie, this.session)))
           fail('AUTH_REQUIRED', 'Open this workbench using its private launch link.');
+        if (url.pathname !== '/api/v1/tui/status') this.trackHttpRequest(res);
         if (this.activationGate) {
           if (url.pathname === '/api/v1/beta/activation-status' && req.method === 'GET') {
             json(200, this.activationGate.status());
@@ -655,7 +731,35 @@ export class WorkbenchServer {
             );
           if (req.headers['x-crossnode-control'] !== '1')
             fail('SCOPE_DENIED', 'Control requests require a same-origin client.');
+          if (req.method === 'GET' && url.pathname === '/api/v1/tui/status') {
+            const activeWork = this.hasActiveWork();
+            this.idleDurationMs(activeWork);
+            json(200, {
+              ...this.runtime, can_stop_idle: !!this.stopIdleDaemon,
+              pid: process.pid, mode: this.mode, endpoint: this.endpoint,
+              active_ws_clients: this.wsTransport.connectionCount() + this.previewSockets, active_clients: this.activeClientCount(),
+              active_work: activeWork,
+              idle_since: this.idleStart === null ? null : new Date(performance.timeOrigin + this.idleStart).toISOString(),
+            });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/v1/tui/stop-idle') {
+            // Only this authenticated request may be in flight. Recheck here so
+            // an intervening client or turn wins over a desktop handoff.
+            if (!this.stopIdleDaemon || this.activeHttpRequests !== 1 ||
+                this.activeClientCount() || this.backend.hasHeadlessActiveWork())
+              fail('BUSY', 'Host is not an idle daemon.');
+            json(200, { stopping: true });
+            this.stopIdleDaemon();
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/api/v1/tui/launch-code') {
+            const launch_url = this.issueLaunchLink();
+            json(200, { code: launch_url.slice(launch_url.lastIndexOf('/') + 1), launch_url });
+            return;
+          }
           if(req.method==='GET' && url.pathname==='/api/v1/browser-stream') {
+            this.trackStream(res);
             await this.browserStreams.open(this.backend,url,res,this.rpcGuard);
             return;
           }
@@ -688,6 +792,7 @@ export class WorkbenchServer {
               'Content-Type': 'text/event-stream; charset=utf-8',
               Connection: 'keep-alive',
             });
+            this.trackStream(res);
             res.flushHeaders();
             res.write(': connected\n\n');
             type LiveMuxChannel = {
@@ -1076,6 +1181,7 @@ export class WorkbenchServer {
               'Content-Type': 'text/event-stream; charset=utf-8',
               Connection: 'keep-alive',
             });
+            this.trackStream(res);
             res.flushHeaders();
             res.write(': connected\n\n');
             let pumping = false;
@@ -1230,7 +1336,7 @@ export class WorkbenchServer {
             return;
           }
           if (url.pathname === '/api/v1/attachments/upload' && req.method === 'POST') {
-            if (req.headers.origin !== this.endpoint)
+            if (!bearer && req.headers.origin !== this.endpoint)
               fail('SCOPE_DENIED', 'Attachment uploads require a same-origin request.');
             const rawRequestId =
               (typeof req.headers['x-crossnode-request-id'] === 'string'
@@ -1327,7 +1433,7 @@ export class WorkbenchServer {
           }
           if (
             req.method !== 'POST' ||
-            req.headers.origin !== this.endpoint ||
+            (!bearer && req.headers.origin !== this.endpoint) ||
             req.headers['content-type'] !== 'application/json'
           )
             fail('SCOPE_DENIED', 'Control writes require same-origin JSON.');
@@ -1778,14 +1884,27 @@ export class WorkbenchServer {
     });
     server.on('upgrade',(req,socket,head)=>{
       // WebSocket upgrades do not pass through the HTTP request handler.
-      // Require both our HttpOnly Owner cookie and the exact originating page.
+      const bearerAuth = this.parseBearerAuth(req.headers.authorization);
+      const bearer = bearerAuth.attempted;
+      const authorizedBearer = req.headers.origin === undefined &&
+        req.url?.split('?')[0] === '/api/v1/ws' && equal(bearerAuth.token, this.tuiToken);
       const cookie=(req.headers.cookie??'').split(';').map(value=>value.trim())
         .find(value=>value.startsWith(this.cookieName+'='))?.slice(this.cookieName.length+1)??'';
-      if(!this.endpoint || req.method!=='GET' || req.headers.host!==new URL(this.endpoint).host || req.headers.origin!==this.endpoint || !this.session || !equal(cookie,this.session) || (this.activationGate && !this.activationGate.isUnlocked())){
+      const authorized = bearer ? authorizedBearer : req.headers.origin === this.endpoint && equal(cookie, this.session);
+      if (!this.endpoint || req.method !== 'GET' || req.headers.host !== new URL(this.endpoint).host ||
+          !this.session || !authorized || (this.activationGate && !this.activationGate.isUnlocked())) {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;
       }
       socket.on('error',()=>{});
       const upgradeUrl = new URL(req.url ?? '/', this.endpoint);
+      if (upgradeUrl.pathname !== '/api/v1/ws') {
+        this.previewSockets++;
+        this.clientChanged();
+        socket.once('close', () => {
+          this.previewSockets--;
+          this.clientChanged();
+        });
+      }
       const upgradePromise =
         upgradeUrl.pathname === '/api/v1/ws'
           ? this.wsTransport.upgrade(this.backend, req, socket, head, this.rpcGuard)

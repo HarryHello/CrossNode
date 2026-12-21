@@ -3,6 +3,13 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Host, readConfig } from '../packages/p0-host/src/host.ts';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { CrossnodeError } from '../packages/contracts/src/index.ts';
+import { runtimeIdentity, sameRuntime, type RuntimeIdentity, readDaemonEndpoint, isPidAlive, writeDaemonEndpoint, removeOwnedDaemonEndpoint } from '../packages/workbench/daemon-endpoint.ts';
 import { WorkbenchServer } from '../packages/workbench/server.ts';
 import { BetaActivationGate } from '../packages/workbench/beta-activation-gate.ts';
 import { resolveDefaultWorkbenchConfig } from './workbench-storage.ts';
@@ -14,17 +21,104 @@ import { NativeBrowserRuntime } from '../packages/coordinator/src/native-browser
 import { NativeDesktopTransport } from '../packages/coordinator/src/native-desktop-transport.ts';
 import { NativeUpdateControl } from '../packages/coordinator/src/native-update-control.ts';
 import { ApplicationConnectionLease } from '../packages/connection-service/src/application.ts';
-import { acquireDesktopLock, acquireHostLock } from '../packages/p0-host/src/lock.ts';
+import { type HostLock, acquireDesktopLock, acquireHostLock } from '../packages/p0-host/src/lock.ts';
 import {
   closeProtectedArchive,
   getProtectedArchive,
   isProtectedRuntime,
 } from '../packages/platform/src/protected-runtime.ts';
 
+// On macOS the shell owns this child and its pipes, never the pre-existing daemon.
+async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
+  const record = await readDaemonEndpoint(stateDir);
+  if (!record || record.mode !== 'headless' || !isPidAlive(record.pid)) return false;
+  const lock = JSON.parse(await fs.readFile(path.join(stateDir, 'workbench-runtime', 'host.lock'), 'utf8'));
+  if (lock.pid !== record.pid) return false;
+  const headers = { Authorization: 'Bearer ' + record.token, 'X-Crossnode-Control': '1' };
+  const request = async (route: string, method: string) => {
+    const result = await fetch(record.endpoint + '/api/v1/tui/' + route, {
+      method, headers, redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!result.ok) throw new Error('Desktop attach ' + route + ' failed: HTTP ' + result.status);
+    return result.json();
+  };
+  const status = await request('status', 'GET');
+  if (status.pid !== record.pid || status.mode !== record.mode || status.endpoint !== record.endpoint)
+    return false;
+
+  if (!sameRuntime(runtime, status) ||
+      !sameRuntime(runtime, { ...record, version: record.runtime_version })) {
+    const mismatch = '后台 Host PID ' + record.pid + ' 与桌面版版本或构建不一致（' +
+      (status.version ?? '旧版') + ' / ' + runtime.version + '）。';
+    const busy = new Error(mismatch + '仍有客户端或任务，或无法确认空闲。请结束任务并关闭旧客户端后重试。');
+    if (status.active_clients !== 0 || status.active_work !== false) throw busy;
+    if (status.can_stop_idle === true) {
+      await request('stop-idle', 'POST').catch(() => { throw busy; });
+    } else {
+      // Legacy Hosts have no atomic stop-idle API. Never signal an arbitrary
+      // PID taken from a stale endpoint, or a manually started workbench.
+      if (status.can_stop_idle !== undefined) throw busy;
+      const owner = await promisify(execFile)('/bin/ps',
+        ['-ww', '-p', String(record.pid), '-o', 'uid=,command='], { timeout: 2000 })
+        .then(({ stdout }) => stdout.trim(), () => '');
+      if (Number(owner.split(/\s+/)[0]) !== process.getuid?.() ||
+          !/\/(?:workbench-host\.mjs|workbench\.ts) --headless-daemon(?:\s|$)/.test(owner)) throw busy;
+      const latest = await request('status', 'GET');
+      if (latest.pid !== record.pid || latest.mode !== 'headless' || latest.endpoint !== record.endpoint ||
+          latest.active_clients !== 0 || latest.active_work !== false) throw busy;
+      process.kill(record.pid, 'SIGTERM');
+    }
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+      try { await fs.stat(path.join(stateDir, 'workbench-runtime', 'host.lock')); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+      await delay(50);
+    }
+    throw new Error(mismatch + '旧 Host 尚未释放锁，请稍后重试。');
+  }
+
+  // Hold a client connection across WebView loads and observe daemon shutdown.
+  const socket = new WebSocket(record.endpoint.replace('http:', 'ws:') + '/api/v1/ws', {
+    headers, handshakeTimeout: 5000,
+  });
+  const detach = () => {
+    process.stdin.pause();
+    socket.terminate();
+  };
+  try {
+    await once(socket, 'open');
+    socket.on('error', detach);
+    socket.once('close', () => process.stdin.pause());
+    const { code, launch_url } = await request('launch-code', 'POST');
+    if (socket.readyState !== WebSocket.OPEN || typeof code !== 'string' || !/^[\w-]+$/.test(code) ||
+        launch_url !== record.endpoint + '/launch/' + code)
+      throw new Error('Invalid desktop attachment response.');
+    process.stdin.once('end', detach).once('error', detach);
+    process.stdout.once('error', detach);
+    process.stdin.setEncoding('utf8');
+    let input = '';
+    process.stdin.on('data', chunk => {
+      input += chunk;
+      const lines = input.split('\n');
+      input = lines.pop()!;
+      if (lines.some(line => line.trim() === 'shutdown')) detach();
+    });
+    console.log(JSON.stringify({ desktop_launch: launch_url }));
+    return true;
+  } catch (error) {
+    detach();
+    throw error;
+  }
+}
+
 async function main() {
 const startupEntry = performance.now();
 const nodeBootMs = Math.round(process.uptime() * 1000);
 const root = fileURLToPath(new URL('..', import.meta.url));
+const runtime = runtimeIdentity(root);
 const installed = process.env.CROSSNODE_PACKAGED === '1';
 const browser = process.platform === 'linux' && process.argv.includes('--browser');
 if (installed && process.platform === 'linux' && !process.env.CROSSNODE_INSTALLED_DATA)
@@ -48,7 +142,21 @@ const configReady = performance.now();
 const applicationState = path.join(config.state_dir, 'workbench-runtime');
 await fs.mkdir(applicationState, { recursive: true, mode: 0o700 });
 const desktop = !browser && process.argv.includes('--desktop');
-const applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
+const daemon = !browser && !desktop && process.argv.includes('--headless-daemon');
+const idleIndex = process.argv.indexOf('--idle-exit-ms');
+const idleExitMs = idleIndex < 0 ? 30_000 : Number(process.argv[idleIndex + 1]);
+if (daemon && (!Number.isFinite(idleExitMs) || idleExitMs < 0))
+  throw new Error('--idle-exit-ms requires a non-negative duration.');
+const mode = desktop ? 'desktop' : 'headless';
+let applicationLock: HostLock;
+try {
+  applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
+} catch (error) {
+  if (!desktop || process.platform !== 'darwin' || isProtectedRuntime() ||
+      !(error instanceof CrossnodeError) || error.code !== 'BUSY') throw error;
+  if (await attachMacDesktop(config.state_dir, runtime)) return;
+  applicationLock = await acquireDesktopLock(applicationState);
+}
 const appLockReady = performance.now();
 let host: Host;
 try { host = await Host.open(config); }
@@ -85,13 +193,13 @@ const activationGate = protectedArchive
   : undefined;
 const server = new WorkbenchServer(
   host,
-  previewAssets
+  { mode, runtime, stopIdleDaemon: daemon ? () => { void stop(); } : undefined, ...(previewAssets
     ? { assetsRoot: path.resolve(previewAssets) }
     : protectedArchive
       ? { protectedArchive, ...(activationGate ? { activationGate } : {}) }
       : installed
         ? { assetsRoot: path.join(root, 'dist/workbench') }
-        : {},
+        : {}) },
 );
 serverRef = server;
 // Only the matching desktop shell speaks this private protocol. No public CDP port.
@@ -120,6 +228,7 @@ const preferredPort =
         10000)
     : undefined;
 const launch = await server.listen(preferredPort ? { preferredPort } : {});
+let idleTimer: ReturnType<typeof setInterval> | undefined;
 const actualPort = Number(new URL(launch.endpoint).port);
 const serverListenReady = performance.now();
 // Saved server logins restore task transports even when no bridge is registered.
@@ -188,11 +297,21 @@ async function shutdownStep<T>(stage: string, operation: () => Promise<T>): Prom
 server.backend.onShutdownStage = shutdownStage;
 function stop(): Promise<void> {
   return (stopping ??= (async () => {
+    clearInterval(idleTimer);
     shutdownStarted = performance.now();
+    // Leave this unref'ed after cleanup to cover leaked handles as well as
+    // a stalled shutdown step. It never prolongs a normal exit.
+    setTimeout(() => {
+      console.error(JSON.stringify({ lifecycle: 'shutdown', stage: 'forced_exit',
+        elapsed_ms: Math.round(performance.now() - shutdownStarted!),
+        resources: process.getActiveResourcesInfo() }));
+      process.exit(1);
+    }, 10_000).unref();
     shutdownStage('request', 'begin');
     // Cancelling recovery precedes backend teardown; the Host remains available
     // until application-bound bridge workers and owned backend work have stopped.
     const results = await Promise.allSettled([
+      shutdownStep('daemon.remove', () => removeOwnedDaemonEndpoint(config.state_dir, process.pid, server.getTuiToken())),
       shutdownStep('mobile.close', async () => server.backend.mobile?.close()),
       ...(ownerWindow ? [shutdownStep('owner.close', () => ownerWindow!.close())] : []),
     ]);
@@ -233,6 +352,23 @@ function stop(): Promise<void> {
     checkExit.unref();
     process.once('exit', () => shutdownStage('process.exit', 'end'));
   })());
+}
+try {
+  await writeDaemonEndpoint(config.state_dir, {
+    version: 1, pid: process.pid, mode, endpoint: launch.endpoint,
+    runtime_version: runtime.version, build_id: runtime.build_id, runtime_root: runtime.runtime_root,
+    active_clients: server.activeClientCount(), active_work: server.hasActiveWork(),
+    token: server.getTuiToken(), started_at: new Date().toISOString(),
+  });
+} catch (error) {
+  await stop();
+  throw error;
+}
+if (daemon) {
+  server.idleDurationMs();
+  idleTimer = setInterval(() => {
+    if (server.idleDurationMs() > idleExitMs) void stop();
+  }, 5000);
 }
 process.once('SIGINT', () => void stop());
 void applicationLock.lost?.then(() => void stop());

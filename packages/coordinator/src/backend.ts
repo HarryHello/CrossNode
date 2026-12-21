@@ -2461,6 +2461,35 @@ export class Backend {
   }
   /** The initial state Host may belong to a project removed before this launch. */
   async initialize(): Promise<void> { await this.startup; }
+  hasActiveWork(): boolean {
+    return this.hasWork(false);
+  }
+
+  hasHeadlessActiveWork(): boolean {
+    // Idle prewarms live in conversationRuntimes, outside sessions.live.
+    // sessions.close() drains that pool along with the rest of the backend.
+    return this.updates.gated || this.hasWork(true);
+  }
+
+  private hasWork(headless: boolean): boolean {
+    if (this.updateBlockers().length) return true;
+    if (this.db.prepare("SELECT 1 FROM teams WHERE status='running' LIMIT 1").get()) return true;
+    // Settled coordinators transition to waiting_for_user with no active session.
+    if (this.db.prepare(`SELECT 1 FROM swarm_members
+      WHERE member_state IN ('spawning','queued','working','killing')
+        OR (member_state='waiting_for_user' AND (?=0 OR active_session_id IS NOT NULL))
+        OR (?=1 AND member_state='waiting' AND active_session_id IS NOT NULL)
+      LIMIT 1`).get(Number(headless), Number(headless))) return true;
+    if (!this.conversations.isUsageLimitAutoContinueEnabled?.()) return false;
+    for (const row of this.db.prepare(`
+      SELECT id FROM conversations WHERE deleted_at IS NULL AND archived_at IS NULL
+      AND EXISTS (SELECT 1 FROM conversation_turns WHERE conversation_id=conversations.id AND status='failed')
+    `).iterate()) {
+      if (this.conversations.usageLimitContinue.isHolding(String(row.id))) return true;
+    }
+    return false;
+  }
+
   private updateBlockers(): UpdateBlocker[] {
     const blockers: UpdateBlocker[] = [];
     const add = (code: string, count: number, message: string) => { if (count) blockers.push({ code, count, message }); };
