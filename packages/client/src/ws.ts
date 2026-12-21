@@ -30,7 +30,8 @@ export type WorkbenchWsClientOptions = {
   pongTimeoutMs?: number;
   degradedCooldownMs?: number;
   initialBatchMs?: number;
-  createWebSocket?: (url: string) => WebSocket;
+  bearerToken?: string;
+  createWebSocket?: (url: string, headers?: Record<string, string>) => WebSocket;
 };
 
 export type WsRpcRawResponse = {
@@ -217,7 +218,8 @@ export class WorkbenchWsClient {
   private readonly pongTimeoutMs: number;
   private readonly degradedCooldownMs: number;
   private readonly initialBatchMs: number;
-  private readonly createWebSocket: (url: string) => WebSocket;
+  private readonly createWebSocket: NonNullable<WorkbenchWsClientOptions['createWebSocket']>;
+  private readonly headers?: Record<string, string>;
 
   private connection: ActiveWsConnection | null = null;
   private channels = new Map<string, ChannelEntry>();
@@ -245,6 +247,7 @@ export class WorkbenchWsClient {
     this.pongTimeoutMs = options.pongTimeoutMs ?? PONG_TIMEOUT_MS;
     this.degradedCooldownMs = options.degradedCooldownMs ?? DEGRADED_COOLDOWN_MS;
     this.initialBatchMs = options.initialBatchMs ?? INITIAL_BATCH_MS;
+    if (options.bearerToken) this.headers = { Authorization: 'Bearer ' + options.bearerToken };
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
   }
 
@@ -463,7 +466,7 @@ export class WorkbenchWsClient {
     const url = buildWorkbenchWsUrl(this.base);
     let ws: WebSocket;
     try {
-      ws = this.createWebSocket(url);
+      ws = this.createWebSocket(url, this.headers);
     } catch {
       this.markDegraded();
       throw new WsFallbackError('Failed to construct WebSocket client.');
