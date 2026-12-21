@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
+import { resolveLocalRunnerSpawn } from '../../platform/src/protected-runtime.ts';
 import { agentProfileSchema } from './profile.ts';
 import { runtimeSettings } from './runtime-settings.ts';
 import { nativeAgentEnvironment } from './native-config.ts';
@@ -266,14 +267,19 @@ async function testAgent(input: TestInput) {
       );
       abort.signal.throwIfAborted();
       await fs.writeFile(marker, '', { flag: 'wx', mode: 0o600 });
+      const denyToolsTarget = resolveLocalRunnerSpawn(
+        'crossnode-agent-test',
+        ['--deny-tools'],
+        path.resolve(process.argv[1]),
+      );
       const config =
         input.profile.provider === 'claude'
           ? { mcpServers: {} }
           : {
               mcpServers: {
                 crossnode: {
-                  command: process.execPath,
-                  args: [path.resolve(process.argv[1]), '--deny-tools'],
+                  command: denyToolsTarget.executable,
+                  args: denyToolsTarget.args,
                   env: { CROSSNODE_BRIDGE_CONFIG: marker },
                 },
               },

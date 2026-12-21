@@ -1,15 +1,14 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ClientChannel, SFTPWrapper } from 'ssh2';
 import { z } from 'zod';
 import { id, fail, publicError } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import { hash, canonical } from '../../p0-host/src/hash.ts';
-import { localAgentExecution } from './local-agent-execution.ts';
 import {
   readRemoteBundleBytes,
   resolveLocalRunnerSpawn,
@@ -25,6 +24,7 @@ import { execRemoteNodeChannel, WINDOWS_LOGON_EXEC_FAILED_EXIT } from './windows
 import { windowsSessionDirectoryCommands } from './windows-session-directory.ts';
 import { buildWindowsAclCommand } from './windows-acl.ts';
 import { probeAgentProfile } from './agent-runtime.ts';
+import { localAgentExecution } from './local-agent-execution.ts';
 import { draftAgentProfileSchema, prepareDraftAgentProfile } from './agent-draft.ts';
 import type { PreparedAgentDraft } from './agent-draft.ts';
 import { agentTestTimeoutSchema } from '../../agent-host/src/agent-test-timeout.ts';
@@ -311,7 +311,6 @@ export class AgentConnectionTests {
       state.abort.abort();
       state.stop?.();
     });
-    const directory = path.join(this.directory, record.id);
     let cleanup: (() => Promise<void>) | undefined;
     let acceptingFrames = true;
     const ownedChannels = new Set<ClientChannel>();
@@ -435,10 +434,10 @@ export class AgentConnectionTests {
         record.state = 'succeeded';
         return;
       }
-      const runner = await readRemoteBundleBytes(
-        'crossnode-agent-test.mjs',
+      const runnerPath = fileURLToPath(
         new URL('../../../dist/remote/crossnode-agent-test.mjs', import.meta.url),
       );
+      const runner = await readRemoteBundleBytes('crossnode-agent-test.mjs', runnerPath);
       if (runner.length > 4 * 1024 * 1024) fail('OUTPUT_LIMIT', 'Agent test runner is too large.');
       const input = JSON.stringify({
         profile: { ...draft.profile, executable: draft.resolved_executable },
@@ -490,14 +489,23 @@ export class AgentConnectionTests {
         if (!['win32', 'darwin', 'linux'].includes(process.platform))
           fail('UNSUPPORTED', 'Local Agent tests require Windows, macOS, or Linux.');
         await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-        const rootStat = await fs.lstat(this.directory);
+        // Resolve aliases such as macOS /var at the parent of the private test root.
+        const root =
+          process.platform === 'win32'
+            ? this.directory
+            : path.join(
+                await fs.realpath(path.dirname(this.directory)),
+                path.basename(this.directory),
+              );
+        const rootStat = await fs.lstat(root);
         if (
           !rootStat.isDirectory() ||
           rootStat.isSymbolicLink() ||
-          path.relative(this.directory, await fs.realpath(this.directory)) !== ''
+          path.relative(root, await fs.realpath(root)) !== ''
         )
           fail('SCOPE_DENIED', 'Agent test root must be a real private directory.');
-        await secureDirectory(this.directory);
+        await secureDirectory(root);
+        const directory = path.join(root, record.id);
         await fs.mkdir(directory, { mode: 0o700 });
         const directoryStat = await fs.lstat(directory);
         if (
@@ -508,37 +516,44 @@ export class AgentConnectionTests {
           fail('SCOPE_DENIED', 'Agent test directory changed.');
         cleanup = async () => {
           const real = await fs.realpath(directory);
-          if (!inside(this.directory, real) || path.relative(directory, real) !== '')
+          if (!inside(root, real) || path.relative(directory, real) !== '')
             fail('SCOPE_DENIED', 'Agent test cleanup path changed.');
           await fs.rm(real, { recursive: true });
         };
         const inputFile = path.join(directory, 'input.json');
         await fs.writeFile(inputFile, input, { mode: 0o600, flag: 'wx' });
-        if (state.abort.signal.aborted) throw new Error('Stopped');
-        const testTarget = resolveLocalRunnerSpawn(
-          'crossnode-agent-test',
-          [inputFile],
-          fileURLToPath(new URL('../../../dist/remote/crossnode-agent-test.mjs', import.meta.url)),
-        );
-        const environment = await nativeAgentEnvironment(
-          draft.profile.provider,
-          runtimeSettings(draft.profile),
-          process.env,
-          draft.profile.provider === 'dsh' ? dshNativeResolutionOptions(draft.profile) : undefined,
+        state.abort.signal.throwIfAborted();
+        const environment = await this.bounded(
+          nativeAgentEnvironment(
+            draft.profile.provider,
+            runtimeSettings(draft.profile),
+            process.env,
+            draft.profile.provider === 'dsh'
+              ? dshNativeResolutionOptions(draft.profile)
+              : undefined,
+          ),
+          state.abort.signal,
+          null,
         );
         state.abort.signal.throwIfAborted();
-        const execution = localAgentExecution(testTarget.executable, testTarget.args, directory, environment, collect);
+        const testTarget = resolveLocalRunnerSpawn('crossnode-agent-test', [inputFile], runnerPath);
+        const execution = localAgentExecution(
+          testTarget.executable,
+          testTarget.args,
+          directory,
+          environment,
+          collect,
+        );
         state.submitted = true;
         let forceStop: ReturnType<typeof setTimeout> | undefined;
         state.stop = () => {
           execution.stop();
-          if (process.platform === 'win32') {
-            forceStop ??= setTimeout(() => {
-              if (execution.child.exitCode === null && execution.child.signalCode === null)
-                execution.child.kill();
-            }, 3000);
-            forceStop.unref();
-          }
+          if (process.platform !== 'win32') return;
+          forceStop ??= setTimeout(() => {
+            if (execution.child.exitCode === null && execution.child.signalCode === null)
+              execution.child.kill();
+          }, 3000);
+          forceStop.unref();
         };
         execution.child.once('close', () => clearTimeout(forceStop));
         await this.bounded(
@@ -549,7 +564,7 @@ export class AgentConnectionTests {
             execution.child.once('close', () => resolve());
           }),
           undefined,
-          timeoutMs === null ? null : timeoutMs + 5000,
+          timeoutMs === null ? null : timeoutMs + (process.platform === 'win32' ? 5000 : 15000),
           undefined,
           () => state.stop?.(),
         );
