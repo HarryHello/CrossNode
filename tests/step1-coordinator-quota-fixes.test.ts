@@ -277,6 +277,18 @@ function createSwarmRefreshHarness(options: {
 
   const profiles = new Map([
     [
+      'prof_codex',
+      {
+        id: 'prof_codex',
+        provider: 'codex' as const,
+        node_id: 'local',
+        model: 'codex',
+        reasoning_effort: 'high',
+        revision: 1,
+        native_config: { kind: 'codex', drift_policy: 'auto_refresh' },
+      },
+    ],
+    [
       'prof_claude',
       {
         id: 'prof_claude',
@@ -328,7 +340,7 @@ function createSwarmRefreshHarness(options: {
       get: () => ({ id: 's', status: 'succeeded', events: [] }) as never,
     },
     resolveHostConversation: (convId: string) => ({
-      agent_profile_id: convId === 'conv_dsh' ? 'prof_dsh' : 'prof_claude',
+      agent_profile_id: convId === 'conv_codex' ? 'prof_codex' : convId === 'conv_dsh' ? 'prof_dsh' : 'prof_claude',
       checkout_id: 'primary',
       model: convId === 'conv_dsh' ? 'deepseek-reasoner' : 'claude-opus-4-6',
       reasoning_effort: 'high',
@@ -429,4 +441,18 @@ test('SwarmService reads refreshed DSH profile revision before creating real ses
   assert.deepEqual(h.trace, ['refresh:prof_dsh', 'sessions.create:prof_dsh:rev2']);
   assert.equal(h.createdSessions.length, 1);
   assert.equal(h.createdSessions[0]!.expected_profile_revision, 2);
+});
+
+test('Swarm uses the auto-refreshed Codex profile revision before creating the session', async t => {
+  const h = createSwarmRefreshHarness({
+    useRealSessionCreate: true,
+    onRefresh: async id => { h.profiles.get(id)!.revision++; },
+  });
+  t.after(async () => { await h.service.close(); h.db.close(); });
+  const started = await h.service.ownerInvoke('swarm.start', {
+    project_id: 'proj_1', host_conversation_id: 'conv_codex', prompt: 'Check refreshed profile',
+    permission_ceiling: 'read_only', idempotency_key: 'start_codex_revision',
+  }) as { swarm: { id: string } };
+  await h.service.dispatchMemberTurn(started.swarm.id, SWARM_COORDINATOR_NAME);
+  assert.deepEqual(h.trace, ['refresh:prof_codex', 'sessions.create:prof_codex:rev2']);
 });

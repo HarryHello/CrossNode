@@ -121,7 +121,7 @@ import {
   diagnoseAgentProfile,
 } from './agent-runtime.ts';
 import type { AgentProfile, AgentProfileRecord } from '../../agent-host/src/profile.ts';
-import { agentProfileSchema } from '../../agent-host/src/profile.ts';
+import { agentProfileSchema, autoRefreshNativeConfig } from '../../agent-host/src/profile.ts';
 import { executionHome } from '../../agent-host/src/native-config.ts';
 import { MAX_IMAGE_BYTES } from '../../mcp-bridge/src/content.ts';
 import { Tasks } from './tasks.ts';
@@ -480,7 +480,7 @@ export class Backend {
   private readonly sendGenerations = new Map<string, symbol>();
   cancelUnpublishedSends(id: string) { this.sendGenerations.delete(id); }
   private admission = Promise.resolve();
-  private readonly dshReads = new Map<string, ReturnType<typeof loadAgent>>();
+  private readonly nativeConfigReads = new Map<string, ReturnType<typeof loadAgent>>();
   private reads = new Set<Promise<unknown>>();
   private opening = new Map<string, Promise<Host>>();
   closing = false;
@@ -4314,15 +4314,18 @@ export class Backend {
   async refreshOwnerDshConfiguration(profileId: string) {
     try {
       return await refreshDshAgentConfiguration(this.agentProfiles, profileId,
-        (profile) => {
+        async (profile) => {
+          const auto = autoRefreshNativeConfig(profile.native_config);
+          if (auto) await this.validateAgentStorage(profile);
           // Only coalesce overlapping reads of the exact same configuration.
           const key = hash(canonical([profile, this.agentProfiles.get(profileId).revision,
             profile.node_id === 'local' ? null : nodeRuntimeHash(this.nodes.config(profile.node_id))]));
-          const current = this.dshReads.get(key);
+          const current = this.nativeConfigReads.get(key);
           if (current) return current;
-          const read = loadAgent({profile},this.nodes,undefined,{signal:this.shutdownAbort.signal});
-          this.dshReads.set(key,read);
-          const release = () => { this.dshReads.delete(key); };
+          const read = loadAgent({ profile, include_catalog: !auto }, this.nodes, undefined,
+            { signal: this.shutdownAbort.signal });
+          this.nativeConfigReads.set(key,read);
+          const release = () => { this.nativeConfigReads.delete(key); };
           void read.then(release,release);
           return read;
         });
@@ -4364,12 +4367,15 @@ export class Backend {
     const native = profile.native_config;
     if (profile.dsh) references.push(profile.dsh.home);
     if (native?.kind === 'dsh') references.push((native.provider_file ?? native.home)!);
-    if (profile.provider === 'codex')
-      references.push(
-        native?.kind === 'codex' && native.home
-          ? native.home
-          : path.join(executionHome().directory, '.codex'),
-      );
+    if (profile.provider === 'codex') {
+      const home = native?.kind === 'codex' && native.home
+        ? native.home : path.join(executionHome().directory, '.codex');
+      references.push(home);
+      if (native?.kind === 'codex' && native.drift_policy === 'auto_refresh') {
+        references.push(path.join(home, 'config.toml'));
+        if (native.profile) references.push(path.join(home, native.profile + '.config.toml'));
+      }
+    }
     if (profile.provider === 'claude')
       references.push(
         native?.kind === 'claude'

@@ -1,3 +1,4 @@
+import { stableConfigRead } from './stable-config-read.ts';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from '../../contracts/src/index.ts';
@@ -9,6 +10,10 @@ import { readBoundedRegularText } from './bounded-regular-text.ts';
 
 /** Data only: never boot a profile, import plugins or evaluate native configuration. */
 export async function readNativeYaml(file: string, optional = false): Promise<any> {
+  return stableConfigRead([file], () => readYamlOnce(file, optional));
+}
+
+async function readYamlOnce(file: string, optional: boolean) {
   let text: string | null;
   try {
     text = await readBoundedRegularText(file, 1024 * 1024, { rejectSymlinks: true });

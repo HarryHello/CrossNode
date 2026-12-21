@@ -111,6 +111,8 @@ export async function runtimeConfigurationSnapshot(input: RuntimeConfigurationIn
   } else if (input.provider === 'claude') {
     const directory = native?.kind === 'claude' ? native.config_dir : path.join(home, '.claude');
     claudeCredentials = path.join(directory, '.credentials.json');
+    // Claude may re-permission or lock its credential store; ctime alone is not a config change.
+    omitCtime.add(claudeCredentials);
     for (const name of ['settings.json', 'settings.local.json', '.credentials.json'])
       files.add(path.join(directory, name));
   } else if (input.provider === 'antigravity') {

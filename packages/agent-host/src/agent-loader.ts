@@ -210,6 +210,9 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
     const dshOptions = dshNativeResolutionOptions(profile);
     const previous = profile.native_config?.kind === 'dsh' ? profile.native_config : undefined;
     let dshProfileData: Awaited<ReturnType<typeof readDshNativeProfile>> | undefined;
+    // Rebuild admitted route keys from this catalogue. A retired credential
+    // reference must not become an unfiltered environment variable.
+    if (previous?.drift_policy === 'auto_refresh') profile.environment_keys = [];
     if (previous?.provider_file) {
       const selected = await readDshProviderReference(previous, false, dshOptions);
       profile.native_config = { ...previous, provider_sha256: selected.contentHash };
@@ -251,12 +254,16 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
           }
         }
       }
-      const provider = previous?.provider ?? dshProfileData.defaults.provider;
+      const retiredRoute = previous?.drift_policy === 'auto_refresh' &&
+        !Object.hasOwn(dshProfileData.providers, previous.provider);
+      const provider = retiredRoute ? dshProfileData.defaults.provider : previous?.provider ?? dshProfileData.defaults.provider;
+      if (retiredRoute && profile.model_provider === previous.provider) profile.model_provider = provider;
       if (provider && dshProfileData.providers[provider]) {
         const native = nativeConfigSchema.parse({
           kind: 'dsh',
           home,
           profile: nativeProfile,
+          ...(previous?.drift_policy ? { drift_policy: previous.drift_policy } : {}),
           provider,
         });
         if (native.kind !== 'dsh') throw new Error('Invalid DSH reference.');
@@ -305,7 +312,8 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
       profile.native_config?.kind === 'codex'
         ? profile.native_config.home
         : (process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'));
-    if (home && (await fs.stat(home).catch(() => null))?.isDirectory()) {
+    if ((profile.native_config?.kind === 'codex' && profile.native_config.drift_policy === 'auto_refresh') ||
+        (home && (await fs.stat(home).catch(() => null))?.isDirectory())) {
       const native =
         profile.native_config?.kind === 'codex'
           ? profile.native_config

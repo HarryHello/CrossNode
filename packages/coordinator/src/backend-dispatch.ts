@@ -25,7 +25,7 @@ import {
   prospectiveDirectory,
   diagnoseAgentProfile,
 } from './agent-runtime.ts';
-import type { AgentProfile, AgentProfileRecord } from '../../agent-host/src/profile.ts';
+import { autoRefreshNativeConfig, type AgentProfile, type AgentProfileRecord } from '../../agent-host/src/profile.ts';
 import {
   defaultServiceDirectory,
   serviceCall,
@@ -1214,7 +1214,12 @@ export async function dispatchManagementProcedure(
     if (!backend.db.prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?').get(p.id, p.idempotency_key)) {
       backend.assertSessionGrantProject(p.project_id, p.grant_id);
       const profile = p.agent_profile_id ? backend.agentProfiles.get(p.agent_profile_id) : undefined;
-      if (profile) await backend.validateAgentStorage(profile);
+      if (profile) {
+        if (autoRefreshNativeConfig(profile.native_config) &&
+            backend.agentProfiles.matchesExecutionRevision(profile, p.expected_profile_revision))
+          await backend.refreshOwnerDshConfiguration(profile.id);
+        else await backend.validateAgentStorage(profile);
+      }
       await backend.extensions.probeForTurn({
         project_id: p.project_id, session_id: p.id, provider: profile?.provider ?? p.provider,
         agent_profile_id: profile?.id, extension_ids: p.extension_ids, disabled_extension_ids: p.disabled_extension_ids,

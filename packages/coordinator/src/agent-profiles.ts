@@ -5,6 +5,7 @@ import { canonical } from '../../p0-host/src/hash.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import {
   agentProfileSchema,
+  autoRefreshNativeConfig,
   agentProfileUpdateSchema,
   agentProfileArchiveSchema,
 } from '../../agent-host/src/profile.ts';
@@ -19,6 +20,27 @@ export function withoutDshConfigurationPins<T extends Pick<AgentProfile, 'provid
   if (profile.provider !== 'dsh' || profile.native_config?.kind !== 'dsh') return profile;
   const { provider_sha256: _providerPin, catalog_sha256: _catalogPin, ...native } = profile.native_config;
   return { ...profile, native_config: native };
+}
+
+/** Compare the fields the loader cannot refresh. Never collapse a different node,
+ * source directory, controlled home, model or permission selection. */
+function refreshIdentity(profile: Omit<AgentProfile, 'name'>, auto: boolean) {
+  const native = profile.native_config;
+  if (native?.kind === 'codex') {
+    const { drift_policy: _policy, config_sha256, ...source } = native;
+    return { ...profile, native_config: auto ? source : { ...source, config_sha256 } };
+  }
+  if (native?.kind !== 'dsh') return profile;
+  const { drift_policy: _policy, provider_sha256: _pin, catalog_sha256: _catalog, ...source } = native;
+  if (!auto) return { ...profile, native_config: source };
+  const { executable: _exe, executable_args: _args, environment_keys: _keys, model_provider: _route, ...fixed } = profile;
+  const { provider: _provider, ...reference } = source;
+  return { ...fixed, native_config: reference, dsh: profile.dsh && { ...profile.dsh, provider: undefined } };
+}
+
+export function sameRefreshIdentity(previous: Omit<AgentProfile, 'name'>, current: Omit<AgentProfile, 'name'>) {
+  const auto = autoRefreshNativeConfig(current.native_config);
+  return canonical(refreshIdentity(previous, auto)) === canonical(refreshIdentity(current, auto));
 }
 
 export class AgentProfiles {
@@ -133,7 +155,7 @@ export class AgentProfiles {
     const { name: _previousName, ...previous } = agentProfileSchema.parse(JSON.parse(String(row.config_json)));
     const { name: _name, revision: _revision, created_at: _created, updated_at: _updated,
       archived_at: _archived, ...execution } = current;
-    return canonical(withoutDshConfigurationPins(previous)) === canonical(withoutDshConfigurationPins(execution));
+    return sameRefreshIdentity(previous, execution);
   }
 
   /** Historical metadata revisions can reproduce an existing continuation binding verbatim. */
@@ -141,12 +163,11 @@ export class AgentProfiles {
     if (current.archived_at) return [];
     const { name: _name, revision: _revision, created_at: _created, updated_at: _updated,
       archived_at: _archived, ...execution } = current;
-    const expected = canonical(withoutDshConfigurationPins(execution));
     return this.db.prepare(
       'SELECT revision,config_json FROM agent_profile_revisions WHERE profile_id=? AND archived_at IS NULL ORDER BY revision DESC',
     ).all(current.id).filter(row => {
       const { name: _oldName, ...previous } = agentProfileSchema.parse(JSON.parse(String(row.config_json)));
-      return canonical(withoutDshConfigurationPins(previous)) === expected;
+      return sameRefreshIdentity(previous, execution);
     }).map(row => Number(row.revision));
   }
 

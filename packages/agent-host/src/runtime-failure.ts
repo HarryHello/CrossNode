@@ -100,6 +100,10 @@ const causes: Record<string, {reason: string; message: string}> = {
   NATIVE_PROVIDER_UNAVAILABLE: {reason: 'configuration_unavailable', message: 'Agent 选定的模型服务配置不可用，请重新加载 Agent。'},
   ENVIRONMENT_UNAVAILABLE: {reason: 'environment_unavailable', message: 'Agent 所需的认证环境不可用，请检查其原生配置。'},
   NATIVE_CONFIG_INVALID: {reason: 'configuration_invalid', message: 'Agent 的原生配置无法读取，请检查配置内容。'},
+  NATIVE_CONFIGURATION_CHANGED: {
+    reason: 'configuration_changed_during_preparation',
+    message: '常驻 Agent 的配置在推理准备期间发生变化，本轮消息尚未提交，原常驻实例已关闭；可直接重试。',
+  },
   NATIVE_CONFIG_UNPINNED: {reason: 'configuration_changed', message: 'Agent 的原生配置已经变更，请重新加载 Agent。'},
   VERSION_CONFLICT: {reason: 'configuration_changed', message: 'Agent 的配置已经变更，请重新加载 Agent。'},
   INVALID_CONFIG: {reason: 'configuration_invalid', message: 'Agent 的运行配置不完整或不兼容，请重新加载 Agent。'},

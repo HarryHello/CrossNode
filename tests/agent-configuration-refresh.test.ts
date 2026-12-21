@@ -176,3 +176,103 @@ test('pin refresh preserves immutable resume evidence and still rejects changed 
   assert.ok(comparison.changed_fields.includes('runtime.native_config.connection'));
   assert.equal(JSON.stringify({ previous, previousEvidence }), frozen);
 });
+
+test('Codex auto-refresh pins local config before creation and preserves old session identity', async t => {
+  const f = await setup(t);
+  const home = path.join(f.directory, 'codex-home');
+  await fs.mkdir(home);
+  const file = path.join(home, 'config.toml');
+  await fs.writeFile(file, 'approval_policy="never"');
+  const executable = path.join(f.directory, process.platform === 'win32' ? 'codex.exe' : 'codex');
+  await fs.writeFile(executable, Buffer.from(process.platform === 'win32' ? '4d5a0000' : '7f454c46', 'hex'), { mode: 0o755 });
+  const profile = agentProfileSchema.parse({
+    id: 'auto-codex', name: 'Auto Codex', node_id: 'local', provider: 'codex',
+    executable, native_config: { kind: 'codex', home, drift_policy: 'auto_refresh' },
+  });
+  const store = f.backend.agentProfiles;
+  const before = store.create(profile);
+  const previous = previewAgentProfile(before, f.backend.nodes);
+  await f.call('conversations.create', {
+    id: 'codex-auto-chat', project_id: f.host.config.workspace.id,
+    agent_profile_id: profile.id, expected_profile_revision: before.revision,
+  });
+  const pinned = store.get(profile.id);
+  assert.equal(pinned.revision, 2);
+  assert.ok(pinned.native_config?.kind === 'codex' && pinned.native_config.config_sha256);
+  assert.equal(compareRuntimeCompatibility(previous, previewAgentProfile(pinned, f.backend.nodes)).compatible, true);
+  await fs.writeFile(file, 'approval_policy="on-request"');
+  const next = await f.backend.refreshOwnerDshConfiguration(profile.id);
+  assert.equal(next.revision, 3);
+  assert.ok(store.matchesExecutionRevision(next, before.revision));
+  assert.equal(compareRuntimeCompatibility(previewAgentProfile(pinned, f.backend.nodes),
+    previewAgentProfile(next, f.backend.nodes)).compatible, true);
+  assert.equal((await f.backend.refreshOwnerDshConfiguration(profile.id)).revision, 3);
+  await fs.writeFile(file, 'invalid=[');
+  await assert.rejects(f.backend.refreshOwnerDshConfiguration(profile.id), { code: 'NATIVE_CONFIG_INVALID' });
+  assert.equal(store.get(profile.id).revision, 3);
+  const strict = store.update(profile.id, 3, { ...profile, native_config: { kind: 'codex', home } });
+  assert.equal((await f.backend.refreshOwnerDshConfiguration(profile.id)).revision, strict.revision);
+});
+
+test('auto-refresh never imports a project or credential file', async t => {
+  const f = await setup(t);
+  const store = f.backend.agentProfiles;
+  const native = { kind: 'codex', home: f.host.config.workspace.root, drift_policy: 'auto_refresh' };
+  const profile = store.create({ id: 'denied-codex', name: 'Denied', node_id: 'local',
+    provider: 'codex', executable: process.execPath, native_config: native });
+  await assert.rejects(f.backend.refreshOwnerDshConfiguration(profile.id), { code: 'SCOPE_DENIED' });
+  assert.equal(store.get(profile.id).revision, 1);
+  const file = path.join(f.directory, 'credentials.json');
+  await fs.writeFile(file, '{}');
+  store.update(f.profile.id, 1, { ...f.profile, native_config: {
+    kind: 'dsh', provider_file: file, provider: 'route', drift_policy: 'auto_refresh',
+  } });
+  await assert.rejects(f.backend.refreshOwnerDshConfiguration(f.profile.id), { code: 'SCOPE_DENIED' });
+  assert.equal(store.get(f.profile.id).revision, 2);
+});
+
+test('opted-in DSH refreshes endpoint and environment without replacing the conversation store', async t => {
+  const f = await setup(t);
+  const store = f.backend.agentProfiles;
+  const previous = previewAgentProfile(store.get(f.profile.id), f.backend.nodes);
+  const previousEvidence = await captureDshResumeEvidence(previous);
+  store.update(f.profile.id, 1, { ...f.profile, native_config: { ...f.profile.native_config, drift_policy: 'auto_refresh' } });
+  f.provider.baseURL = 'https://different.example/v1';
+  f.provider.apiKeyEnv = 'UPDATED_DSH_KEY';
+  await f.write();
+  const next = await f.backend.refreshOwnerDshConfiguration(f.profile.id);
+  assert.equal(next.revision, 3);
+  assert.deepEqual(next.environment_keys, ['UPDATED_DSH_KEY']);
+  assert.ok(store.matchesExecutionRevision(next, 1));
+  const current = previewAgentProfile(next, f.backend.nodes);
+  const currentEvidence = await captureDshResumeEvidence(current);
+  assert.equal(compareRuntimeCompatibility(previous, current).compatible, true);
+  assert.equal(compareRuntimeCompatibility(previous, current, {
+    dshEvidence: { previous: previousEvidence, current: currentEvidence },
+  }).compatible, true);
+  const moved = store.update(f.profile.id, 3, { ...f.profile, native_config: next.native_config,
+    dsh: { ...f.profile.dsh, home: path.join(f.directory, 'other') } });
+  assert.equal(store.matchesExecutionRevision(moved, 1), false);
+  assert.equal(compareRuntimeCompatibility(previous, previewAgentProfile(moved, f.backend.nodes)).compatible, false);
+});
+
+test('auto-refresh follows a replacement DSH default route only after the old route retires', async t => {
+  const f = await setup(t);
+  const store = f.backend.agentProfiles;
+  const previous = previewAgentProfile(store.get(f.profile.id), f.backend.nodes);
+  store.update(f.profile.id, 1, { ...f.profile, native_config: { ...f.profile.native_config, drift_policy: 'auto_refresh' } });
+  f.defaults.provider = 'replacement';
+  Object.assign(f.providers, { replacement: { ...f.provider, apiKeyEnv: 'NEW_KEY' } });
+  Reflect.deleteProperty(f.providers, 'route');
+  await f.write();
+  const refreshed = await f.backend.refreshOwnerDshConfiguration(f.profile.id);
+  assert.equal(refreshed.model_provider, 'replacement');
+  assert.equal(refreshed.dsh?.provider, 'replacement');
+  assert.deepEqual(refreshed.environment_keys, ['NEW_KEY']);
+  const current = previewAgentProfile(refreshed, f.backend.nodes);
+  assert.equal((await captureDshResumeEvidence(current)).route, 'replacement');
+  assert.equal(compareRuntimeCompatibility(previous, current).compatible, true);
+  await fs.rm(path.join(f.directory, 'installation'), { recursive: true });
+  await assert.rejects(f.backend.refreshOwnerDshConfiguration(f.profile.id));
+  assert.equal(store.get(f.profile.id).revision, refreshed.revision);
+});

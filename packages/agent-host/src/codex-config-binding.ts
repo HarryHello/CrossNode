@@ -59,7 +59,33 @@ function storeNotification(config: TomlTable) {
   return { version, sibling, withVersion };
 }
 
-function layer(bytes: Buffer | null, named: boolean) {
+// Preserve the full installation root, package identity, executable suffix and arguments.
+// A typed digest domain prevents a literal placeholder command matching a managed one.
+function managedNotification(config: TomlTable) {
+  const args = config.notify;
+  if (!Array.isArray(args) || typeof args[0] !== 'string') return;
+  const exe = args[0];
+  if (!path.isAbsolute(exe) || path.normalize(exe) !== exe) return;
+  const normalized = exe.split(path.sep).join('/');
+  const parts = /^(.*\/(?:Cellar\/[^/]+|\.nvm\/versions\/[^/]+|\.asdf\/installs\/[^/]+|\.local\/share\/mise\/installs\/[^/]+|\.volta\/tools\/image\/[^/]+)\/)(v?\d+\.\d+(?:\.\d+)*(?:_\d+)?)(\/.+)$/.exec(normalized);
+  if (!parts) return;
+  try {
+    if (!fs.lstatSync(exe).isFile() || fs.realpathSync.native(exe) !== exe) return;
+  } catch {
+    return;
+  }
+  return digest(JSON.stringify(['managed-notify', parts[1], parts[2].startsWith('v'), parts[3],
+    stable({ ...config, notify: args.slice(1) })]));
+}
+
+function executionSetting(key: string, value: unknown): boolean {
+  if (/(?:cwd|path|directory|command|exec|shell|script|hook|editor|launcher|program|(?:^|_)(?:cmd|dir|bin|argv|args)(?:_|$))/i.test(key))
+    return true;
+  if (Array.isArray(value)) return value.some(item => executionSetting('', item));
+  return table(value) && Object.entries(value).some(([name, item]) => executionSetting(name, item));
+}
+
+function layer(bytes: Buffer | null, named: boolean, legacy = false) {
   const config: TomlTable = bytes
     ? parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes), { integersAsBigInt: true })
     : {};
@@ -86,15 +112,26 @@ function layer(bytes: Buffer | null, named: boolean) {
     'model_auto_compact_token_limit',
   ])
     delete config[key];
-  for (const [section, keys] of [
-    ['tui', ['status_line', 'terminal_title', 'theme', 'show_tooltips', 'show_server_version_notice', 'raw_output_mode', 'vim_mode_default']],
-    ['notice', ['hide_rate_limit_model_nudge', 'model_migrations', 'hide_gpt5_1_migration_prompt',
-      'hide_gpt-5.1-codex-max_migration_prompt', 'hide_full_access_warning', 'hide_world_writable_warning']],
-  ] as const) {
-    const settings = config[section];
-    if (!table(settings)) continue;
-    for (const key of keys) delete settings[key];
-    if (!Object.keys(settings).length) delete config[section];
+  // Retain the prior preference list only to recognize existing v2/v3 pins.
+  if (legacy) {
+    for (const [section, keys] of [
+      ['tui', ['status_line', 'terminal_title', 'theme', 'show_tooltips', 'show_server_version_notice', 'raw_output_mode', 'vim_mode_default']],
+      ['notice', ['hide_rate_limit_model_nudge', 'model_migrations', 'hide_gpt5_1_migration_prompt',
+        'hide_gpt-5.1-codex-max_migration_prompt', 'hide_full_access_warning', 'hide_world_writable_warning']],
+    ] as const) {
+      const settings = config[section];
+      if (!table(settings)) continue;
+      for (const key of keys) delete settings[key];
+      if (!Object.keys(settings).length) delete config[section];
+    }
+  } else {
+    delete config.notice;
+    if (table(config.tui)) {
+      for (const key of Object.keys(config.tui)) {
+        if (!executionSetting(key, config.tui[key])) delete config.tui[key];
+      }
+      if (!Object.keys(config.tui).length) delete config.tui;
+    }
   }
   // A named overlay can deliberately select a specific model.
   if (!named && typeof config.model === 'string') delete config.model;
@@ -119,7 +156,7 @@ export function codexConfigBinding(
   const oldOverlay = overlay && digest(overlay);
   const legacy = (bytes: Buffer | null) => composite(1, bytes && digest(bytes), oldOverlay);
   const original = legacy(base);
-  const layerHash = (config: TomlTable) => digest(JSON.stringify(stable(config)));
+  const layerHash = (config: TomlTable) => managedNotification(config) ?? digest(JSON.stringify(stable(config)));
   let baseHash: string;
   let contentHash: string;
   let overlayHash: string | null;
@@ -137,15 +174,20 @@ export function codexConfigBinding(
   } catch {
     // If the CLI supports syntax we cannot parse, preserve the exact binding.
     // Never propagate a parser error containing the user's configuration.
-    return { contentHash: original, matches: expected === original };
+    return { contentHash: original, matches: expected === original, unparsed: true };
   }
+  const legacySemantic = (bytes: Buffer | null) => {
+    const prior = layer(bytes, false, true);
+    const store = storeNotification(prior);
+    return composite(store ? 3 : 2, store ? store.withVersion('') : digest(JSON.stringify(stable(prior))),
+      overlay && digest(JSON.stringify(stable(layer(overlay, true, true)))));
+  };
   const matchesPriorBase = (previous: Buffer | null) => {
     const v1 = legacy(previous) === expected;
-    if (!v1 && !notification) return false;
     try {
       const prior = layer(previous, false);
       const priorHash = layerHash(prior);
-      if (v1 && priorHash === baseHash) return true;
+      if (priorHash === baseHash && (v1 || legacySemantic(previous) === expected)) return true;
       if (!notification || (!v1 && composite(2, priorHash, overlayHash) !== expected)) return false;
       const command = Array.isArray(prior.notify) ? prior.notify[0] : undefined;
       const version = typeof command === 'string' && /OpenAI\.Codex_([\d.]+)_/.exec(command)?.[1];
@@ -174,6 +216,7 @@ export function codexConfigBinding(
     else if (matchesVersion(notification.sibling)) previousVersion = notification.sibling;
     matches = previousVersion !== undefined;
   }
+  if (expected && !matches) matches = legacySemantic(base) === expected;
   if (expected && !matches && base) {
     // Multiple trust records can be appended between launches. Hash prefixes
     // incrementally and reparse only the one proven by the saved v1 digest.
@@ -199,6 +242,20 @@ export function codexConfigBinding(
   }
   return {
     contentHash, matches, matchesPriorBase,
+    changedSections(previous: Buffer) {
+      try {
+        if (legacy(previous) !== expected && legacySemantic(previous) !== expected &&
+            composite(2, layerHash(layer(previous, false)), overlayHash) !== expected) return [];
+        const old = layer(previous, false);
+        const next = layer(base, false);
+        // Only disclose public schema keys, never arbitrary user-defined names.
+        return ['model_providers', 'model_provider', 'base_url', 'approval_policy', 'sandbox_mode',
+          'mcp_servers', 'notify', 'features', 'tui', 'projects'].filter(key =>
+          JSON.stringify(stable(old[key])) !== JSON.stringify(stable(next[key])));
+      } catch {
+        return [];
+      }
+    },
     legacyStore: notification && expected && expected !== contentHash
       ? { previousVersion, matchesVersion } : undefined,
   };
