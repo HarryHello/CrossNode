@@ -208,7 +208,8 @@ test('Codex accepts native bookkeeping and inference defaults but keeps launch i
     '# rewritten by Codex', 'model="second"', 'model_reasoning_effort="high"',
     'service_tier="fast"', 'model_provider="work"', '[projects."D:/my.project"]',
     'trust_level="trusted"', '[tui]', 'status_line=["model-name"]', 'theme="monokai"',
-    '[notice]', 'hide_rate_limit_model_nudge=true',
+    'notifications=true', 'future_ui_preference=true',
+    '[notice]', 'hide_rate_limit_model_nudge=true', 'future_migration="seen"',
     '[model_providers.work]', 'base_url="https://example.invalid"',
   ].join('\r\n');
   await fs.writeFile(config, after);
@@ -220,6 +221,10 @@ test('Codex accepts native bookkeeping and inference defaults but keeps launch i
   for (const changed of [
     after.replace('example.invalid', 'other.invalid'),
     after.replace('[tui]', '[tui]\nresume_cwd="session"'),
+    after.replace('[tui]', '[tui]\nnotification_command="other"'),
+    after + '\n[tui.tools]\ncmd="other"',
+    'sandbox_mode="danger-full-access"\n' + after,
+    after + '\n[features]\nfeature=true',
     after + '\nrequires_openai_auth=true',
     'notify=["new-command"]\n' + after,
     'approval_policy="never"\n' + after,
@@ -794,3 +799,68 @@ test(
     assert.equal(report.authentication.reason, 'AUTH_STATUS_UNSUPPORTED');
   },
 );
+
+test('managed notify permits version-only changes and binds root, package, arguments and executable', async t => {
+  const { directory, home } = await fixture(t);
+  const file = path.join(home, 'config.toml');
+  const read = async (command: string, arg = 'one') => {
+    await fs.mkdir(path.dirname(command), { recursive: true });
+    await fs.writeFile(command, '');
+    await fs.writeFile(file, 'notify=' + JSON.stringify([await fs.realpath(command), arg]));
+    return (await inspectNativeConfiguration('codex', { kind: 'codex', home })).content_hash;
+  };
+  for (const installer of ['Cellar', '.nvm/versions', '.asdf/installs', '.local/share/mise/installs', '.volta/tools/image']) {
+    const base = path.join(directory, installer, 'node');
+    const pin = await read(path.join(base, 'v20.1.0/bin/node'));
+    const updated = path.join(base, 'v22.3.1/bin/node');
+    assert.equal(await read(updated), pin);
+    assert.notEqual(await read(updated, 'two'), pin);
+    assert.notEqual(await read(path.join(base, 'v22.3.1/bin/other')), pin);
+    assert.notEqual(await read(path.join(directory, 'other', installer, 'node/v22.3.1/bin/node')), pin);
+    assert.notEqual(await read(path.join(directory, installer, 'other/v22.3.1/bin/node')), pin);
+  }
+});
+
+test('configuration reads resample replaced files and recover transient TOML/YAML parse errors', async t => {
+  const { home } = await fixture(t);
+  const { stableConfigRead } = await import('../packages/agent-host/src/stable-config-read.ts');
+  const { readNativeYaml } = await import('../packages/agent-host/src/dsh-native.ts');
+  const file = path.join(home, 'config.toml');
+  await fs.writeFile(file, 'before');
+  let reads = 0;
+  assert.equal(await stableConfigRead([file], async () => {
+    const data = await fs.readFile(file, 'utf8');
+    if (++reads === 1) await fs.writeFile(file, 'after');
+    return data;
+  }), 'after');
+  assert.equal(reads, 2);
+  const native = { kind: 'codex', home, drift_policy: 'auto_refresh' } as const;
+  await fs.writeFile(file, 'approval_policy="never"');
+  const pin = (await inspectNativeConfiguration('codex', native)).content_hash!;
+  await fs.writeFile(file, 'approval_policy="');
+  const restore = new Promise<void>((resolve, reject) => setTimeout(() =>
+    fs.writeFile(file, 'approval_policy="never"').then(resolve, reject), 15));
+  await Promise.all([restore, inspectNativeConfiguration('codex', { ...native, config_sha256: pin }, process.env, true)]);
+  await fs.writeFile(file, 'broken=[');
+  await assert.rejects(inspectNativeConfiguration('codex', native), { code: 'NATIVE_CONFIG_INVALID' });
+  const yaml = path.join(home, 'cordis.yml');
+  await fs.writeFile(yaml, '[bad');
+  const complete = new Promise<void>((resolve, reject) => setTimeout(() =>
+    fs.writeFile(yaml, '[valid]').then(resolve, reject), 15));
+  assert.deepEqual((await Promise.all([readNativeYaml(yaml), complete]))[0], ['valid']);
+  await fs.writeFile(yaml, '[bad');
+  await assert.rejects(readNativeYaml(yaml), { code: 'NATIVE_CONFIG_INVALID' });
+});
+
+test('verified backup gives only known changed section names', async t => {
+  const { home } = await fixture(t);
+  const file = path.join(home, 'config.toml');
+  const native = { kind: 'codex', home } as const;
+  await fs.writeFile(file, 'base_url="old"');
+  const pin = (await inspectNativeConfiguration('codex', native)).content_hash!;
+  await fs.copyFile(file, file + '.bak');
+  await fs.writeFile(file, 'base_url="private-value"\nsecret_key="sensitive"');
+  await assert.rejects(inspectNativeConfiguration('codex', { ...native, config_sha256: pin }, process.env, true),
+    (error: CrossnodeError) => error.code === 'NATIVE_CONFIG_CHANGED' && error.message.includes('base_url') &&
+      !/private-value|secret_key|sensitive/.test(error.message));
+});

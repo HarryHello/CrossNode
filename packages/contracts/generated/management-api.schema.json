@@ -10768,6 +10768,13 @@
                 "config_sha256": {
                   "type": "string",
                   "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "drift_policy": {
+                  "type": "string",
+                  "enum": [
+                    "strict",
+                    "auto_refresh"
+                  ]
                 }
               },
               "required": [
@@ -10938,6 +10945,13 @@
                 "provider_sha256": {
                   "type": "string",
                   "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "drift_policy": {
+                  "type": "string",
+                  "enum": [
+                    "strict",
+                    "auto_refresh"
+                  ]
                 },
                 "catalog_sha256": {
                   "type": "string",
@@ -11262,6 +11276,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -11432,6 +11453,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",
@@ -11627,6 +11655,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -11797,6 +11832,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",
@@ -11982,6 +12024,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -12152,6 +12201,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",
@@ -12342,6 +12398,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -12512,6 +12575,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",
@@ -12730,6 +12800,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -12900,6 +12977,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",
@@ -13120,6 +13204,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -13290,6 +13381,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",
@@ -13684,6 +13782,13 @@
                     "config_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     }
                   },
                   "required": [
@@ -13854,6 +13959,13 @@
                     "provider_sha256": {
                       "type": "string",
                       "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "drift_policy": {
+                      "type": "string",
+                      "enum": [
+                        "strict",
+                        "auto_refresh"
+                      ]
                     },
                     "catalog_sha256": {
                       "type": "string",

@@ -1,3 +1,4 @@
+import { stableConfigRead } from './stable-config-read.ts';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -178,12 +179,12 @@ async function existingDirectory(directory: string) {
 
 async function configurationBytes(file: string, optional = false): Promise<Buffer | null> {
   // Never inspect native credential stores, even if a user mislabels a provider reference.
-  if (/^(?:auth|credentials?|secrets?)(?:\.|$)/i.test(path.basename(file)))
+  if (/^\.?(?:auth|credentials?|secrets?)(?:\.|$)/i.test(path.basename(file)))
     fail('SCOPE_DENIED', 'Native credential files are not configuration references.');
   let handle: fs.FileHandle;
   try {
     const resolved = await fs.realpath(file);
-    if (/^(?:auth|credentials?|secrets?)(?:\.|$)/i.test(path.basename(resolved)))
+    if (/^\.?(?:auth|credentials?|secrets?)(?:\.|$)/i.test(path.basename(resolved)))
       fail(
         'SCOPE_DENIED',
         'Native credential files cannot be accessed through configuration links.',
@@ -297,6 +298,17 @@ export function parseDshProviderReferenceData(
   return { provider, contentHash, defaults };
 }
 
+async function readProviderJson(file: string) {
+  return stableConfigRead([file], async () => {
+    const bytes = (await configurationBytes(file))!;
+    try {
+      return { bytes, value: JSON.parse(bytes.toString('utf8')) as unknown };
+    } catch {
+      fail('NATIVE_CONFIG_INVALID', 'DSH provider references must contain data-only JSON.');
+    }
+  });
+}
+
 export async function readDshProviderReference(
   native: Extract<NativeConfig, { kind: 'dsh' }>,
   requirePinned = true,
@@ -309,13 +321,7 @@ export async function readDshProviderReference(
   }
   if (!native.provider_file || !path.isAbsolute(native.provider_file))
     fail('INVALID_CONFIG', 'The provider reference must be absolute on its execution node.');
-  const bytes = (await configurationBytes(native.provider_file))!;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(bytes.toString('utf8'));
-  } catch {
-    fail('NATIVE_CONFIG_INVALID', 'DSH provider references must contain data-only JSON.');
-  }
+  const { bytes, value: parsed } = await readProviderJson(native.provider_file);
   const result = dshProviderReferenceSchema.safeParse(parsed);
   if (!result.success)
     fail(
@@ -344,13 +350,7 @@ export async function readDshProviderCatalogue(
     const data = await readDshNativeProfile(native.home, native.profile, dshOptions);
     return parseDshProviderCatalogueData(data);
   }
-  const bytes = (await configurationBytes(native.provider_file!))!;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(bytes.toString('utf8'));
-  } catch {
-    fail('NATIVE_CONFIG_INVALID', 'Invalid DSH catalog JSON.');
-  }
+  const { bytes, value: raw } = await readProviderJson(native.provider_file!);
   const parsed = dshProviderReferenceSchema.safeParse(raw);
   if (!parsed.success)
     fail(
@@ -513,13 +513,17 @@ export async function inspectNativeConfiguration(
   }
   const home = native.home ?? path.join(executionHome(source).directory, '.codex');
   await existingDirectory(home);
-  const config = await configurationBytes(path.join(home, 'config.toml'), true);
-  const selected = native.profile
-    ? await configurationBytes(path.join(home, native.profile + '.config.toml'))
-    : null;
-  // Codex >=0.134 uses a named <profile>.config.toml layered over config.toml.
-  // No fallback to older [profiles] syntax: silently pinning the wrong input is unsafe.
-  const binding = codexConfigBinding(config, native.profile, selected, native.config_sha256);
+  const baseFile = path.join(home, 'config.toml');
+  const overlay = native.profile ? path.join(home, native.profile + '.config.toml') : undefined;
+  const binding = await stableConfigRead(overlay ? [baseFile, overlay] : [baseFile], async last => {
+    const config = await configurationBytes(baseFile, true);
+    const selected = overlay ? await configurationBytes(overlay) : null;
+    const result = codexConfigBinding(config, native.profile, selected, native.config_sha256);
+    // Preserve exact v1 checks for previously pinned syntax the parser does not support.
+    if (result.unparsed && (!last || native.drift_policy === 'auto_refresh'))
+      fail('NATIVE_CONFIG_INVALID', 'Cannot parse the Codex configuration safely.');
+    return result;
+  });
   let matches = binding.matches;
   // A v1/v2 digest cannot reveal its package version after a restart. Remember
   // just that number outside CODEX_HOME. The cache is an untrusted hint: only
@@ -541,7 +545,14 @@ export async function inspectNativeConfiguration(
   }
   if (!matches && native.config_sha256 && binding.matchesPriorBase) {
     const backup = await configurationBytes(path.join(home, 'config.toml.bak'), true).catch(() => null);
-    if (backup) matches = binding.matchesPriorBase(backup);
+    if (backup) {
+      matches = binding.matchesPriorBase(backup);
+      if (!matches && requirePinned) {
+        const sections = binding.changedSections(backup);
+        if (sections.length)
+          fail('NATIVE_CONFIG_CHANGED', 'Reload the native configuration. Changed settings: ' + sections.join(', '));
+      }
+    }
   }
   const { contentHash } = binding;
   if (!matches) requirePin(contentHash, native.config_sha256, requirePinned);

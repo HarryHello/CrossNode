@@ -71,6 +71,7 @@ export const nativeConfigSchema = z.discriminatedUnion('kind', [
       home: absolutePath.optional(),
       profile: configurationName.optional(),
       config_sha256: configurationHash.optional(),
+      drift_policy: z.enum(['strict', 'auto_refresh']).optional(),
     })
     .strict()
     .refine((value) => value.home !== undefined || value.profile !== undefined, {
@@ -110,6 +111,7 @@ export const nativeConfigSchema = z.discriminatedUnion('kind', [
       profile: configurationName.optional(),
       provider: configurationName,
       provider_sha256: configurationHash.optional(),
+      drift_policy: z.enum(['strict', 'auto_refresh']).optional(),
       catalog_sha256: configurationHash.optional(),
     })
     .strict()
@@ -121,6 +123,10 @@ export const nativeConfigSchema = z.discriminatedUnion('kind', [
     }),
 ]);
 export type NativeConfig = z.infer<typeof nativeConfigSchema>;
+
+export function autoRefreshNativeConfig(native?: NativeConfig) {
+  return (native?.kind === 'codex' || native?.kind === 'dsh') && native.drift_policy === 'auto_refresh';
+}
 
 export const agentProfileSchema = z
   .object({
