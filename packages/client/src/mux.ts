@@ -123,7 +123,9 @@ export class EventMuxClient {
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   readonly stats = { connectionsOpened: 0, subscribePosts: 0, unsubscribePosts: 0 };
 
-  constructor(base: string) {
+  private readonly headers: Record<string, string>;
+  constructor(base: string, headers: Record<string, string> = {}) {
+    this.headers = { ...headers, 'X-Crossnode-Control': '1' };
     this.base = base;
   }
 
@@ -263,7 +265,7 @@ export class EventMuxClient {
         redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
-          'X-Crossnode-Control': '1',
+          ...this.headers,
         },
         body: JSON.stringify({
           mux_id: conn.muxId,
@@ -300,7 +302,7 @@ export class EventMuxClient {
         redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
-          'X-Crossnode-Control': '1',
+          ...this.headers,
         },
         body: JSON.stringify({
           mux_id: conn.muxId,
@@ -325,7 +327,7 @@ export class EventMuxClient {
       let response: Response;
       try {
         response = await fetch(this.base + '/events/mux' + query, {
-          headers: { 'X-Crossnode-Control': '1' },
+          headers: this.headers,
           credentials: 'same-origin',
           signal: conn.controller.signal,
           redirect: 'error',
