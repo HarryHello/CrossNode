@@ -70,6 +70,25 @@ function connectionProfile(
   return connection;
 }
 
+export type DriftPolicy = "strict" | "auto_refresh";
+
+export function DriftPolicyField({ value, onChange }: {
+  value: DriftPolicy;
+  onChange: (value: DriftPolicy) => void;
+}) {
+  return (
+    <Field
+      label={agentT("原生配置变更策略", "Native configuration changes")}
+      hint={agentT("自动刷新会采用新配置继续调用，包括服务地址和凭据引用。", "Auto-refresh continues with updated settings, including endpoints and credential references.")}
+    >
+      <Select className="select" value={value} onChange={e => onChange(e.target.value as DriftPolicy)}>
+        <option value="strict">{agentT("严格校验（默认，变更时阻断）", "Strict (default, stop on changes)")}</option>
+        <option value="auto_refresh">{agentT("自动刷新并继续调用", "Auto-refresh and continue")}</option>
+      </Select>
+    </Field>
+  );
+}
+
 export function AgentLoaderEditor({
   profile,
   onClose,
@@ -95,6 +114,10 @@ export function AgentLoaderEditor({
   const [nodeId, setNodeId] = useState(profile?.node_id ?? "local");
   const [location, setLocation] = useState(
     profile?.executable_args[0] ?? profile?.executable ?? "",
+  );
+  const native = profile?.native_config;
+  const [policy, setPolicy] = useState<DriftPolicy>(
+    (native?.kind === "codex" || native?.kind === "dsh") ? native.drift_policy ?? "strict" : "strict",
   );
   const [name, setName] = useState(profile?.name ?? "");
   const [loadResult, setLoadResult] = useState<{ value: Loaded; identity: string } | null>(null);
@@ -245,6 +268,7 @@ export function AgentLoaderEditor({
   const adopt = (candidate: Candidate) => {
     if (!candidate.profile_draft) return;
     setProvider(candidate.provider);
+    if (candidate.provider !== provider) setPolicy("strict");
     setNodeId(candidate.node_id);
     setLocation(
       candidate.profile_draft.executable_args[0] ??
@@ -281,6 +305,11 @@ export function AgentLoaderEditor({
       name: name.trim() || providerLabel[provider],
       ...(!profile && animation.selection ? { animation: animation.selection } : {}),
     };
+    if (next.native_config?.kind === "codex" || next.native_config?.kind === "dsh") {
+      next.native_config = { ...next.native_config };
+      if (policy === "auto_refresh") next.native_config.drift_policy = policy;
+      else delete next.native_config.drift_policy;
+    }
     // Test selections belong to the test, never to the saved Agent connection.
     delete next.model;
     delete next.model_provider;
@@ -435,6 +464,7 @@ export function AgentLoaderEditor({
             onChange={(p) => {
               if (p === provider) return;
               setProvider(p);
+              setPolicy("strict");
               setLocation("");
             }}
           />
@@ -585,6 +615,9 @@ export function AgentLoaderEditor({
           </details>
         </section>
       )}
+      {(profile || !loaded?.existing_profile) &&
+        (loaded?.profile.native_config?.kind === "codex" || loaded?.profile.native_config?.kind === "dsh") &&
+        <DriftPolicyField value={policy} onChange={setPolicy} />}
       {loaded && testProfile && (profile || !loaded.existing_profile) && (
         <section className="stack" aria-label={agentT("Agent 测试", "Agent test")}>
           <div>

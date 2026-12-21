@@ -1,7 +1,7 @@
 import { MinimaxPlanHelp } from './ui-minimax-plan.tsx';
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useState } from "react";
-import { AgentLoaderEditor } from "./form-agent-load.tsx";
+import { AgentLoaderEditor, DriftPolicyField, type DriftPolicy } from "./form-agent-load.tsx";
 import { AgentAnimationSelect, type AgentAnimationDraft } from './ui-agent-animation-select.tsx';
 import { ModelOptions } from "./ui-model-options.tsx";
 import { ID_PATTERN, mutate, read, type Params } from "./lib-api.ts";
@@ -40,6 +40,7 @@ interface Draft {
   max_turns: string;
   environment_keys: string;
   native: boolean;
+  drift_policy: DriftPolicy;
   codex_home: string;
   codex_profile: string;
   codex_sha: string;
@@ -118,6 +119,7 @@ function fromProfile(p: Profile | InitialProfile | null): Draft {
     max_turns: p?.max_turns ? String(p.max_turns) : "",
     environment_keys: (p?.environment_keys ?? []).join("\n"),
     native: !!native,
+    drift_policy: native?.kind === "codex" || native?.kind === "dsh" ? native.drift_policy ?? "strict" : "strict",
     codex_home: native?.kind === "codex" ? (native.home ?? "") : "",
     codex_profile: native?.kind === "codex" ? (native.profile ?? "") : "",
     codex_sha: native?.kind === "codex" ? (native.config_sha256 ?? "") : "",
@@ -293,6 +295,7 @@ function toProfile(d: Draft): Params<"agent_profiles.create"> {
     : d.provider === "codex"
       ? {
           kind: "codex" as const,
+          ...(d.drift_policy === "auto_refresh" ? { drift_policy: d.drift_policy } : {}),
           ...(d.codex_home ? { home: d.codex_home } : {}),
           ...(d.codex_profile ? { profile: d.codex_profile } : {}),
           ...(d.codex_sha ? { config_sha256: d.codex_sha } : {}),
@@ -319,6 +322,7 @@ function toProfile(d: Draft): Params<"agent_profiles.create"> {
             ...(d.pi_session_dir.trim() ? { session_dir: d.pi_session_dir.trim() } : {}),
           } : {
             kind: "dsh" as const,
+            ...(d.drift_policy === "auto_refresh" ? { drift_policy: d.drift_policy } : {}),
             ...(d.dsh_source === "home"
               ? { home: d.dsh_native_home, profile: d.dsh_native_profile.trim() }
               : { provider_file: d.dsh_provider_file }),
@@ -494,6 +498,7 @@ function AdvancedProfileEditor({
           model: "",
           reasoning_effort: "",
           native: false,
+          drift_policy: "strict",
         }
       : {}),
   });
@@ -762,6 +767,9 @@ function AdvancedProfileEditor({
             onChange={(e) => set("native", e.target.checked)}
           />{agentT("引用一份原生配置（", "Reference a native configuration (")}{providerLabel[draft.provider]}）
         </label>
+        {draft.native && (draft.provider === "codex" || draft.provider === "dsh") && (
+          <DriftPolicyField value={draft.drift_policy} onChange={value => set("drift_policy", value)} />
+        )}
         {draft.native ? (
           <div className="form-grid">
             {draft.provider === "codex" ? (

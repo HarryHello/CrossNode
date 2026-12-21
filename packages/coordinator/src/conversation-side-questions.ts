@@ -6,7 +6,7 @@ import { permissionAuthorization } from '../../contracts/src/permissions.ts';
 import { defaultNativeControls } from '../../agent-host/src/native-controls.ts';
 import type { InferenceOptions } from '../../agent-host/src/inference-options.ts';
 import { imageLimitsForProvider } from '../../agent-host/src/image-input.ts';
-import type { AgentProvider } from '../../agent-host/src/profile.ts';
+import { autoRefreshNativeConfig, type AgentProvider } from '../../agent-host/src/profile.ts';
 import type { AgentProfiles } from './agent-profiles.ts';
 import { Artifacts } from './artifacts.ts';
 import type { Conversations, Conversation, ConversationTurn } from './conversations.ts';
@@ -360,7 +360,7 @@ export class ConversationSideQuestions {
         conversationProcedures['conversations.side_questions.send'].parse(input);
       const { hostChat, profile: initialProfile } = this.assertHostConversation(args.conversation_id);
       let profile = initialProfile;
-      if (profile.provider === 'dsh') {
+      if (profile.provider === 'dsh' || autoRefreshNativeConfig(profile.native_config)) {
         await this.ports.refreshDshConfiguration?.(profile.id);
         profile = this.profiles.get(profile.id);
       }

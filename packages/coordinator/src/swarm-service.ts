@@ -27,6 +27,7 @@ import { gitHashObjectBatch, gitStatus, gitSummary } from '../../p0-host/src/git
 import { canonical, hash } from '../../p0-host/src/hash.ts';
 import type { Host } from '../../p0-host/src/host.ts';
 import type { AgentProfiles } from './agent-profiles.ts';
+import { autoRefreshNativeConfig } from '../../agent-host/src/profile.ts';
 import { AssistantOutputStore } from './assistant-output-store.ts';
 import type { CheckoutLeases } from './checkout-leases.ts';
 import type { ConversationTurnSwarmMeta, ConversationTurnSwarmSlot } from './conversations.ts';
@@ -209,7 +210,7 @@ export interface SwarmMemberTelemetryTarget {
 export interface SwarmServicePorts {
   host: (projectId: string) => Host;
   profiles: Pick<AgentProfiles, 'get'>;
-  /** Refreshes data-only DSH configuration pins before a DSH member launches (owner parity). */
+  /** Shared with owner submissions for DSH pins and opted-in Codex refresh. */
   refreshDshConfiguration?: (profileId: string) => Promise<unknown>;
   sessions: Pick<Sessions, 'create' | 'cancel' | 'get' | 'extensions'> & {
     live?: Sessions['live'];
@@ -5063,10 +5064,9 @@ export class SwarmService {
 
       const turnAttachments = turnArtifactIds.map((artifact_id) => ({ artifact_id }));
       const updatedMember = this.store.getMember(swarmId, memberName);
-      if (updatedMember.provider === 'dsh' && this.ports.refreshDshConfiguration) {
-        // Owner turns refresh data-only DSH pins before every launch; without the same step a
-        // routine pin update fails every Swarm DSH turn with NATIVE_CONFIG_CHANGED. A real
-        // connection-binding change still throws and fails this turn visibly.
+      if (this.ports.refreshDshConfiguration && (updatedMember.provider === 'dsh' ||
+          (updatedMember.provider === 'codex' &&
+            autoRefreshNativeConfig(this.ports.profiles.get(updatedMember.agent_profile_id).native_config)))) {
         await this.ports.refreshDshConfiguration(updatedMember.agent_profile_id);
       }
       if (resumeFrom) {

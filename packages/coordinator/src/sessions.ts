@@ -3395,16 +3395,18 @@ export class Sessions {
     const previous = parentId
       ? (this.resumeSnapshot(parentId, this.get(parentId).agent_profile) ?? undefined)
       : undefined;
+    const autoRefresh = current.runtime.native_config?.kind === 'dsh' &&
+      current.runtime.native_config.drift_policy === 'auto_refresh';
     const evidence = await readRuntimeResumeEvidence(
       current,
-      previous,
+      autoRefresh ? undefined : previous,
       this.nodes,
       state.queueAbort.signal,
     );
     state.queueAbort.signal.throwIfAborted();
     current.resume_compatibility = buildResumeCompatibility(current, evidence.current);
     if (previous) {
-      if (!evidence.previous)
+      if (!evidence.previous && !autoRefresh)
         fail(
           'AGENT_PROFILE_CHANGED',
           '无法核实旧会话的调用配置，尚未启动模型。可检查 Agent 配置后重试，或选择新上下文。',
@@ -3413,7 +3415,7 @@ export class Sessions {
         allowInferenceChange: state.resumeInferenceChange,
         allowProviderChange: state.resumeProviderChange,
         allowWebSearchChange: state.resumeWebSearchChange,
-        dshEvidence: { previous: evidence.previous, current: evidence.current },
+        dshEvidence: evidence.previous ? { previous: evidence.previous, current: evidence.current } : undefined,
         // Recheck the confirmed revision chain now, not the pre-read decision.
         nodes: this.resumeNodeBinding(args, this.get(parentId!).node_snapshot, previous.node_runtime_hash),
       });
@@ -3424,16 +3426,18 @@ export class Sessions {
             compatibilityChanges(result.changed_fields) +
             '。尚未启动模型，请确认后重试或选择新上下文。',
         );
-      // Metadata only: no messages, pins, account settings or original snapshots are rewritten.
-      this.db
-        .prepare(
-          'INSERT OR REPLACE INTO session_resume_compatibility(session_id,runtime_hash,evidence_json) VALUES(?,?,?)',
-        )
-        .run(
-          parentId!,
-          previous.runtime_hash,
-          JSON.stringify(buildResumeCompatibility(previous, evidence.previous)),
-        );
+      // Only persist independently verified historical evidence.
+      if (evidence.previous) {
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO session_resume_compatibility(session_id,runtime_hash,evidence_json) VALUES(?,?,?)',
+          )
+          .run(
+            parentId!,
+            previous.runtime_hash,
+            JSON.stringify(buildResumeCompatibility(previous, evidence.previous)),
+          );
+      }
       this.event(args.id, 'session.compatibility', {
         version: 1,
         previous_session_id: parentId,
@@ -3441,7 +3445,7 @@ export class Sessions {
         reason: result.reason,
         original_context_preserved: true,
       });
-      if (state.resumeProviderChange && evidence.previous.route !== evidence.current.route)
+      if (state.resumeProviderChange && evidence.previous && evidence.previous.route !== evidence.current.route)
         this.event(args.id, 'session.provider_changed', {
           previous_session_id: parentId,
           previous_route: evidence.previous.route,

@@ -6,7 +6,7 @@ import type { Host } from '../../p0-host/src/host.ts';
 import { permissionAuthorization, type PermissionMode } from '../../contracts/src/permissions.ts';
 import { defaultNativeControls } from '../../agent-host/src/native-controls.ts';
 import type { InferenceOptions } from '../../agent-host/src/inference-options.ts';
-import type { AgentProvider } from '../../agent-host/src/profile.ts';
+import { autoRefreshNativeConfig, type AgentProvider } from '../../agent-host/src/profile.ts';
 import type { AssistantOutput } from '../../contracts/src/assistant-output.ts';
 import type { AgentProfiles } from './agent-profiles.ts';
 import { Artifacts } from './artifacts.ts';
@@ -596,7 +596,7 @@ export class ConversationCalls {
             !this.profiles.matchesExecutionRevision(profile, item.expected_profile_revision)
           )
             fail('AGENT_PROFILE_CHANGED', `Agent profile ${profile.name} changed. Refresh and try again.`);
-          if (profile.provider === 'dsh') {
+          if (profile.provider === 'dsh' || autoRefreshNativeConfig(profile.native_config)) {
             await this.ports.refreshDshConfiguration?.(profile.id);
             profile = this.profiles.get(profile.id);
           }

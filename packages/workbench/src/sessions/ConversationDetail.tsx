@@ -2749,7 +2749,9 @@ export function ConversationDetail({
   const unavailable = !c.agent_profile || !!c.agent_profile.archived_at;
   const reloadProfile = latestTurn?.error?.code === 'NATIVE_CONFIG_CHANGED' &&
     latestTurn.conversation_id === c.id && latestTurn.status === 'failed' && !unavailable && !c.archived && !c.deleted
-    ? availableProfiles.find(p => p.id === c.agent_profile_id && p.provider === 'codex' && !p.archived_at)
+    ? availableProfiles.find(p => p.id === c.agent_profile_id && !p.archived_at &&
+        (p.provider === 'codex' || p.provider === 'dsh') &&
+        !(p.native_config && 'drift_policy' in p.native_config && p.native_config.drift_policy === 'auto_refresh'))
     : undefined;
   /** Same Agent and settings, optionally in a fresh isolated worktree. */
   const createSiblingConversation = c.agent_profile

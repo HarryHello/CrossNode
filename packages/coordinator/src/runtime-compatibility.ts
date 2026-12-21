@@ -318,7 +318,7 @@ export function alignSavedCodexPin(
     const home = path.join(executionHome().directory, '.codex');
     if (newConfig.home === home)
       before.native_config = { ...newConfig };
-  } else if (oldConfig?.kind === 'codex' && oldConfig.config_sha256) {
+  } else if (oldConfig?.kind === 'codex' && (oldConfig.config_sha256 || newConfig.drift_policy === 'auto_refresh')) {
     before.native_config = { ...oldConfig, config_sha256: newConfig.config_sha256 };
     if (local && !oldConfig.home && newConfig.home === path.join(executionHome().directory, '.codex'))
       before.native_config.home = newConfig.home;
@@ -368,6 +368,17 @@ export function compareRuntimeCompatibility(
         allowHostKeyRotation: options.nodes.allowHostKeyRotation,
       }))
       before.node_runtime_hash = after.node_runtime_hash;
+    // Policy controls how the current connection is refreshed, not session identity.
+    // Remove it only from comparison copies after validating both saved contracts.
+    const refreshDsh = after.runtime.native_config?.kind === 'dsh' &&
+      after.runtime.native_config.drift_policy === 'auto_refresh' &&
+      !!after.runtime.native_config.provider_sha256 && !!after.runtime.native_config.catalog_sha256 &&
+      before.runtime.native_config?.kind === 'dsh' && before.profile_id === after.profile_id &&
+      current.profile_revision >= previous.profile_revision;
+    for (const entry of [before, after]) {
+      const native = entry.runtime.native_config;
+      if (native?.kind === 'codex' || native?.kind === 'dsh') delete native.drift_policy;
+    }
     const normalize = <T>(value: T): T => {
       let next = options.allowInferenceChange ? withoutInference(value) : value;
       if (options.allowWebSearchChange) next = withoutWebSearch(next);
@@ -392,6 +403,19 @@ export function compareRuntimeCompatibility(
         difference.length ? 'RUNTIME_CHANGED' : 'COMPATIBLE',
         difference,
       );
+    if (refreshDsh) {
+      // The current launch still validates the live catalogue, provider and credential.
+      // Never substitute current evidence for a missing historical fingerprint.
+      if (priorEvidence) evidenceFor(previous, priorEvidence);
+      if (nextEvidence) evidenceFor(current, nextEvidence);
+      const fixed = (value: typeof before) => {
+        const copy = withoutDshRouteSelection(dshStructural(value));
+        delete copy.runtime.model_provider;
+        return normalize({ ...copy, executable: null, executable_args: [] });
+      };
+      const changed = changes(fixed(before), fixed(after));
+      return result(!changed.length, changed.length ? 'RUNTIME_CHANGED' : 'COMPATIBLE', changed);
+    }
     // Pin and unused-key differences are only candidates for semantic migration.
     // A deliberate route migration can change endpoint/protocol/credential selection,
     // but it cannot silently replace the harness, account home, controlled store, or
