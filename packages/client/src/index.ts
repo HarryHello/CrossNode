@@ -234,11 +234,14 @@ export type CrossnodeClientOptions = {
   transport?: 'auto' | 'ws' | 'http';
   /** Optional WebSocket transport tuning. */
   wsOptions?: WorkbenchWsClientOptions;
+  bearerToken?: string;
+  createWebSocket?: WorkbenchWsClientOptions['createWebSocket'];
 };
 
-/** Same-origin owner API. Authentication is an HttpOnly cookie; no Agent token enters JS. */
+/** Owner API. Browser clients use the HttpOnly cookie. */
 export class CrossnodeClient {
   base: string;
+  private readonly headers: Record<string, string> = { 'X-Crossnode-Control': '1' };
   private readonly explicitMultiplex?: boolean;
   private readonly transportMode: 'auto' | 'ws' | 'http';
   private readonly wsOptions?: WorkbenchWsClientOptions;
@@ -248,7 +251,12 @@ export class CrossnodeClient {
     this.base = base.replace(/\/$/, '');
     this.explicitMultiplex = options.multiplex;
     this.transportMode = options.transport ?? 'auto';
-    this.wsOptions = options.wsOptions;
+    if (options.bearerToken) this.headers.Authorization = 'Bearer ' + options.bearerToken;
+    this.wsOptions = {
+      ...options.wsOptions,
+      ...(options.createWebSocket && { createWebSocket: options.createWebSocket }),
+      ...(options.bearerToken && { bearerToken: options.bearerToken }),
+    };
   }
   get multiplexed(): boolean {
     if (this.explicitMultiplex !== undefined) return this.explicitMultiplex;
@@ -289,7 +297,7 @@ export class CrossnodeClient {
     this.wsClient?.close();
   }
   private mux() {
-    this.muxClient ??= new EventMuxClient(this.base);
+    this.muxClient ??= new EventMuxClient(this.base, this.headers);
     return this.muxClient;
   }
   private ws() {
@@ -335,7 +343,7 @@ export class CrossnodeClient {
       response = await fetch(this.base + '/rpc', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-Crossnode-Control': '1' },
+        headers: { ...this.headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ api_version: '1', request_id: requestId, method, params }),
         signal: options.signal,
         redirect: 'error',
@@ -361,6 +369,19 @@ export class CrossnodeClient {
     }
     return parseRpcEnvelope<T>(value, requestId, response.status);
   }
+  async uploadAttachment(projectId: string, file: File, requestId: string) {
+    const mime = file.type || 'application/octet-stream';
+    const query = new URLSearchParams({
+      project_id: projectId, name: file.name, mime_type: mime, request_id: requestId,
+    });
+    const response = await fetch(this.base + '/attachments/upload?' + query, {
+      method: 'POST', redirect: 'error', credentials: 'same-origin',
+      headers: { ...this.headers, 'Content-Type': mime, 'X-Crossnode-Request-Id': requestId },
+      body: file,
+    });
+    if (!response.ok) return responseError(response, requestId);
+    return parseRpcEnvelope<{ id: string }>(await response.json(), requestId, response.status);
+  }
   async writeChatStorage(
     key: string,
     value: string | null,
@@ -383,7 +404,7 @@ export class CrossnodeClient {
       method: 'POST',
       credentials: 'same-origin',
       redirect: 'error',
-      headers: { 'Content-Type': 'application/json', 'X-Crossnode-Control': '1' },
+      headers: { ...this.headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ key, value }),
       signal,
     });
@@ -510,7 +531,7 @@ export class CrossnodeClient {
       response = await fetch(
         this.base + url + (options.epoch ? '&epoch=' + encodeURIComponent(options.epoch) : ''),
         {
-          headers: { 'X-Crossnode-Control': '1' },
+          headers: this.headers,
           credentials: 'same-origin',
           signal,
           redirect: 'error',
