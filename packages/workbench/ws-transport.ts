@@ -141,7 +141,9 @@ export class WorkbenchWsTransport {
   private pendingUpgrades = 0;
   private activeCleanups = new Set<() => void>();
 
-  get connectionCount(): number {
+  onConnectionChange?: () => void;
+
+  connectionCount(): number {
     return this.activeCleanups.size;
   }
 
@@ -637,8 +639,10 @@ export class WorkbenchWsTransport {
       for (const ch of channels.values()) ch.unsubscribe?.();
       channels.clear();
       this.activeCleanups.delete(cleanup);
+      this.onConnectionChange?.();
     };
     this.activeCleanups.add(cleanup);
+    this.onConnectionChange?.();
     ws.once('close', cleanup);
     ws.once('error', cleanup);
 
