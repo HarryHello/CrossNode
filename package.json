@@ -3,6 +3,9 @@
   "version": "0.6.2",
   "private": true,
   "type": "module",
+  "bin": {
+    "crossnode": "./bin/crossnode.mjs"
+  },
   "description": "A Windows desktop workbench for local and SSH-connected AI coding agents",
   "license": "MIT",
   "repository": {
@@ -13,8 +16,9 @@
     "node": ">=24.0.0 <25"
   },
   "scripts": {
-    "check": "tsc --noEmit && tsc -p tsconfig.workbench.json --noEmit",
+    "check": "tsc --noEmit && tsc -p tsconfig.workbench.json --noEmit && tsc -p tsconfig.tui.json --noEmit",
     "check:workbench": "tsc -p tsconfig.workbench.json --noEmit",
+    "check:tui": "tsc -p tsconfig.tui.json --noEmit",
     "land": "node scripts/land.ts",
     "setup:worktree": "node scripts/setup-worktree.ts",
     "pretest": "npm run build:native && npm run build:remote",
@@ -48,6 +52,8 @@
     "build:native": "node scripts/build-native.ts",
     "build:workbench": "node scripts/build-workbench.ts",
     "build:workbench:watch": "node scripts/build-workbench.ts --watch",
+    "build:tui": "node scripts/build-tui.ts",
+    "tui": "npm run build:tui && node dist/tui/crossnode-tui.mjs",
     "workbench": "npm run build:workbench && node scripts/workbench.ts",
     "build:desktop": "node scripts/build-desktop.ts",
     "smoke:desktop": "node scripts/smoke-desktop.ts",
@@ -64,7 +70,8 @@
     "signing:status": "node scripts/update-signing.ts status",
     "lint": "eslint packages scripts",
     "lint:backend": "eslint packages/agent-host/src packages/client/src packages/connection-service/src packages/contracts/src packages/coordinator/src packages/extensions/src packages/mcp-bridge/src packages/p0-host/src packages/platform/src packages/squads/src packages/swarm/src packages/teams/src scripts",
-    "lint:workbench": "eslint packages/workbench/src"
+    "lint:workbench": "eslint packages/workbench/src",
+    "lint:tui": "eslint packages/tui/src"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.312",
@@ -90,6 +97,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@alcalzone/ansi-tokenize": "^0.3.0",
     "@babel/core": "8.0.7",
     "@babel/eslint-parser": "8.0.7",
     "@fontsource-variable/figtree": "^5.3.0",
@@ -99,12 +107,33 @@
     "@types/node": "24.19.2",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "@types/react-reconciler": "0.33.0",
+    "@types/semver": "^7.0.0",
     "@types/ssh2": "1.15.6",
     "@types/ws": "8.18.2",
+    "auto-bind": "^5.0.0",
+    "bidi-js": "^1.0.0",
+    "chalk": "^6.0.0",
+    "cli-boxes": "^3.0.0 || ^4.0.0",
+    "code-excerpt": "^3.0.0 || ^4.0.0",
+    "emoji-regex": "^11.0.0",
     "esbuild": "0.28.2",
     "eslint": "10.14.0",
     "eslint-plugin-react-hooks": "7.1.1",
+    "figures": "^6.1.0",
+    "get-east-asian-width": "^1.0.0",
+    "indent-string": "^5.0.0",
+    "marked": "^18.0.7",
     "prettier": "3.9.10",
-    "typescript": "7.0.2"
+    "react-reconciler": "^0.34.0",
+    "semver": "^7.0.0",
+    "signal-exit": "^4.0.0",
+    "sixel": "0.16.0",
+    "stack-utils": "^2.0.0",
+    "strip-ansi": "^7.0.0",
+    "supports-hyperlinks": "^4.6.0",
+    "type-fest": "^5.8.0",
+    "typescript": "7.0.2",
+    "wrap-ansi": "^10.0.1"
   }
 }

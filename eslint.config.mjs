@@ -67,11 +67,29 @@ const backendRules = {
   ],
 };
 
+const tuiUiRules = {
+  ...coreCorrectnessRules,
+  'react-hooks/rules-of-hooks': 'error',
+  'react-hooks/exhaustive-deps': 'error',
+};
+
 // Syntax-only Babel parsing works with the project's native TypeScript 7 compiler.
 // Type checking remains the responsibility of `npm run check`.
 export default [
   {
-    ignores: ['**/dist/**', '**/node_modules/**', '**/generated/**', '**/target/**', '**/*.d.ts'],
+    ignores: [
+      '**/dist/**',
+      '**/node_modules/**',
+      '**/generated/**',
+      '**/target/**',
+      '**/*.d.ts',
+      'packages/tui/src/ink/**',
+      'packages/tui/src/native-ts/**',
+      'packages/tui/src/utils/**',
+      'packages/tui/src/terminal-utils/**',
+      'packages/tui/src/bootstrap/**',
+      'packages/tui/src/handoffAck.ts',
+    ],
   },
   {
     files: ['packages/workbench/src/**/*.ts'],
@@ -86,14 +104,26 @@ export default [
     rules: workbenchRules,
   },
   {
+    files: ['packages/tui/src/ui/**/*.ts'],
+    languageOptions: makeLanguageOptions(false),
+    plugins: { 'react-hooks': reactHooks },
+    rules: tuiUiRules,
+  },
+  {
+    files: ['packages/tui/src/ui/**/*.tsx'],
+    languageOptions: makeLanguageOptions(true),
+    plugins: { 'react-hooks': reactHooks },
+    rules: tuiUiRules,
+  },
+  {
     files: ['packages/*/src/**/*.ts', 'scripts/**/*.ts'],
-    ignores: ['packages/workbench/src/**'],
+    ignores: ['packages/workbench/src/**', 'packages/tui/src/ui/**'],
     languageOptions: makeLanguageOptions(false),
     rules: backendRules,
   },
   {
     files: ['packages/*/src/**/*.tsx'],
-    ignores: ['packages/workbench/src/**'],
+    ignores: ['packages/workbench/src/**', 'packages/tui/src/ui/**'],
     languageOptions: makeLanguageOptions(true),
     rules: backendRules,
   },
