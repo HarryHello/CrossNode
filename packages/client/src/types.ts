@@ -31,6 +31,49 @@ import type {
   Conversation as StoredConversation,
   ConversationTurn,
 } from '../../coordinator/src/conversations.ts';
+export type TerminalPathState =
+  | 'not_installed'
+  | 'installed'
+  | 'needs_path_update'
+  | 'outdated'
+  | 'conflict'
+  | 'runtime_unavailable';
+
+export interface TerminalPathStatus {
+  platform: 'darwin' | 'linux' | 'win32' | 'other';
+  state: TerminalPathState;
+  command_name: 'crossnode';
+  runtime_available: boolean;
+  runtime_mode: 'installed' | 'development';
+  node_path: string;
+  cli_entry_path: string;
+  tui_bundle_path: string;
+  shim_dir: string;
+  shim_path: string;
+  shim_exists: boolean;
+  shim_managed: boolean;
+  shim_points_to_current: boolean;
+  existing_target_node_path: string | null;
+  existing_target_cli_path: string | null;
+  path_configured: boolean;
+  path_in_process_env: boolean;
+  host_path_first_hit: string | null;
+  shadowed_by_other: boolean;
+  shell_kind: 'zsh' | 'bash' | 'fish' | 'powershell' | 'cmd' | 'posix' | 'unknown';
+  profile_files: string[];
+  managed_profile_files: string[];
+  manual_command: string;
+  verify_command: string;
+  error_message: string | null;
+}
+
+export interface TerminalPathActionResult {
+  action: 'install' | 'remove';
+  changed: boolean;
+  requires_new_shell: boolean;
+  status: TerminalPathStatus;
+}
+
 export type Conversation = Omit<StoredConversation, 'native_fork_pending' | 'fork_parent_id' | 'fork_root_id'> & {
   archived: boolean;
   archived_at: string | null;
