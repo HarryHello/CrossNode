@@ -1383,7 +1383,7 @@ async function execute(command: Command): Promise<void> {
       }
     }
     const checked = await checking;
-    const beforeInitialization = checked?.snapshot ?? await (historySnapshot ?? readSnapshot());
+    let beforeInitialization = checked?.snapshot ?? await (historySnapshot ?? readSnapshot());
     const boundCodex = command.input.provider==='codex' && !!bootstrap.prewarm?.input.codex_thread;
     if (adoptedStarter && (command.input.provider==='zcode'||command.input.provider==='pi'||boundCodex) &&
         (!adoptedStarter.alive || adoptedInvariant!==(boundCodex?beforeInitialization.stamp:beforeInitialization.inferenceInvariantStamp))) {
@@ -1395,6 +1395,14 @@ async function execute(command: Command): Promise<void> {
     }
     let nextStamp = beforeInitialization.stamp;
     let nextInvariant = beforeInitialization.inferenceInvariantStamp;
+    // No input has been submitted. Force a cold replacement and bind it to the
+    // fresh snapshot, so the next turn can reuse the replacement.
+    const replaceAfterDrift = (after: typeof beforeInitialization) => {
+      runtimeStamp = undefined;
+      beforeInitialization = after;
+      nextStamp = after.stamp;
+      nextInvariant = after.inferenceInvariantStamp;
+    };
     const catalogInput = {
       provider: command.input.provider, executable: command.input.executable,
       executable_args: command.input.executable_args, model: command.input.model,
@@ -1552,9 +1560,9 @@ async function execute(command: Command): Promise<void> {
           subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced') }, abort.signal).catch(() => false);
         abort.signal.throwIfAborted();
         const after = await runtimeConfigurationSnapshot(command.input);
-        if (after.stamp !== nextStamp || after.claudeScope?.stamp !== scope)
-          throw Object.assign(new Error('Claude configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-        if (configured && runtime.alive) {
+        if (after.stamp !== nextStamp || after.claudeScope?.stamp !== scope) {
+          replaceAfterDrift(after);
+        } else if (configured && runtime.alive) {
           runtimeStamp = nextStamp;
           if (!after.claudeScope.hasProjectSettings) bindCatalog(runtime, nextStamp, scope);
           emit({ method: 'crossnode/runtimeDecision', params: {
@@ -1575,9 +1583,9 @@ async function execute(command: Command): Promise<void> {
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
-      if (after.stamp !== nextStamp)
-        throw Object.assign(new Error('Antigravity configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-      if (configured && runtime.alive) {
+      if (after.stamp !== nextStamp) {
+        replaceAfterDrift(after);
+      } else if (configured && runtime.alive) {
         runtimeStamp = nextStamp;
         bindCatalog(runtime, nextStamp, 'antigravity');
         emit({
@@ -1597,9 +1605,9 @@ async function execute(command: Command): Promise<void> {
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
-      if (after.stamp !== nextStamp)
-        throw Object.assign(new Error('MiniMax configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-      if (configured && runtime.alive) {
+      if (after.stamp !== nextStamp) {
+        replaceAfterDrift(after);
+      } else if (configured && runtime.alive) {
         runtimeStamp = nextStamp;
         bindCatalog(runtime, nextStamp, 'minimax');
         emit({
@@ -1619,9 +1627,9 @@ async function execute(command: Command): Promise<void> {
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
-      if (after.stamp !== nextStamp)
-        throw Object.assign(new Error('ZCode configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-      if (configured && runtime.alive) {
+      if (after.stamp !== nextStamp) {
+        replaceAfterDrift(after);
+      } else if (configured && runtime.alive) {
         runtimeStamp = nextStamp;
         bindCatalog(runtime, nextStamp, 'zcode');
         emit({
@@ -1641,9 +1649,9 @@ async function execute(command: Command): Promise<void> {
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
-      if (after.stamp !== nextStamp)
-        throw Object.assign(new Error('Grok configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-      if (configured && runtime.alive) {
+      if (after.stamp !== nextStamp) {
+        replaceAfterDrift(after);
+      } else if (configured && runtime.alive) {
         runtimeStamp = nextStamp;
         bindCatalog(runtime, nextStamp, 'grok');
         emit({
@@ -1663,9 +1671,9 @@ async function execute(command: Command): Promise<void> {
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
-      if (after.stamp !== nextStamp)
-        throw Object.assign(new Error('Pi configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-      if (configured && runtime.alive) {
+      if (after.stamp !== nextStamp) {
+        replaceAfterDrift(after);
+      } else if (configured && runtime.alive) {
         runtimeStamp = nextStamp;
         bindCatalog(runtime, nextStamp, 'pi');
         emit({
@@ -1684,9 +1692,9 @@ async function execute(command: Command): Promise<void> {
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
-      if (after.stamp !== nextStamp)
-        throw Object.assign(new Error('DSH configuration changed during inference preparation.'), { code: 'NATIVE_CONFIGURATION_CHANGED' });
-      if (configured && runtime.alive) {
+      if (after.stamp !== nextStamp) {
+        replaceAfterDrift(after);
+      } else if (configured && runtime.alive) {
         runtimeStamp = nextStamp;
         emit({
           method: 'crossnode/runtimeDecision',
