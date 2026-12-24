@@ -56,6 +56,7 @@ import {
   startBrowserOpenTiming,
 } from './lib-browser-open-timing.ts';
 import { readComposerDraft, seedComposerDraft } from './ui-conversation.tsx';
+import { href } from './lib-hooks.ts';
 import { toast } from './lib-store.ts';
 const FilePane = lazyView(async () => ({ default: (await import('./ui-file-viewer.tsx')).FilePane }));
 const FilePaneEmpty = lazyView(async () => ({ default: (await import('./ui-file-viewer.tsx')).FilePaneEmpty }));
@@ -499,6 +500,7 @@ export function TaskBrowserWorkspace({
     }
   }, [viewer, initiallyOpen, canShowOverview, overviewStarted, preferenceKey, open, autoOpenSuppressed]);
   const [changesState, setChangesState] = useState<{ request: ChangesPaneRequest; nonce: number } | null>(null);
+  const [enablingProxyRemoteDns, setEnablingProxyRemoteDns] = useState(false);
   const [sideQuestionHost, setSideQuestionHost] = useState<SideQuestionHostConfig | null>(null);
   const [sideQuestionVisited, setSideQuestionVisited] = useState(false);
   const [sideQuestionRequest, setSideQuestionRequest] = useState<SideQuestionOpenRequest | null>(null);
@@ -2471,6 +2473,49 @@ export function TaskBrowserWorkspace({
               const external = canOpenPreviewInSystemBrowser(currentPending.preview, currentPending.isLocalOrService)
                 ? safeExternalBrowserUrl(currentPending.url)
                 : null;
+              const reopenPending = () => {
+                if (currentPending.fileRef) {
+                  openProjectFileInBrowser(currentPending.fileRef, { reusePendingId: currentPending.id });
+                  return;
+                }
+                const pendingTerminalId = currentPending.terminal_id;
+                const pendingUrl = currentPending.url;
+                const pendingPreview = currentPending.preview;
+                const nextSource = currentPending.service_id ? { service_id: currentPending.service_id } : { url: currentPending.url! };
+                dismissPendingOpen(currentPending.id);
+                if (pendingTerminalId && pendingUrl) {
+                  reopenTerminalPreview(pendingTerminalId, pendingUrl, pendingPreview);
+                } else {
+                  create(nextSource, { revealImmediately: true, ownerProfile: currentPending.ownerProfile });
+                }
+              };
+              const enableProxyRemoteDnsAndReopen = async () => {
+                if (enablingProxyRemoteDns) return;
+                const pendingId = currentPending.id;
+                setEnablingProxyRemoteDns(true);
+                try {
+                  const saved = await mutate(
+                    'system.preferences.set',
+                    { browser_proxy_remote_dns: true },
+                    tr('开启上游代理远端域名解析', 'Enable upstream proxy remote DNS'),
+                  );
+                  if (!saved?.browser_proxy_remote_dns) return;
+                  window.dispatchEvent(new Event('crossnode:preferences-changed'));
+                  if (!alive.current || !pendingOpensRef.current.some((item) => item.id === pendingId)) return;
+                  toast(
+                    tr(
+                      '已开启上游代理远端域名解析，正在重试打开…',
+                      'Upstream proxy remote DNS enabled; reopening…',
+                    ),
+                    'ok',
+                  );
+                  reopenPending();
+                } catch (failure) {
+                  if (alive.current) toast(toApiError(failure).message, 'bad');
+                } finally {
+                  if (alive.current) setEnablingProxyRemoteDns(false);
+                }
+              };
               return (
                 <div
                   className="task-browser-pending-card"
@@ -2496,22 +2541,29 @@ export function TaskBrowserWorkspace({
                     {view.canCheckStatus ? (
                       <Button small variant="quiet" onClick={() => void reload()}>{tr('核对状态', 'Check status')}</Button>
                     ) : null}
-                    <Button small variant="primary" onClick={() => {
-                      if (currentPending.fileRef) {
-                        openProjectFileInBrowser(currentPending.fileRef, { reusePendingId: currentPending.id });
-                        return;
-                      }
-                      const pendingTerminalId = currentPending.terminal_id;
-                      const pendingUrl = currentPending.url;
-                      const pendingPreview = currentPending.preview;
-                      const nextSource = currentPending.service_id ? { service_id: currentPending.service_id } : { url: currentPending.url! };
-                      dismissPendingOpen(currentPending.id);
-                      if (pendingTerminalId && pendingUrl) {
-                        reopenTerminalPreview(pendingTerminalId, pendingUrl, pendingPreview);
-                      } else {
-                        create(nextSource, { revealImmediately: true, ownerProfile: currentPending.ownerProfile });
-                      }
-                    }}>{currentPending.fileRef ? tr('重试', 'Retry') : tr('重新打开', 'Reopen')}</Button>
+                    {view.canEnableProxyRemoteDns ? (
+                      <Button
+                        small
+                        variant="primary"
+                        busy={enablingProxyRemoteDns}
+                        disabled={enablingProxyRemoteDns}
+                        onClick={() => void enableProxyRemoteDnsAndReopen()}
+                      >
+                        {tr('启用代理远端解析并重试', 'Enable proxy remote DNS & reopen')}
+                      </Button>
+                    ) : null}
+                    {view.canOpenNetworkSettings ? (
+                      <Button
+                        small
+                        variant="quiet"
+                        onClick={() => {
+                          window.location.hash = href({ project: projectId, view: 'system', item: 'network' });
+                        }}
+                      >
+                        {tr('网络与浏览器设置', 'Network & browser settings')}
+                      </Button>
+                    ) : null}
+                    <Button small variant={view.canEnableProxyRemoteDns ? 'quiet' : 'primary'} disabled={enablingProxyRemoteDns} onClick={reopenPending}>{currentPending.fileRef ? tr('重试', 'Retry') : tr('重新打开', 'Reopen')}</Button>
                     {view.searchHost ? (
                       <Button small variant="quiet" onClick={() => {
                         dismissPendingOpen(currentPending.id);
@@ -2521,7 +2573,7 @@ export function TaskBrowserWorkspace({
                     {external && view.canOpenExternal ? (
                       <Button small variant="quiet" icon="external" onClick={() => { window.open(external, '_blank', 'noopener,noreferrer'); }}>{tr('在系统浏览器打开', 'Open in system browser')}</Button>
                     ) : null}
-                    <Button small variant="quiet" onClick={() => dismissPendingOpen(currentPending.id)}>{tr('关闭', 'Close')}</Button>
+                    <Button small variant="quiet" disabled={enablingProxyRemoteDns} onClick={() => dismissPendingOpen(currentPending.id)}>{tr('关闭', 'Close')}</Button>
                   </div>
                 </div>
               );

@@ -39,7 +39,7 @@ export interface SharedProxyRegistration {
   readonly policy: SharedProxyContextPolicy;
   readonly routeSource: BrowserUpstream['source'];
   /** Pre-navigation DNS and policy check, equivalent to `PublicBrowserProxy.resolve`. */
-  resolve(hostname: string): Promise<Array<{ address: string; family: number }>>;
+  resolve(hostname: string, target?: URL): Promise<Array<{ address: string; family: number }>>;
   failure(): { code: string; message: string } | null;
   /** Replaces the policy and drops connections it no longer permits. */
   updatePolicy(policy: SharedProxyContextPolicy): void;
@@ -51,6 +51,8 @@ export interface SharedBrowserProxyOptions {
   resolver?: BrowserResolver;
   /** Fixed upstream route. By default the system route is discovered per context. */
   upstream?: BrowserUpstream;
+  /** Opt-in remote domain resolution via explicit upstream proxy for VPN Fake-IP DNS. Default false. */
+  remoteDns?: boolean | (() => boolean);
   /** Test-only transport injection, after the address policy has been applied. */
   dial?: (address: string, port: number, signal: AbortSignal) => Promise<Socket>;
   maxSockets?: number;
@@ -253,7 +255,7 @@ export class SharedBrowserProxy {
       get routeSource() {
         return entry.routeSource;
       },
-      resolve: async (hostname) => {
+      resolve: async (hostname, target) => {
         active();
         const name = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
         const bare = (origin: string) =>
@@ -262,7 +264,7 @@ export class SharedBrowserProxy {
         if (!service && !entry.policy.allowPublicWeb)
           fail('SCOPE_DENIED', 'Development preview DNS is bound to its selected host.');
         const engine = await this.engine(entry, service ?? PUBLIC);
-        return engine.proxy.resolve(hostname);
+        return engine.proxy.resolve(hostname, target);
       },
       failure: () => entry.lastFailure,
       updatePolicy: (next) => {
@@ -350,7 +352,11 @@ export class SharedBrowserProxy {
           : { source: 'direct', forTarget: () => null };
       const proxy = new PublicBrowserProxy(
         upstream,
-        { resolver: this.resolver, dial: this.options.dial },
+        {
+          resolver: this.resolver,
+          dial: this.options.dial,
+          ...(key === PUBLIC ? { remoteDns: this.options.remoteDns } : {}),
+        },
         key === PUBLIC ? undefined : key,
       );
       const internals = proxy as unknown as EngineInternals;
@@ -436,7 +442,7 @@ export class SharedBrowserProxy {
       entry.sockets.set(client, selected.target.href);
       const engine = await this.engine(entry, selected.key);
       // Only reports DNS-level rejections; the engine below enforces them again itself.
-      await engine.proxy.resolve(selected.target.hostname).catch(blocked);
+      await engine.proxy.resolve(selected.target.hostname, selected.target).catch(blocked);
       if (entry.closed || client.destroyed || destination(entry.policy, value, kind).key !== selected.key)
         return void client.destroy();
       // The tenant credential ends here; the engine strips this header before forwarding.

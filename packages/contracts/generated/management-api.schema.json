@@ -14215,6 +14215,9 @@
         "usage_limit_auto_continue": {
           "type": "boolean"
         },
+        "browser_proxy_remote_dns": {
+          "type": "boolean"
+        },
         "word_wrap": {
           "type": "object",
           "properties": {

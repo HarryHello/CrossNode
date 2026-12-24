@@ -27,7 +27,7 @@ import {
   type NewWindowRequest,
 } from './browser-diagnostics.ts';
 export { browserOpenFailureMessage };
-import { PublicBrowserProxy, publicBrowserTarget, serviceBrowserTarget } from './browser-network.ts';
+import { PublicBrowserProxy, publicBrowserTarget, resolveBrowserProxyRemoteDns, serviceBrowserTarget } from './browser-network.ts';
 import type { BrowserNavigationMode } from './browser-network.ts';
 import type { BrowserOpenTiming } from './browser-open-timing.ts';
 import { BrowserAxTracker, type BrowserAxSnapshotResult } from './browser-ax.ts';
@@ -304,9 +304,16 @@ export class Browsers {
   }
   artifacts: Artifacts;
   db: DatabaseSync;
-  constructor(artifacts: Artifacts, db: DatabaseSync, stateDir?: string) {
+  private readonly remoteDnsEnabled: () => boolean;
+  constructor(
+    artifacts: Artifacts,
+    db: DatabaseSync,
+    stateDir?: string,
+    options?: { remoteDnsEnabled?: () => boolean },
+  ) {
     this.artifacts = artifacts;
     this.db = db;
+    this.remoteDnsEnabled = options?.remoteDnsEnabled ?? (() => resolveBrowserProxyRemoteDns(false));
     this.stateDir = stateDir ?? path.join(os.tmpdir(), 'crossnode-browser-state');
     this.profiles = new BrowserProfileStore(db, this.stateDir);
     db.exec(
@@ -334,7 +341,9 @@ export class Browsers {
   }
   private async ensureSharedInfra(): Promise<{ proxy: SharedBrowserProxy; pool: BrowserDaemonPool }> {
     if (!this.sharedProxyPromise) {
-      this.sharedProxyPromise = SharedBrowserProxy.open().then((proxy) => {
+      this.sharedProxyPromise = SharedBrowserProxy.open({
+        remoteDns: this.remoteDnsEnabled,
+      }).then((proxy) => {
         this.sharedProxy = proxy;
         return proxy;
       }).catch((error) => {
@@ -1053,9 +1062,10 @@ export class Browsers {
         // or use errors from other tabs as evidence about this page's navigation.
         const slot = mode === 'public_web' && runtime.ownerProfiles ? p.owner_profile : undefined;
         const shared = slot ? await prepareNetwork(this.ownerNetwork(host, slot)) : undefined;
-        if (!shared) network = await prepareNetwork(mode === 'service' ? PublicBrowserProxy.openService(origin) : PublicBrowserProxy.open());
+        if (!shared) network = await prepareNetwork(mode === 'service' ? PublicBrowserProxy.openService(origin) : PublicBrowserProxy.open({ remoteDns: this.remoteDnsEnabled }));
         current();
-        await prepareNetwork((shared ?? network!).resolve(new URL(p.url).hostname));
+        const nativeTargetUrl = new URL(p.url);
+        await prepareNetwork((shared ?? network!).resolve(nativeTargetUrl.hostname, nativeTargetUrl));
         current();
         timing?.mark('proxy');
         try {
@@ -1127,7 +1137,8 @@ export class Browsers {
           };
           current();
           timing?.mark('proxy');
-          await prepareNetwork(sharedProxyReg.resolve(new URL(p.url).hostname));
+          const persistentTargetUrl = new URL(p.url);
+          await prepareNetwork(sharedProxyReg.resolve(persistentTargetUrl.hostname, persistentTargetUrl));
           current();
           timing?.mark('stream_page');
         } else {
@@ -1136,7 +1147,8 @@ export class Browsers {
             ...(mode === 'service' ? { serviceOrigin: origin } : {}),
           });
           timing?.mark('proxy');
-          await prepareNetwork(sharedProxyReg.resolve(new URL(p.url).hostname));
+          const ephemeralTargetUrl = new URL(p.url);
+          await prepareNetwork(sharedProxyReg.resolve(ephemeralTargetUrl.hostname, ephemeralTargetUrl));
           current();
           let lease;
           try {

@@ -494,6 +494,7 @@ type KnownResults = {
     notify_approvals: boolean;
     memory_enabled: boolean;
     usage_limit_auto_continue: boolean;
+    browser_proxy_remote_dns: boolean;
     word_wrap?: import('../../coordinator/src/preferences.ts').WordWrapPreferences;
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
@@ -507,6 +508,7 @@ type KnownResults = {
     notify_approvals: boolean;
     memory_enabled: boolean;
     usage_limit_auto_continue: boolean;
+    browser_proxy_remote_dns: boolean;
     word_wrap?: import('../../coordinator/src/preferences.ts').WordWrapPreferences;
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';

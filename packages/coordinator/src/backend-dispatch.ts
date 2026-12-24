@@ -397,6 +397,7 @@ export async function dispatchManagementProcedure(
           }
         : undefined,
       p.word_wrap,
+      p.browser_proxy_remote_dns,
     );
     if (
       p.usage_limit_auto_continue !== undefined &&

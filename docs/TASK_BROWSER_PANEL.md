@@ -62,7 +62,7 @@ Owner 在地址栏显式打开本地 URL，会把该精确来源授权给当前�
 
 旧原生会话若仍要求 `service_id`，可使用 `browser_tabs.public_web.legacy_service_id`（保留值 `__crossnode_public_web__`）加 URL，后台与 URL-only 使用同一策略。这个 ID 不能登记成真实本地服务。常驻进程将工具目录和运行包内容版本纳入复用条件，升级仅重建空闲进程；Codex 原生恢复不支持更新 dynamicTools，因此保留历史并提供上述兼容形态，不假称原生目录已刷新。更早完全没有浏览器工具的原生线程不在该兼容形态覆盖范围内。
 
-公网浏览器通过本机代理校验目标并连接固定公网 IP。项目登录页在同一项目内使用稳定的代理地址和认证信息，关闭单个页面不注销项目代理。清除数据或关闭项目时释放对应注册。各页的导航诊断不引用其他标签上次失败的信息。公网模式仍拒绝私网、localhost、保留地址和非网页导航协议。本地 URL 使用单独的本地预览同源路径，不放宽公网模式的网络限制。公网代理自动沿用环境代理或 Windows 静态 HTTP/SOCKS 上游，关闭时回收。PAC/WPAD 和 VPN fake-IP DNS 暂不支持，会明确报错，不静默绕过代理直连。该机制不等于操作系统沙箱。
+公网浏览器通过本机代理校验目标并连接固定公网 IP。项目登录页在同一项目内使用稳定的代理地址和认证信息，关闭单个页面不注销项目代理。清除数据或关闭项目时释放对应注册。各页的导航诊断不引用其他标签上次失败的信息。公网模式仍拒绝私网、localhost、保留地址和非网页导航协议。本地 URL 使用单独的本地预览同源路径，不放宽公网模式的网络限制。公网代理自动沿用环境代理或 macOS/Windows 静态 HTTP/HTTPS/SOCKS 上游，关闭时回收；若同时开启 WPAD/PAC 与有效静态代理，优先使用静态代理。仅在无可用静态代理而开启 PAC/WPAD 时明确报错 `BROWSER_PROXY_UNSUPPORTED`。默认情况下拒绝 VPN Fake-IP DNS（`198.18.0.0/15`，含 IPv4-mapped IPv6），不静默绕过代理直连。如需兼容 Clash/Mihomo/Surge 的 Fake-IP 模式，可在「设置 → 网络与浏览器」（`Settings → Network & browser`）中显式开启「允许由上游代理远端解析域名」（`system.preferences.set` 字段 `browser_proxy_remote_dns`，默认 `false`，可用 `CROSSNODE_BROWSER_PROXY_REMOTE_DNS=1/0` 覆盖，修改后立即生效）。仅当同时满足：① 开启该开关、② 属于 `public_web` 模式（不影响 `service`/本地预览）、③ 存在显式上游代理（非 `direct`）、④ 目标非字面 IP 且非 `localhost`/`.localhost`/`.local`、⑤ 本地 DNS 结果全部属于 `198.18.0.0/15`（非私网/环回/混合）时，才改由 HTTP `CONNECT hostname:port` 或 SOCKS5 `ATYP=0x03` 转发域名给上游代理；此时目标 IP 过滤委托给该上游代理。该机制不等于操作系统沙箱。
 
 浏览器动作使用独立的有界输入队列，不与文件写入或命令执行争用一个繁忙标志。真正出队执行时重验权限、任务范围和未决操作围栏。开始导航后的不确定失败保留为 unknown，不换请求编号自动重放。
 

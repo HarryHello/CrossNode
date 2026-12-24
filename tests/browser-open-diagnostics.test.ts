@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
+import fs from 'node:fs/promises';
 import {DatabaseSync} from 'node:sqlite';
 import {BrowserDaemonPool, type EphemeralPageLease} from '../packages/coordinator/src/browser-daemon.ts';
 import {SharedBrowserProxy} from '../packages/coordinator/src/browser-shared-proxy.ts';
@@ -10,6 +11,7 @@ import {Browsers,browserOpenFailureMessage} from '../packages/coordinator/src/br
 import {classifyBrowserFailure} from '../packages/coordinator/src/browser-diagnostics.ts';
 import {BrowserOpenTiming} from '../packages/coordinator/src/browser-open-timing.ts';
 import {PublicBrowserProxy} from '../packages/coordinator/src/browser-network.ts';
+import {describeBrowserFailure, describeNavigationFailure, inferFailureCategory} from '../packages/workbench/src/lib-browser-diagnostics.ts';
 import {Artifacts} from '../packages/coordinator/src/artifacts.ts';
 import {CrossnodeError,publicError} from '../packages/contracts/src/index.ts';
 import {BROWSER_CLEANUP_UNCONFIRMED} from '../packages/contracts/src/browser-recovery.ts';
@@ -277,4 +279,115 @@ test('initial_snapshot=false skips initial snapshot while keeping running status
     );
     assert.equal(snapshotCalls,0);
   }finally{snapshotMock.mock.restore();await browsers.closeAll();db.close();}
+});
+
+test('frontend browser diagnostics distinguish Fake-IP DNS and PAC/WPAD proxy errors clearly', () => {
+  const url = 'https://example.com/docs';
+  const fakeIpCat = inferFailureCategory('BROWSER_PROXY_DNS_UNSUPPORTED', 'The VPN returned synthetic private DNS addresses.');
+  assert.equal(fakeIpCat, 'dns');
+  const fakeIpView = describeBrowserFailure(fakeIpCat, {
+    code: 'BROWSER_PROXY_DNS_UNSUPPORTED',
+    detail: 'BROWSER_PROXY_DNS_UNSUPPORTED: The VPN returned synthetic private DNS addresses.',
+    url,
+    uncertain: false,
+  });
+  assert.match(fakeIpView.title, /Fake-IP DNS/);
+  assert.match(fakeIpView.summary, /198\.18\.0\.0\/15/);
+  assert.match(fakeIpView.summary, /Redir-Host|Real-IP/i);
+  assert.match(fakeIpView.summary, /设置 → 网络与浏览器|Settings → Network & browser/);
+  assert.equal(fakeIpView.searchHost, 'example.com');
+  assert.equal(fakeIpView.canOpenExternal, true);
+  assert.equal(fakeIpView.canEnableProxyRemoteDns, true);
+  assert.equal(fakeIpView.canOpenNetworkSettings, true);
+
+  // Generic DNS error stays distinct from Fake-IP copy.
+  const genericDnsView = describeBrowserFailure('dns', {
+    code: 'BROWSER_DNS_FAILED',
+    detail: 'BROWSER_DNS_FAILED: Name resolution failed.',
+    url,
+    uncertain: false,
+  });
+  assert.doesNotMatch(genericDnsView.title, /Fake-IP/);
+  assert.ok(!genericDnsView.canEnableProxyRemoteDns);
+  assert.ok(!genericDnsView.canOpenNetworkSettings);
+
+  // PAC/WPAD unsupported error stays distinct from generic proxy connection failures.
+  const pacCat = inferFailureCategory('BROWSER_PROXY_UNSUPPORTED', 'Automatic PAC/WPAD proxy routing is not supported yet.');
+  assert.equal(pacCat, 'proxy');
+  const pacView = describeBrowserFailure(pacCat, {
+    code: 'BROWSER_PROXY_UNSUPPORTED',
+    detail: 'BROWSER_PROXY_UNSUPPORTED: Automatic PAC/WPAD proxy routing is not supported yet.',
+    url,
+    uncertain: false,
+  });
+  assert.match(pacView.title, /PAC\/WPAD/);
+  assert.equal(pacView.canOpenExternal, true);
+  assert.ok(!pacView.canEnableProxyRemoteDns);
+  assert.equal(pacView.canOpenNetworkSettings, true);
+
+  const genericProxyView = describeBrowserFailure('proxy', {
+    code: 'BROWSER_PROXY_UNAVAILABLE',
+    detail: 'BROWSER_PROXY_UNAVAILABLE: Proxy connection failed.',
+    url,
+    uncertain: false,
+  });
+  assert.doesNotMatch(genericProxyView.title, /PAC\/WPAD/);
+  assert.ok(!genericProxyView.canEnableProxyRemoteDns);
+  assert.ok(!genericProxyView.canOpenNetworkSettings);
+
+  // Non-PAC BROWSER_PROXY_UNSUPPORTED (e.g. invalid static proxy protocol) must not report PAC/WPAD.
+  const invalidStaticProxyView = describeBrowserFailure('proxy', {
+    code: 'BROWSER_PROXY_UNSUPPORTED',
+    detail: 'BROWSER_PROXY_UNSUPPORTED: The configured proxy protocol is not supported by public browsing.',
+    url,
+    uncertain: false,
+  });
+  assert.doesNotMatch(invalidStaticProxyView.title, /PAC\/WPAD/);
+  assert.ok(!invalidStaticProxyView.canEnableProxyRemoteDns);
+  assert.ok(!invalidStaticProxyView.canOpenNetworkSettings);
+});
+
+test('browser proxy remote DNS setting lives in its own Network & browser settings tab', async () => {
+  const source = await fs.readFile(
+    new URL('../packages/workbench/src/view-system.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(source, /\{\s*id:\s*'network',\s*label:\s*t\('网络与浏览器',\s*'Network & browser'\)\s*\}/);
+  assert.match(source, /section === 'network' \? \(\s*<NetworkBrowserSettings \/>/);
+
+  const preferencesStart = source.indexOf('function Preferences()');
+  const networkStart = source.indexOf('function NetworkBrowserSettings()');
+  const helpStart = source.indexOf('function Help()');
+  assert.ok(preferencesStart >= 0 && networkStart > preferencesStart && helpStart > networkStart);
+
+  const preferencesBlock = source.slice(preferencesStart, networkStart);
+  const networkBlock = source.slice(networkStart, helpStart);
+  assert.doesNotMatch(preferencesBlock, /browser_proxy_remote_dns|browser-proxy-remote-dns/);
+  assert.match(networkBlock, /id="browser-proxy-remote-dns"/);
+  assert.match(networkBlock, /browser_proxy_remote_dns/);
+  assert.match(networkBlock, /aria-describedby="settings-browser-remote-dns-desc"/);
+});
+
+test('describeNavigationFailure enables proxy remote DNS recovery for classified Fake-IP navigation failures', () => {
+  const classified = classifyBrowserFailure(
+    'navigation',
+    new Error('net::ERR_NAME_NOT_RESOLVED'),
+    { code: 'BROWSER_PROXY_DNS_UNSUPPORTED' },
+    'public_web',
+  );
+  assert.equal(classified.category, 'dns');
+  const view = describeNavigationFailure(
+    {
+      category: classified.category,
+      stage: 'navigation',
+      message: classified.message,
+      url: 'https://example.com/',
+      uncertain: false,
+      at: new Date().toISOString(),
+    },
+    false,
+  );
+  assert.equal(view.canEnableProxyRemoteDns, true);
+  assert.equal(view.canOpenNetworkSettings, true);
+  assert.match(view.summary, /设置 → 网络与浏览器|Settings → Network & browser/);
 });
