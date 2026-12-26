@@ -48,6 +48,10 @@ test('macOS effective static proxies retain protocol routing and exceptions; PAC
   assert.equal(macBrowserUpstream('<dictionary> {}').source, 'direct');
   assert.equal(macBrowserUpstream('SOCKSEnable : 1\nSOCKSProxy : localhost\nSOCKSPort : 1080').forTarget(new URL('https://public.example'))?.protocol, 'socks5:');
   assert.throws(() => macBrowserUpstream('ProxyAutoConfigEnable : 1'), {code: 'BROWSER_PROXY_UNSUPPORTED'});
+  assert.throws(() => macBrowserUpstream('ProxyAutoDiscoveryEnable : 1'), {code: 'BROWSER_PROXY_UNSUPPORTED'});
+  const staticOverWpad = macBrowserUpstream(`HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7890\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\nProxyAutoDiscoveryEnable : 1`);
+  assert.equal(staticOverWpad.source, 'macos_static');
+  assert.equal(staticOverWpad.forTarget(new URL('https://public.example'))?.port, 7890);
   assert.throws(() => macBrowserUpstream('HTTPEnable : 1\nHTTPProxy : 127.0.0.1'), {code: 'BROWSER_PROXY_UNAVAILABLE'});
 });
 

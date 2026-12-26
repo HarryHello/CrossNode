@@ -137,9 +137,10 @@ function FontFamilyForm({
   );
 }
 
-type SettingsSection = 'mobile' | 'terminal' | 'preferences' | 'animations' | 'archive' | 'data' | 'help' | 'updates';
+type SettingsSection = 'mobile' | 'terminal' | 'preferences' | 'network' | 'animations' | 'archive' | 'data' | 'help' | 'updates';
 const sections: Array<{ id: SettingsSection; label: string }> = liveMessages(() => ([
   { id: 'preferences', label: t('偏好设置', 'Preferences') },
+  { id: 'network', label: t('网络与浏览器', 'Network & browser') },
   { id: 'terminal', label: t('终端', 'Terminal') },
   { id: 'mobile', label: t('手机访问', 'Mobile access') },
   { id: 'animations', label: t('角色与动画', 'Characters & animations') },
@@ -164,8 +165,8 @@ export function SystemView() {
             <h1 className="h1">{t('设置', 'Settings')}</h1>
             <p className="lede">
               {t(
-                '配置工作台外观、语言与提醒偏好，管理角色动画、归档会话、状态备份与系统诊断。',
-                'Configure workspace appearance, language, notifications, character animations, archived chats, backups, and diagnostics.',
+                '配置工作台外观、语言与提醒，管理网络与浏览器策略、角色动画、归档会话、状态备份与系统诊断。',
+                'Configure appearance, language, notifications, network & browser policy, character animations, archived chats, backups, and diagnostics.',
               )}
             </p>
           </div>
@@ -181,6 +182,8 @@ export function SystemView() {
       <div className="settings-content">
         {section === 'preferences' ? (
           <Preferences />
+        ) : section === 'network' ? (
+          <NetworkBrowserSettings />
         ) : section === 'terminal' ? (
           <TerminalSettingsSection />
         ) : section === 'mobile' ? (
@@ -833,6 +836,133 @@ const shortcuts = liveMessages(() => ([
   ['↑ / ↓ · Enter · Esc', t('选择项目、确认、关闭', 'Select project, confirm, close')],
   ['Esc', t('关闭对话框', 'Close dialog')],
 ]));
+
+function NetworkBrowserSettings() {
+  useLocale();
+  const browserRemoteDnsAction = useAction();
+  const preferences = useResource('settings-preferences', signal =>
+    read('system.preferences.get', {}, signal),
+  );
+  const reloadPreferences = preferences.reload;
+  useEffect(() => {
+    const sync = () => reloadPreferences();
+    window.addEventListener('crossnode:preferences-changed', sync);
+    return () => window.removeEventListener('crossnode:preferences-changed', sync);
+  }, [reloadPreferences]);
+
+  const browserRemoteDnsEnabled = preferences.data?.browser_proxy_remote_dns === true;
+  const toggleBrowserRemoteDns = async () => {
+    if (browserRemoteDnsAction.busy || preferences.loading) return;
+    const next = !browserRemoteDnsEnabled;
+    const saved = await browserRemoteDnsAction.run('browser-proxy-remote-dns', () =>
+      mutate(
+        'system.preferences.set',
+        { browser_proxy_remote_dns: next },
+        next
+          ? t('开启上游代理远端域名解析', 'Enable upstream proxy remote DNS')
+          : t('关闭上游代理远端域名解析', 'Disable upstream proxy remote DNS'),
+      ),
+    );
+    if (saved) {
+      preferences.reload();
+      window.dispatchEvent(new Event('crossnode:preferences-changed'));
+      toast(
+        saved.browser_proxy_remote_dns
+          ? t(
+              '已开启上游代理远端域名解析（仅公网且已配置静态代理时生效）',
+              'Upstream proxy remote DNS enabled (public web with explicit proxy only)',
+            )
+          : t('已关闭上游代理远端域名解析', 'Upstream proxy remote DNS disabled'),
+        'ok',
+      );
+    }
+  };
+
+  return (
+    <div className="settings-stack">
+      <section className="settings-card" aria-labelledby="settings-network-browser">
+        <div className="settings-card-head settings-card-head-border">
+          <div>
+            <h2 className="h2" id="settings-network-browser">
+              {t('侧栏浏览器与网络代理', 'Sidebar browser & network proxy')}
+            </h2>
+            <p>
+              {t(
+                '侧栏公网浏览与本地开发预览均经本机策略代理隔离转发。',
+                'Both public sidebar browsing and local development previews are routed through isolated local policy proxies.',
+              )}
+            </p>
+          </div>
+        </div>
+
+        <section className="settings-row" id="browser-proxy-remote-dns" aria-labelledby="settings-browser-remote-dns">
+          <div className="settings-row-copy">
+            <h3 className="h2" id="settings-browser-remote-dns">
+              {t(
+                '允许由上游代理远端解析域名（兼容 VPN Fake-IP DNS）',
+                'Allow upstream proxy remote DNS (VPN Fake-IP)',
+              )}
+            </h3>
+            <p id="settings-browser-remote-dns-desc">
+              {t(
+                '默认关闭。开启后对新请求立即生效（无需重启），仅在「公网模式 + 已配置显式静态上游代理 + 本地 DNS 全部返回 198.18.0.0/15 合成 Fake-IP」时，将域名交给上游代理远端解析；此时目标最终 IP 的安全过滤将委托给该上游代理（Crossnode 不再在本地校验其最终 IP）。仍拒绝字面私网/环回 IP、localhost/.local、真实私网或混合 DNS 结果，且不影响本地 preview。可通过环境变量 CROSSNODE_BROWSER_PROXY_REMOTE_DNS=1/0 覆盖。',
+                'Off by default. Applies immediately to new requests without restart. Only when public browsing uses an explicit static upstream proxy and local DNS returns strictly synthetic 198.18.0.0/15 Fake-IP addresses, the hostname is forwarded to the proxy for remote resolution; final target IP filtering is then delegated to that upstream proxy (Crossnode no longer validates the final IP locally). Literal private/loopback IPs, localhost/.local, real private or mixed DNS answers, and local service previews remain strictly isolated. Can be overridden with CROSSNODE_BROWSER_PROXY_REMOTE_DNS=1/0.',
+              )}
+            </p>
+            <ErrorNote error={browserRemoteDnsAction.error} />
+          </div>
+          <div className="settings-row-control" style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div className="memory-switch-wrap">
+              <span className="memory-switch-label">
+                {browserRemoteDnsEnabled ? t('已开启', 'On') : t('已关闭', 'Off')}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={browserRemoteDnsEnabled}
+                aria-labelledby="settings-browser-remote-dns"
+                aria-describedby="settings-browser-remote-dns-desc"
+                className="memory-switch"
+                disabled={!!browserRemoteDnsAction.busy || preferences.loading}
+                onClick={() => void toggleBrowserRemoteDns()}
+              >
+                <span className="memory-switch-thumb" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="settings-row" aria-labelledby="settings-proxy-discovery">
+          <div className="settings-row-copy">
+            <h3 className="h2" id="settings-proxy-discovery">
+              {t('系统代理识别', 'System proxy discovery')}
+            </h3>
+            <p>
+              {t(
+                '自动读取环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY）或系统静态 HTTP / HTTPS / SOCKS 代理；同时存在静态代理与 WPAD / 自动检测时优先使用静态代理，暂不支持仅 PAC 脚本路由。',
+                'Automatically reads environment variables (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY) or OS static HTTP, HTTPS, and SOCKS proxies. Valid static proxies take precedence over WPAD / auto-detect; PAC-only routing is not supported yet.',
+              )}
+            </p>
+          </div>
+        </section>
+
+        <section className="settings-row" aria-labelledby="settings-browser-isolation">
+          <div className="settings-row-copy">
+            <h3 className="h2" id="settings-browser-isolation">
+              {t('公网与本地预览隔离', 'Public & local preview isolation')}
+            </h3>
+            <p>
+              {t(
+                '公网页面默认在本地校验目标公网 IP，禁止访问本机与私网；本地开发预览仅绑定所选 loopback 服务端口，不受公网代理影响。',
+                'Public pages validate resolved global-unicast IPs locally and block loopback and private ranges by default. Local development previews stay pinned to the selected loopback service port and bypass public proxy routing.',
+              )}
+            </p>
+          </div>
+        </section>
+      </section>
+    </div>
+  );
+}
 
 function Help() {
   useLocale();

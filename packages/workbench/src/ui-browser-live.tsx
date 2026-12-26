@@ -1,6 +1,7 @@
 import { t as tr, useLocale } from './lib-i18n.ts';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { client, newId, read, toApiError, type Data } from './lib-api.ts';
+import { client, mutate, newId, read, toApiError, type Data } from './lib-api.ts';
+import { href } from './lib-hooks.ts';
 import { toast } from './lib-store.ts';
 import { nativeBrowserBridge } from './lib-browser-native.ts';
 import { useNativeBrowserView } from './use-native-browser-view.ts';
@@ -172,6 +173,7 @@ export function LiveBrowser({
   const [controllerName, setControllerName] = useState('Agent');
   const [localLoading, setLocalLoading] = useState(false);
   const [dismissedFailureAt, setDismissedFailureAt] = useState('');
+  const [enablingProxyRemoteDns, setEnablingProxyRemoteDns] = useState(false);
   const [localDismissedPopups, setLocalDismissedPopups] = useState<Set<string>>(() => new Set());
   const [picking, setPicking] = useState(false);
   const [hoverHit, setHoverHit] = useState<PickedElement | null>(null);
@@ -1411,6 +1413,38 @@ export function LiveBrowser({
         onSearch={(url) => send({ type: 'navigate', url })}
         onReload={() => send({ type: 'history', direction: 'reload' })}
         onDismiss={() => setDismissedFailureAt(activeFailure.at)}
+        enablingProxyRemoteDns={enablingProxyRemoteDns}
+        onEnableProxyRemoteDns={() => {
+          if (enablingProxyRemoteDns) return;
+          setEnablingProxyRemoteDns(true);
+          void mutate(
+            'system.preferences.set',
+            { browser_proxy_remote_dns: true },
+            tr('开启上游代理远端域名解析', 'Enable upstream proxy remote DNS'),
+          )
+            .then((saved) => {
+              if (!alive.current || !saved?.browser_proxy_remote_dns) return;
+              window.dispatchEvent(new Event('crossnode:preferences-changed'));
+              setDismissedFailureAt('');
+              toast(
+                tr(
+                  '已开启上游代理远端域名解析，正在重新加载…',
+                  'Upstream proxy remote DNS enabled; reloading…',
+                ),
+                'ok',
+              );
+              send({ type: 'history', direction: 'reload' });
+            })
+            .catch((failure) => {
+              if (alive.current) toast(toApiError(failure).message, 'bad');
+            })
+            .finally(() => {
+              if (alive.current) setEnablingProxyRemoteDns(false);
+            });
+        }}
+        onOpenNetworkSettings={() => {
+          window.location.hash = href({ project: base.project_id, view: 'system', item: 'network' });
+        }}
       />
     ) : null}
     {error && !activeFailure ? <div className="task-browser-error" role="alert">{error}</div> : null}

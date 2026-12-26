@@ -169,6 +169,7 @@ import { CharacterAnimations } from './character-animations.ts';
 import { ConversationEvidence } from './conversation-evidence.ts';
 import { Verifications } from './verifications.ts';
 import { WorkbenchPreferences } from './preferences.ts';
+import { resolveBrowserProxyRemoteDns } from './browser-network.ts';
 import {
   markRequestRejected,
   requestErrorOutcome,
@@ -1393,7 +1394,10 @@ export class Backend {
     this.sessions.primaryWritePolicy = (projectId) =>
       this.workspaces.policyGet(projectId).primary_write_policy;
     this.checkoutStatusCache = new CheckoutStatusCache(this.db);
-    this.browsers = new Browsers(this.artifacts, this.db, host.config.state_dir);
+    this.browsers = new Browsers(this.artifacts, this.db, host.config.state_dir, {
+      remoteDnsEnabled: () =>
+        resolveBrowserProxyRemoteDns(this.preferences.get().browser_proxy_remote_dns),
+    });
     this.taskBrowsers = new TaskBrowsers(this.db, this.browsers, this.services);
     this.taskBrowsers.isControlPort = (port) => [...this.hosts.values()].some(host => {
       const address = host.server?.address();

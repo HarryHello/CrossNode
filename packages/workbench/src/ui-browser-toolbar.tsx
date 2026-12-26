@@ -350,6 +350,9 @@ export function BrowserFailureBanner({
   onSearch,
   onReload,
   onDismiss,
+  onEnableProxyRemoteDns,
+  enablingProxyRemoteDns,
+  onOpenNetworkSettings,
 }: {
   failure: BrowserNavigationFailure | null | undefined;
   isLocalOrService: boolean;
@@ -359,6 +362,9 @@ export function BrowserFailureBanner({
   onSearch?: (url: string) => void;
   onReload?: () => void;
   onDismiss?: () => void;
+  onEnableProxyRemoteDns?: () => void;
+  enablingProxyRemoteDns?: boolean;
+  onOpenNetworkSettings?: () => void;
 }) {
   if (!failure) return null;
   const view: BrowserFailureView = describeNavigationFailure(failure, isLocalOrService, preview);
@@ -388,18 +394,34 @@ export function BrowserFailureBanner({
             {tr('核对状态', 'Check status')}
           </Button>
         ) : null}
+        {view.canEnableProxyRemoteDns && onEnableProxyRemoteDns ? (
+          <Button
+            small
+            variant="primary"
+            busy={enablingProxyRemoteDns}
+            disabled={enablingProxyRemoteDns}
+            onClick={onEnableProxyRemoteDns}
+          >
+            {tr('启用代理远端解析并重试', 'Enable proxy remote DNS & reload')}
+          </Button>
+        ) : null}
+        {view.canOpenNetworkSettings && onOpenNetworkSettings ? (
+          <Button small variant="quiet" onClick={onOpenNetworkSettings}>
+            {tr('网络与浏览器设置', 'Network & browser settings')}
+          </Button>
+        ) : null}
         {view.searchHost && onSearch ? (
           <Button small variant="quiet" onClick={() => onSearch(browserSearchUrl(view.searchHost!))}>
             {tr('用必应搜索域名', 'Search domain with Bing')}
           </Button>
         ) : null}
         {onReload ? (
-          <Button small variant="quiet" icon="refresh" onClick={onReload}>
+          <Button small variant="quiet" icon="refresh" disabled={enablingProxyRemoteDns} onClick={onReload}>
             {tr('重新加载', 'Reload')}
           </Button>
         ) : null}
         {onDismiss ? (
-          <Button small variant="quiet" iconOnly icon="close" onClick={onDismiss}>
+          <Button small variant="quiet" iconOnly icon="close" disabled={enablingProxyRemoteDns} onClick={onDismiss}>
             {tr('关闭提示', 'Dismiss')}
           </Button>
         ) : null}

@@ -51,6 +51,7 @@ export interface WorkbenchPreferenceValues {
   notify_approvals: boolean;
   memory_enabled: boolean;
   usage_limit_auto_continue: boolean;
+  browser_proxy_remote_dns: boolean;
   last_route: WorkbenchLastRoute | null;
   reply_font_style: ReplyFontStyle;
   local_font_family: string | null;
@@ -83,6 +84,7 @@ export class WorkbenchPreferences {
     const approvals = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('notify_approvals');
     const memory = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('memory_enabled');
     const usageLimitAutoContinue = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('usage_limit_auto_continue');
+    const browserProxyRemoteDns = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('browser_proxy_remote_dns');
     const saved = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('last_route');
     const replyFontStyle = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('reply_font_style');
     let last_route: WorkbenchLastRoute | null = null;
@@ -104,6 +106,7 @@ export class WorkbenchPreferences {
       notify_approvals: approvals?.value !== '0',
       memory_enabled: memory?.value !== '0',
       usage_limit_auto_continue: usageLimitAutoContinue?.value !== '0',
+      browser_proxy_remote_dns: browserProxyRemoteDns?.value === '1',
       last_route,
       reply_font_style: replyFontStyle?.value === 'sans' ? 'sans' : 'serif',
       local_font_family: this.readFontFamily('local_font_family'),
@@ -125,6 +128,7 @@ export class WorkbenchPreferences {
       mono_font_family?: string | null;
     },
     wordWrap?: WordWrapPreferences,
+    browserProxyRemoteDns?: boolean,
   ) {
     this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('locale', locale);
     if (notifyMode !== undefined)
@@ -135,6 +139,8 @@ export class WorkbenchPreferences {
       this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('memory_enabled', memoryEnabled ? '1' : '0');
     if (usageLimitAutoContinue !== undefined)
       this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('usage_limit_auto_continue', usageLimitAutoContinue ? '1' : '0');
+    if (browserProxyRemoteDns !== undefined)
+      this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('browser_proxy_remote_dns', browserProxyRemoteDns ? '1' : '0');
     if (lastRoute === null) this.db.prepare('DELETE FROM workbench_preferences WHERE key=?').run('last_route');
     else if (lastRoute !== undefined)
       this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')

@@ -263,6 +263,7 @@ export const procedures = {
       notify_approvals: z.boolean().optional(),
       memory_enabled: z.boolean().optional(),
       usage_limit_auto_continue: z.boolean().optional(),
+      browser_proxy_remote_dns: z.boolean().optional(),
       word_wrap: wordWrapSchema.optional(),
       last_route: workbenchLastRouteSchema.nullable().optional(),
       reply_font_style: z.enum(['serif', 'sans']).optional(),
@@ -278,6 +279,7 @@ export const procedures = {
         value.notify_approvals !== undefined ||
         value.memory_enabled !== undefined ||
         value.usage_limit_auto_continue !== undefined ||
+        value.browser_proxy_remote_dns !== undefined ||
         value.last_route !== undefined ||
         Object.keys(value.word_wrap ?? {}).length > 0 ||
         value.reply_font_style !== undefined ||

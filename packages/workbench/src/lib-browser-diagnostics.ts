@@ -244,6 +244,8 @@ export interface BrowserFailureView {
   canCheckTerminal: boolean;
   canCheckStatus: boolean;
   canOpenExternal: boolean;
+  canEnableProxyRemoteDns?: boolean;
+  canOpenNetworkSettings?: boolean;
   searchHost?: string;
 }
 
@@ -392,6 +394,30 @@ export function describeBrowserFailure(
       // A search should never include the failed URL's path, query or fragment.
       const external = canOpenExternal && safeExternalBrowserUrl(options.url);
       const host = external ? new URL(external).hostname : undefined;
+      const isFakeIp =
+        options.code === 'BROWSER_PROXY_DNS_UNSUPPORTED' ||
+        /synthetic (?:private )?DNS|198\.18\.0\.0\/15/i.test(options.detail);
+      if (isFakeIp) {
+        return {
+          category,
+          searchHost: host,
+          title: tr(
+            `检测到 VPN Fake-IP DNS（${host || dest}）`,
+            `VPN Fake-IP DNS detected (${host || dest})`,
+          ),
+          summary: tr(
+            '当前 VPN 将域名解析到了合成地址段（198.18.0.0/15）。可在「设置 → 网络与浏览器」开启「允许由上游代理远端解析域名」（立即生效；开启后 Fake-IP 域名的最终目标 IP 过滤将委托给当前上游代理），或将 Clash / Mihomo / Surge 的 DNS 模式切至 Redir-Host / Real-IP，也可点击在系统浏览器打开。',
+            'Your VPN resolved this domain to synthetic addresses (198.18.0.0/15). Enable "Allow upstream proxy remote DNS" in Settings → Network & browser (applies immediately; final target IP filtering for Fake-IP domains is delegated to your upstream proxy), switch Clash/Mihomo/Surge DNS to Redir-Host/Real-IP, or open it in your system browser.',
+          ),
+          detail: options.detail,
+          uncertain,
+          canCheckTerminal: false,
+          canCheckStatus: uncertain,
+          canOpenExternal,
+          canEnableProxyRemoteDns: true,
+          canOpenNetworkSettings: true,
+        };
+      }
       return {
         category,
         searchHost: host,
@@ -406,7 +432,24 @@ export function describeBrowserFailure(
         canOpenExternal,
       };
     }
-    case 'proxy':
+    case 'proxy': {
+      const isPacWpad = /PAC\/WPAD|Automatic PAC/i.test(options.detail);
+      if (isPacWpad) {
+        return {
+          category,
+          title: tr('自动代理（PAC/WPAD）暂不支持', 'Automatic PAC/WPAD proxy is not supported yet'),
+          summary: tr(
+            '侧栏公网浏览器目前仅支持静态 HTTP / HTTPS / SOCKS 代理。请在系统网络或代理软件中启用静态代理（或关闭仅 PAC/WPAD 模式），也可点击在系统浏览器打开。',
+            'Public sidebar browsing currently supports static HTTP, HTTPS, or SOCKS proxies only. Enable a static proxy in your OS or proxy app, or open this page in your system browser.',
+          ),
+          detail: options.detail,
+          uncertain,
+          canCheckTerminal: false,
+          canCheckStatus: uncertain,
+          canOpenExternal,
+          canOpenNetworkSettings: true,
+        };
+      }
       return {
         category,
         title: tr('代理连接失败', 'Proxy connection failed'),
@@ -417,6 +460,7 @@ export function describeBrowserFailure(
         canCheckStatus: uncertain,
         canOpenExternal,
       };
+    }
     case 'tls':
       return {
         category,
