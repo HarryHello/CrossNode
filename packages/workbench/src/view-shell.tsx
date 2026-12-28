@@ -65,6 +65,12 @@ import {
   useStore,
 } from './lib-store.ts';
 import { notifyNative, requestNativeAttention, setNativeTitle } from './lib-native.ts';
+import {
+  classifyActionNotification,
+  isWindowBackgroundOrOccluded,
+  shouldSendActionNotification,
+  type NotifyMode,
+} from './lib-approval-notifications.ts';
 import type { Project } from './lib-types.ts';
 import { applyUsageLimitEvent, resetUsageLimitOverrides } from './lib-usage-limit-continue.ts';
 import { Button, Empty, ErrorNote, Notice, Toasts, useAction } from './ui-kit.tsx';
@@ -555,6 +561,10 @@ export function App() {
     projectRefreshes.current.set(id, kind ?? projectRefreshes.current.get(id));
     flushProjectRefreshes();
   }, [flushProjectRefreshes]);
+  const notifyModeRef = useRef<NotifyMode>('background');
+  notifyModeRef.current = lastPosition.data?.notify_mode ?? 'background';
+  const notifiedActionOpsRef = useRef<Set<string>>(new Set());
+  const lastActionEventNotifiedAtRef = useRef(0);
   const onProjectEvent = useCallback((id: string, event: StreamEvent) => {
     if (event.kind === 'subagent.updated') {
       bumpSubagentSignal(event.payload);
@@ -569,6 +579,32 @@ export function App() {
       // Board/overview chatter doesn't change sidebar working/attention state.
       if (!SWARM_SIDEBAR_SYNC_EVENTS.has(event.kind)) return;
     }
+    if (event.kind === 'question.requested' || event.kind === 'approval.requested') {
+      const dedupeKey = event.operation_id
+        ? `${event.kind}:${event.operation_id}`
+        : `${id}:${event.kind}:${event.sequence}`;
+      if (!notifiedActionOpsRef.current.has(dedupeKey)) {
+        notifiedActionOpsRef.current.add(dedupeKey);
+        if (notifiedActionOpsRef.current.size > 120) {
+          const oldest = notifiedActionOpsRef.current.values().next().value;
+          if (oldest !== undefined) notifiedActionOpsRef.current.delete(oldest);
+        }
+        const notice = classifyActionNotification(event.kind, event.payload, t);
+        if (
+          notice &&
+          shouldSendActionNotification({
+            notifyMode: notifyModeRef.current,
+            windowHiddenOrUnfocused: isWindowBackgroundOrOccluded(),
+            isComputerUse: notice.isComputerUse,
+            isOtherProject: id !== activeProjectIdRef.current,
+          })
+        ) {
+          lastActionEventNotifiedAtRef.current = Date.now();
+          notifyNative(notice.title, notice.body);
+          requestNativeAttention();
+        }
+      }
+    }
     refreshProjectEvents(id, event.kind);
   }, [refreshProjectEvents]);
   const unreadByProject = useMemo(
@@ -579,11 +615,45 @@ export function App() {
     [unreadCounts.data],
   );
   const unreadTotal = Object.values(unreadByProject).reduce((sum, count) => sum + count, 0);
+  const pendingActionCounts = useMemo(() => {
+    let approvals = 0;
+    let questions = 0;
+    for (const item of pending.data?.projects ?? []) {
+      if (typeof item.approvals === 'number' && item.approvals > 0) approvals += item.approvals;
+      if (typeof item.questions === 'number' && item.questions > 0) questions += item.questions;
+    }
+    return { approvals, questions, total: approvals + questions };
+  }, [pending.data]);
   useEffect(() => {
     const title = unreadTotal ? `(${unreadTotal}) Crossnode` : 'Crossnode';
     document.title = title;
     setNativeTitle(title);
   }, [unreadTotal]);
+  const previousPendingTotal = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pending.data) return;
+    const before = previousPendingTotal.current;
+    previousPendingTotal.current = pendingActionCounts.total;
+    if (before === null || pendingActionCounts.total <= before) return;
+    if (Date.now() - lastActionEventNotifiedAtRef.current < 2500) return;
+    const mode = lastPosition.data?.notify_mode ?? 'background';
+    if (
+      !shouldSendActionNotification({
+        notifyMode: mode,
+        windowHiddenOrUnfocused: isWindowBackgroundOrOccluded(),
+        isComputerUse: false,
+        isOtherProject: false,
+      })
+    ) {
+      return;
+    }
+    const body =
+      pendingActionCounts.approvals > 0
+        ? t('有新的权限审批或授权请求等待你的确认', 'A new permission approval or authorization request is waiting.')
+        : t('有新的交互授权或问题等待你的确认', 'A new authorization request or question is waiting.');
+    notifyNative(t('Crossnode · 等待确认', 'Crossnode · Action Required'), body);
+    requestNativeAttention();
+  }, [pending.data, pendingActionCounts.approvals, pendingActionCounts.total, lastPosition.data?.notify_mode]);
   const previousUnread = useRef<number | null>(null);
   useEffect(() => {
     if (!unreadCounts.data) return;
@@ -591,7 +661,7 @@ export function App() {
     previousUnread.current = unreadTotal;
     if (before === null || unreadTotal <= before) return;
     const mode = lastPosition.data?.notify_mode ?? 'background';
-    const hidden = document.visibilityState !== 'visible' || !document.hasFocus();
+    const hidden = isWindowBackgroundOrOccluded();
     if (mode === 'never' || (mode === 'background' && !hidden)) return;
     notifyNative('Crossnode', t(`${unreadTotal} 个会话有新的未读更新`, `${unreadTotal} conversations have new unread updates`));
     requestNativeAttention();
