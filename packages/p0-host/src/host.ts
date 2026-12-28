@@ -1239,7 +1239,22 @@ export class Host {
     const record = this.store.create(grant.id,'agent_user_input',input.idempotency_key,input,input,source);
     if (record.fresh) {
       this.store.finish(record.operation.id,'running',{state:'pending'});
-      this.store.event(grant.id,record.operation.id,'question.requested',{});
+      const elicitation = input.elicitation;
+      const approval = elicitation?.mode === 'form' ? elicitation.approval : undefined;
+      this.store.event(grant.id,record.operation.id,'question.requested',{
+        ...(input.native_tool ? { native_tool: input.native_tool } : {}),
+        ...(elicitation ? {
+          elicitation_mode: elicitation.mode,
+          server_name: elicitation.server_name,
+          ...(elicitation.title ?? elicitation.display_name ? { title: (elicitation.title ?? elicitation.display_name)!.slice(0, 160) } : {}),
+          ...(elicitation.message ? { message: elicitation.message.slice(0, 200) } : {}),
+          ...(approval?.kind ? { approval_kind: approval.kind } : {}),
+          ...(approval?.connector_id ? { connector_id: approval.connector_id } : {}),
+          ...(approval?.connector_name ? { connector_name: approval.connector_name } : {}),
+          ...(approval?.tool_name ? { tool_name: approval.tool_name } : {}),
+          ...(approval?.subtitle ? { subtitle: approval.subtitle.slice(0, 160) } : {}),
+        } : {}),
+      });
     }
     return this.store.get(record.operation.id,grant.id);
   }
