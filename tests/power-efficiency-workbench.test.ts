@@ -129,4 +129,31 @@ test('workbench entrypoint, timers, and animation loops wire into lib-power and 
   const steps = readText('packages/workbench/src/ui-steps.tsx');
   assert.match(steps, /subscribePowerState/);
   assert.match(steps, /isPowerPaused/);
+
+  const libMotion = readText('packages/workbench/src/lib-motion.ts');
+  assert.doesNotMatch(libMotion, /requestAnimationFrame/);
+  assert.match(libMotion, /getPowerState/);
+  assert.match(libMotion, /subscribePowerState/);
+  assert.match(libMotion, /window\.setTimeout/);
+
+  const liveRowCss = readText('packages/workbench/src/styles-live-row.css');
+  assert.doesNotMatch(liveRowCss, /-webkit-mask/);
+  assert.doesNotMatch(liveRowCss, /mask-position/);
+  assert.match(liveRowCss, /@keyframes\s+live-breathe/);
+
+  const liveRow = readText('packages/workbench/src/ui-live-row.tsx');
+  assert.doesNotMatch(liveRow, /setInterval/);
+  assert.match(liveRow, /sharedClock\(1000\)/);
+  assert.match(liveRow, /getPowerState/);
+
+  const zcodeDots = readText('packages/workbench/src/ui-zcode-dots.tsx');
+  assert.match(zcodeDots, /if\s*\(still\)\s*return;/);
+
+  const dailyAvatar = readText('packages/workbench/src/ui-daily-avatar.tsx');
+  assert.match(dailyAvatar, /staticThumbnail/);
+  assert.match(dailyAvatar, /size <= 36/);
+
+  const effortGalaxy = readText('packages/workbench/src/ui-effort-galaxy.tsx');
+  assert.match(effortGalaxy, /subscribePowerState/);
+  assert.match(effortGalaxy, /getPowerState/);
 });

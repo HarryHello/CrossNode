@@ -66,11 +66,14 @@ export function ZcodeDots({ state, still, size = FIELD }: { state: DotsState; st
     else motion.go(state);
     paint(motion.dots);
   }, [state, still, size]);
-  useLayoutEffect(() => onFrame((ms) => {
-    const { motion, paint } = parts.current!;
-    if (!still) motion.advance(ms / 1000);
-    paint(motion.dots);
-  }), [still]);
+  useLayoutEffect(() => {
+    if (still) return;
+    return onFrame((ms) => {
+      const { motion, paint } = parts.current!;
+      motion.advance(ms / 1000);
+      paint(motion.dots);
+    });
+  }, [still]);
   return (
     <span className="zcode-dots" data-state={state} aria-hidden="true" style={size === FIELD ? undefined : { width: size, height: size }}>
       <canvas ref={ref} style={{ width: SPAN * size / FIELD, height: SPAN * size / FIELD, left: -EDGE * size / FIELD, top: -EDGE * size / FIELD }} />

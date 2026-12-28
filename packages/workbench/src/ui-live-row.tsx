@@ -1,6 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { formatClaudeDuration, formatClaudeTokens } from './lib-claude-spinner.ts';
+import { serverClockSnapshot, sharedClock } from './lib-clock.ts';
 import { liveLine, type LiveInfo, type LiveLine, type LiveState } from './lib-live-row.ts';
+import { getPowerState } from './lib-power.ts';
 import { piSpinnerShape, type SpinnerShape } from './lib-provider-spinner.ts';
 import { AntigravityCrystal } from './ui-antigravity-crystal.tsx';
 import { ClaudeMark } from './ui-claude-mark.tsx';
@@ -44,7 +46,7 @@ function useAnimatedTokens(target: number, seed: string, reducedMotion: boolean)
       setUpdating(false);
       return;
     }
-    if (reducedMotion || target <= currentRef.current) {
+    if (reducedMotion || getPowerState() !== 'active' || target <= currentRef.current) {
       currentRef.current = target;
       setDisplayed(target);
       setUpdating(false);
@@ -86,12 +88,8 @@ function useElapsedSeconds(startedAt?: string | null): number {
     const parsed = startedAt ? Date.parse(startedAt) : Number.NaN;
     return Number.isFinite(parsed) ? parsed : mountTime;
   }, [startedAt, mountTime]);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [startMs]);
+  const clock = sharedClock(1000);
+  const now = useSyncExternalStore(clock.subscribe, clock.getSnapshot, serverClockSnapshot);
   return Math.max(0, Math.floor((now - startMs) / 1000));
 }
 

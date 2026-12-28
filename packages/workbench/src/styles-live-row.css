@@ -316,12 +316,9 @@
   .turn-timeline[data-provider] > .turn-steps.turn-work[data-carried='1'] {
     animation: none;
   }
-  /* The sweep is a mask, so the verb and the dark target keep their own colours beneath it. The verb is a
-     step stronger here, and reads as its usual colour while the light is elsewhere. */
+  /* Pure GPU-composited opacity breathe avoids per-frame CoreText/WKWebView software mask rasterization. */
   .live-text[data-shine='1'] {
-    -webkit-mask: linear-gradient(120deg, rgb(0 0 0 / 0.78) 37.5%, #000 50%, rgb(0 0 0 / 0.78) 62.5%) 100% 0 / 300% 100%;
-    mask: linear-gradient(120deg, rgb(0 0 0 / 0.78) 37.5%, #000 50%, rgb(0 0 0 / 0.78) 62.5%) 100% 0 / 300% 100%;
-    animation: live-shine 3s infinite;
+    animation: live-breathe 2.6s ease-in-out infinite;
   }
   .live-text[data-shine='1'] > .live-verb {
     color: var(--live-tone-lit);
@@ -351,17 +348,13 @@
     animation: live-settle 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 }
-@keyframes live-shine {
+@keyframes live-breathe {
   0%,
-  15% {
-    -webkit-mask-position: 100% 0;
-    mask-position: 100% 0;
-    animation-timing-function: cubic-bezier(0.7, 0.1, 0.2, 0.9);
-  }
-  85%,
   100% {
-    -webkit-mask-position: 0% 0;
-    mask-position: 0% 0;
+    opacity: 0.76;
+  }
+  50% {
+    opacity: 1;
   }
 }
 @keyframes live-dot-hop {
@@ -388,14 +381,12 @@
   to {
     opacity: 0;
     transform: translateY(-5px);
-    filter: blur(1.5px);
   }
 }
 @keyframes live-word-in {
   from {
     opacity: 0;
     transform: translateY(6px);
-    filter: blur(1.5px);
   }
 }
 @keyframes live-fade-out {

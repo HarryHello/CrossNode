@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { usePowerState } from './lib-power.ts';
 import './styles-daily-avatar.css';
 
-const USER_IDLE_MS = 30_000;
+const USER_IDLE_MS = 12_000;
 const POINTER_THROTTLE_MS = 1000;
 
 interface AvatarEnvironmentState {
@@ -206,7 +206,14 @@ export function DailyAvatar({ pack, size, label, onLoopEnd }: { pack: DailyAvata
   const { pageVisible, windowFocused, userActive, reduced, pixelRatio } = env;
   const [failedSource, setFailedSource] = useState<string | null>(null);
   const selected = selectPortraitSource(pack, cssWidth, pixelRatio);
-  const canActivate = visible && pageVisible && windowFocused && powerState === 'active' && !reduced;
+  // Tiny thumbnails (sidebar 35px, chat headers 33px, workstream badges 18px) and
+  // single-tier compact board packs (Swarm board posts & idle roster tiles where
+  // pack.full === pack.compact[0]) render crisp static posters instead of spawning
+  // 15-30 simultaneous H.264 video decoders on startup and during active sessions.
+  const staticThumbnail =
+    size <= 36 || (pack.compact.length === 1 && pack.full === pack.compact[0]);
+  const canActivate =
+    !staticThumbnail && visible && pageVisible && windowFocused && powerState === 'active' && !reduced;
   const playing = canActivate && userActive && failedSource !== selected.src;
 
   const attachVideo = useCallback((node: HTMLVideoElement | null) => {
@@ -220,6 +227,7 @@ export function DailyAvatar({ pack, size, label, onLoopEnd }: { pack: DailyAvata
   }, []);
 
   useEffect(() => {
+    if (staticThumbnail) return;
     const element = container.current;
     if (!element) return;
     const intersection = new IntersectionObserver(([entry]) => {
@@ -231,7 +239,7 @@ export function DailyAvatar({ pack, size, label, onLoopEnd }: { pack: DailyAvata
     intersection.observe(element);
     resize.observe(element);
     return () => { intersection.disconnect(); resize.disconnect(); };
-  }, []);
+  }, [staticThumbnail]);
 
   useEffect(() => {
     if (canActivate) { setActivated(true); return; }
@@ -258,7 +266,7 @@ export function DailyAvatar({ pack, size, label, onLoopEnd }: { pack: DailyAvata
   return <span ref={container} className="character-video character-daily-avatar"
     data-character={pack.character} data-compact={selected !== pack.full} data-source-pixels={selected.width}
     style={{ width: size, height: size }} role="img" aria-label={label}>
-    {reduced || failedSource === selected.src ? <img src={selected.poster} alt="" draggable={false} decoding="async"
+    {staticThumbnail || reduced || failedSource === selected.src ? <img src={selected.poster} alt="" draggable={false} decoding="async"
       onError={(event) => { if (event.currentTarget.getAttribute('src') !== pack.full.poster) event.currentTarget.src = pack.full.poster; }} /> :
       <video key={selected.src} ref={attachVideo} src={activated ? selected.src : undefined}
         poster={selected.poster} muted loop={!onLoopEnd} playsInline preload="metadata" aria-hidden="true"

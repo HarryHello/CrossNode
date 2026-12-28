@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createGalaxyPainter, effortColor, GALAXY_INSET } from './lib-effort-galaxy.ts';
+import { getPowerState, subscribePowerState } from './lib-power.ts';
 import './styles-effort-galaxy.css';
 
 export type GalaxyEffortLevel = {
@@ -64,8 +65,12 @@ export function GalaxyEffortSlider({ levels, value, onChange, title = 'Effort', 
     let x = at(committed), target = x, velocity = 0;
     let maxMix = committed === count - 1 && count > 1 ? 1 : 0;
     let light = committed / Math.max(1, count - 1);
-    let focused = false, raf = 0, last = 0, visible = true, disposed = false;
+    let focused = false, raf = 0, idleTimer: number | undefined, last = 0, visible = true, disposed = false;
     let drag: { id: number; offset: number; previousX: number; previousT: number; velocity: number } | null = null;
+    const stopLoop = () => {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      if (idleTimer !== undefined) { window.clearTimeout(idleTimer); idleTimer = undefined; }
+    };
     const update = (i: number) => { if (i !== visual) { visual = i; setLive(i); } };
     const render = (dt: number) => {
       if (!drag && !media.matches) {
@@ -82,17 +87,27 @@ export function GalaxyEffortSlider({ levels, value, onChange, title = 'Effort', 
         recommended: latest.current.recommended === undefined ? -1 : latest.current.levels.findIndex(level => level.id === latest.current.recommended),
         focused, pressed: !!drag, reduced: media.matches, fast: latest.current.fast }, dt);
     };
+    const scheduleNext = () => {
+      if (disposed || !visible || document.hidden || getPowerState() !== 'active' || media.matches) return;
+      const interactive = !!drag || Math.abs(x - target) >= 0.03 || Math.abs(velocity) >= 0.1;
+      if (interactive) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        idleTimer = window.setTimeout(() => { idleTimer = undefined; tick(performance.now()); }, 42);
+      }
+    };
     const tick = (now: number) => {
       raf = 0;
-      if (disposed || !visible || document.hidden) return;
-      const dt = last ? Math.min(0.034, (now - last) / 1000) : 1 / 60;
+      if (disposed || !visible || document.hidden || getPowerState() !== 'active') return;
+      const dt = last ? Math.min(0.05, (now - last) / 1000) : 1 / 60;
       last = now; render(dt);
-      if (!media.matches) raf = requestAnimationFrame(tick);
+      scheduleNext();
     };
     const wake = () => {
       if (disposed) return;
-      if (media.matches) render(1 / 60);
-      else if (!raf && visible && !document.hidden) { last = 0; raf = requestAnimationFrame(tick); }
+      if (media.matches) { render(1 / 60); return; }
+      if (!visible || document.hidden || getPowerState() !== 'active') { stopLoop(); return; }
+      if (!raf && idleTimer === undefined) { last = 0; raf = requestAnimationFrame(tick); }
     };
     const select = (i: number, notify: boolean) => {
       i = Math.max(0, Math.min(count - 1, i));
@@ -146,8 +161,9 @@ export function GalaxyEffortSlider({ levels, value, onChange, title = 'Effort', 
     };
     const focus = () => { focused = el.matches(':focus-visible'); wake(); };
     const blur = () => { focused = false; wake(); };
-    const visibility = () => { if (document.hidden) { cancelAnimationFrame(raf); raf = 0; } else wake(); };
-    const motion = () => { cancelAnimationFrame(raf); raf = 0; painter.reset(); wake(); };
+    const visibility = () => { if (document.hidden || getPowerState() !== 'active') stopLoop(); else wake(); };
+    const motion = () => { stopLoop(); painter.reset(); wake(); };
+    const unsubPower = subscribePowerState(visibility);
     const resize = new ResizeObserver(() => {
       const next = el.clientWidth;
       if (next === width) return;
@@ -155,7 +171,7 @@ export function GalaxyEffortSlider({ levels, value, onChange, title = 'Effort', 
       if (drag) { const id = drag.id; drag = null; if (el.hasPointerCapture(id)) el.releasePointerCapture(id); delete card.dataset.dragging; update(committed); }
       wake();
     });
-    const intersection = new IntersectionObserver(([entry]) => { visible = !!entry?.isIntersecting; if (visible) wake(); else { cancelAnimationFrame(raf); raf = 0; } });
+    const intersection = new IntersectionObserver(([entry]) => { visible = !!entry?.isIntersecting; if (visible) wake(); else stopLoop(); });
     resize.observe(el); intersection.observe(card);
     el.addEventListener('pointerdown', down); el.addEventListener('pointermove', move); el.addEventListener('pointerup', up);
     el.addEventListener('pointercancel', cancel); el.addEventListener('lostpointercapture', cancel);
@@ -164,7 +180,7 @@ export function GalaxyEffortSlider({ levels, value, onChange, title = 'Effort', 
     if (autoFocus) el.focus({ preventScroll: true });
     wake();
     return () => {
-      disposed = true; cancelAnimationFrame(raf); resize.disconnect(); intersection.disconnect();
+      disposed = true; stopLoop(); unsubPower(); resize.disconnect(); intersection.disconnect();
       el.removeEventListener('pointerdown', down); el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', cancel); el.removeEventListener('lostpointercapture', cancel);
       el.removeEventListener('keydown', key); el.removeEventListener('focus', focus); el.removeEventListener('blur', blur);
