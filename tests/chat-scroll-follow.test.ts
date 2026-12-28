@@ -193,3 +193,99 @@ test('native scroll-anchor compensation above viewport does not falsely re-attac
   });
   assert.equal(scrolledDown.stayAtBottom, true);
 });
+
+test('slightly diagonal MacBook trackpad upward swipe detaches immediately', () => {
+  assert.equal(
+    resolveChatWheel(
+      { scrollTop: 1200, scrollHeight: 2000, clientHeight: 800 },
+      { deltaY: -3, deltaX: 4, ctrlKey: false, metaKey: false },
+      true,
+    ),
+    false,
+  );
+});
+
+test('subpixel Retina trackpad upward scroll detaches immediately', () => {
+  // A 0.3px upward nudge away from the bottom must detach rather than keep the pin.
+  const fromBottom = resolveChatScroll({
+    scrollTop: 1199.7,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stayAtBottom: true,
+    lastScrollTop: 1200,
+    restoring: false,
+  });
+  assert.equal(fromBottom.stayAtBottom, false);
+  assert.equal(fromBottom.pinToBottom, false);
+
+  // Subpixel upward frame mid-transcript (old 0.5px threshold missed it and snapped back).
+  const subpixel = resolveChatScroll({
+    scrollTop: 1160.3,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stayAtBottom: true,
+    lastScrollTop: 1160.6,
+    restoring: false,
+  });
+  assert.equal(subpixel.stayAtBottom, false);
+  assert.equal(subpixel.pinToBottom, false);
+});
+
+test('unchanged max scrollTop with distance from bottom detaches instead of snapping back', () => {
+  // The compositor already moved scrollTop up before onWheel ran, while true max scrollTop
+  // had not grown. This must detach instead of returning pinToBottom.
+  const detached = resolveChatScroll({
+    scrollTop: 1160,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stayAtBottom: true,
+    lastScrollTop: 1160,
+    lastDistance: 0,
+    lastMaxScrollTop: 1200,
+    restoring: false,
+  });
+  assert.equal(detached.stayAtBottom, false);
+  assert.equal(detached.pinToBottom, false);
+
+  // Actual content growth still pins a reader who remains at the bottom.
+  const grew = resolveChatScroll({
+    scrollTop: 1160,
+    scrollHeight: 2900,
+    clientHeight: 800,
+    stayAtBottom: true,
+    lastScrollTop: 1160,
+    lastDistance: 0,
+    lastMaxScrollTop: 1200,
+    restoring: false,
+  });
+  assert.equal(grew.stayAtBottom, true);
+  assert.equal(grew.pinToBottom, true);
+});
+
+test('suppressReattach prevents rubber-band bounce-back right after an upward swipe', () => {
+  const held = resolveChatScroll({
+    scrollTop: 1192,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stayAtBottom: false,
+    lastScrollTop: 1184,
+    lastDistance: 16,
+    suppressReattach: true,
+    restoring: false,
+  });
+  assert.equal(held.stayAtBottom, false);
+  assert.equal(held.pinToBottom, false);
+
+  // Once the brief hold expires the same downward movement can re-attach.
+  const released = resolveChatScroll({
+    scrollTop: 1192,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stayAtBottom: false,
+    lastScrollTop: 1184,
+    lastDistance: 16,
+    suppressReattach: false,
+    restoring: false,
+  });
+  assert.equal(released.stayAtBottom, true);
+});

@@ -58,7 +58,9 @@ test('global and component CSS pause decorative animations and drop expensive co
   const styles = readText('packages/workbench/src/styles.css');
   assert.match(styles, /:root\[data-power-paused='true'\]\s*\*/);
   assert.match(styles, /:root\[data-power-state='background'\]\s*\*/);
-  assert.match(styles, /animation-play-state:\s*paused\s*!important/);
+  assert.match(styles, /animation:\s*none\s*!important/);
+  assert.doesNotMatch(styles, /:root\[data-power-state='background'\]\s*\*[\s\S]*animation-play-state:\s*paused/);
+  assert.match(styles, /:root\[data-power-paused='true'\]\s*\.live-ghost[\s\S]*:root\[data-power-state='background'\]\s*\.live-ghost[\s\S]*display:\s*none\s*!important/);
 
   const providerCss = readText('packages/workbench/src/styles-provider-spinner.css');
   assert.doesNotMatch(providerCss, /@keyframes\s+pv-shimmer/);
@@ -145,6 +147,16 @@ test('workbench entrypoint, timers, and animation loops wire into lib-power and 
   assert.doesNotMatch(liveRow, /setInterval/);
   assert.match(liveRow, /sharedClock\(1000\)/);
   assert.match(liveRow, /getPowerState/);
+  assert.match(liveRow, /usePowerState/);
+  assert.match(liveRow, /!calm\s*&&\s*ghost/);
+  assert.match(liveRow, /calm\s*\|\|\s*\n?\s*Math\.abs\(before - now\)/);
+
+  const transcriptMotion = readText('packages/workbench/src/lib-transcript-motion.ts');
+  assert.match(transcriptMotion, /getPowerState\(\)\s*!==\s*'active'/);
+
+  const streamText = readText('packages/workbench/src/lib-stream-text.ts');
+  assert.match(streamText, /usePowerState/);
+  assert.match(streamText, /powerState\s*!==\s*"active"/);
 
   const zcodeDots = readText('packages/workbench/src/ui-zcode-dots.tsx');
   assert.match(zcodeDots, /if\s*\(still\)\s*return;/);

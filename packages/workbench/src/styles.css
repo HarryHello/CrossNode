@@ -2408,5 +2408,10 @@ html[lang='en'] .ticket.cancel-req::after { content: 'Stopping'; }
 :root[data-power-state='background'] *,
 :root[data-power-state='background'] *::before,
 :root[data-power-state='background'] *::after {
-  animation-play-state: paused !important;
+  animation: none !important;
+}
+
+:root[data-power-paused='true'] .live-ghost,
+:root[data-power-state='background'] .live-ghost {
+  display: none !important;
 }

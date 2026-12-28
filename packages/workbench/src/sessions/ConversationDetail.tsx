@@ -849,6 +849,7 @@ export function ConversationDetail({
       },
     ]);
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     return { key, knownTurnIds };
   };
   const clearPendingSwarmSend = (key: string) => {
@@ -1362,6 +1363,7 @@ export function ConversationDetail({
       conversationEditSeedAttachments(savedIntents, conversationId, turn));
     // The log rewinds to the moment before this message was sent; keep the reader at its end.
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     setJumpVisible(false);
     setJumpFresh(false);
     setDockedPlan(null);
@@ -1372,6 +1374,7 @@ export function ConversationDetail({
     if (editing) discardEditDraft(editing.id);
     editController.current = null;
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     setEditing(null);
     focusComposer();
   };
@@ -1413,6 +1416,8 @@ export function ConversationDetail({
   const programmaticPinRef = useRef<number | null>(null);
   const lastScrollTop = useRef(0);
   const lastScrollDistance = useRef(0);
+  const lastMaxScrollTopRef = useRef(0);
+  const upwardWheelHoldUntilRef = useRef(0);
   const prevScrollScope = useRef(messageScope);
   const prevMessageScope = useRef(messageScope);
   const [jumpVisible, setJumpVisible] = useState(false);
@@ -1464,6 +1469,7 @@ export function ConversationDetail({
   const restoreScroll = useRef<{ height: number; top: number } | null>(null);
   const pinLogToBottom = (log: HTMLDivElement) => {
     const maxTop = Math.max(0, log.scrollHeight - log.clientHeight);
+    lastMaxScrollTopRef.current = maxTop;
     if (maxTop - log.scrollTop > 1) {
       programmaticPinRef.current = maxTop;
       log.scrollTop = log.scrollHeight;
@@ -1501,6 +1507,7 @@ export function ConversationDetail({
     log.scrollTop += place.element.getBoundingClientRect().top - log.getBoundingClientRect().top - place.offset;
     lastScrollTop.current = log.scrollTop;
     lastScrollDistance.current = log.scrollHeight - log.scrollTop - log.clientHeight;
+    lastMaxScrollTopRef.current = Math.max(0, log.scrollHeight - log.clientHeight);
   }, [openCall?.seatId]);
   const turns = useMemo(
     () => mergeTurns(messages.data ?? [], olderScope === messageScope ? older : []),
@@ -1623,8 +1630,10 @@ export function ConversationDetail({
     restoreScroll.current = null;
     programmaticPinRef.current = null;
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     lastScrollTop.current = 0;
     lastScrollDistance.current = 0;
+    lastMaxScrollTopRef.current = 0;
     lastTurnCount.current = turns.length;
     setJumpVisible(false);
     setJumpFresh(false);
@@ -1677,7 +1686,9 @@ export function ConversationDetail({
       restoreScroll.current = null;
       programmaticPinRef.current = null;
       stayAtBottom.current = true;
+      upwardWheelHoldUntilRef.current = 0;
       lastScrollTop.current = 0;
+      lastMaxScrollTopRef.current = 0;
     }
     const log = messageLog.current;
     if (!log) return;
@@ -1686,8 +1697,9 @@ export function ConversationDetail({
       log.scrollTop = log.scrollHeight - restoreScroll.current.height + restoreScroll.current.top;
       lastScrollTop.current = log.scrollTop;
       lastScrollDistance.current = log.scrollHeight - log.scrollTop - log.clientHeight;
+      lastMaxScrollTopRef.current = Math.max(0, log.scrollHeight - log.clientHeight);
       restoreScroll.current = null;
-    } else if (stayAtBottom.current) {
+    } else if (stayAtBottom.current && performance.now() >= upwardWheelHoldUntilRef.current) {
       pinLogToBottom(log);
     }
     // Entering or leaving an edit hides or restores the later turns, which also moves the bottom.
@@ -1703,7 +1715,13 @@ export function ConversationDetail({
     if (!log || !content) return;
     const syncBottom = () => {
       if (document.hidden || log.clientWidth === 0 || log.clientHeight === 0) return;
-      if (stayAtBottom.current && !restoreScroll.current) pinLogToBottom(log);
+      if (
+        stayAtBottom.current &&
+        !restoreScroll.current &&
+        performance.now() >= upwardWheelHoldUntilRef.current
+      ) {
+        pinLogToBottom(log);
+      }
     };
     const observer = new ResizeObserver(syncBottom);
     observer.observe(content);
@@ -1900,6 +1918,8 @@ export function ConversationDetail({
       behavior: distance < log.clientHeight * 2 ? 'smooth' : 'auto',
     });
     lastScrollTop.current = log.scrollTop;
+    lastMaxScrollTopRef.current = Math.max(0, log.scrollHeight - log.clientHeight);
+    upwardWheelHoldUntilRef.current = 0;
     stayAtBottom.current = true;
     setJumpVisible(false);
     setJumpFresh(false);
@@ -1925,7 +1945,15 @@ export function ConversationDetail({
         lastHeadHeight = headHeight;
         pane.style.setProperty('--chat-head-h', headHeight + 'px');
       }
-      if (stayAtBottom.current && !restoreScroll.current && log && log.clientHeight > 0) pinLogToBottom(log);
+      if (
+        stayAtBottom.current &&
+        !restoreScroll.current &&
+        log &&
+        log.clientHeight > 0 &&
+        performance.now() >= upwardWheelHoldUntilRef.current
+      ) {
+        pinLogToBottom(log);
+      }
     };
     sync();
     const observer = new ResizeObserver(sync);
@@ -2824,8 +2852,10 @@ export function ConversationDetail({
       autoScrolling.current = false;
       programmaticPinRef.current = null;
       stayAtBottom.current = false;
+      upwardWheelHoldUntilRef.current = 0;
       lastScrollTop.current = log.scrollTop;
       lastScrollDistance.current = log.scrollHeight - log.scrollTop - log.clientHeight;
+      lastMaxScrollTopRef.current = Math.max(0, log.scrollHeight - log.clientHeight);
       const headRaw = chatPane.current
         ? getComputedStyle(chatPane.current).getPropertyValue('--chat-head-h').trim()
         : '0';
@@ -3448,6 +3478,7 @@ export function ConversationDetail({
       setCallSeats((current) => current.filter((seat) => !dispatchedSet.has(seat.key)));
       setCallPickerOpen(false);
       stayAtBottom.current = true;
+      upwardWheelHoldUntilRef.current = 0;
     }
     calls.reload(true);
     onChanged();
@@ -3499,6 +3530,9 @@ export function ConversationDetail({
     stayAtBottom.current = false;
     autoScrolling.current = false;
     programmaticPinRef.current = null;
+    lastScrollTop.current = log.scrollTop;
+    lastScrollDistance.current = Math.max(0, log.scrollHeight - log.scrollTop - log.clientHeight);
+    lastMaxScrollTopRef.current = Math.max(0, log.scrollHeight - log.clientHeight);
     requestAnimationFrame(() => {
       const offset = entry.getBoundingClientRect().top - log.getBoundingClientRect().top;
       log.scrollTo({ top: log.scrollTop + offset - Math.max(0, (log.clientHeight - entry.offsetHeight) / 2), behavior: 'smooth' });
@@ -3525,6 +3559,7 @@ export function ConversationDetail({
       ...turn,
     });
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     return key;
   };
   /** How a capsule reads inside the message before its call is listed. */
@@ -3643,6 +3678,7 @@ export function ConversationDetail({
     setContextUnavailableCode(undefined);
     setRecoveryBlockedCode(undefined);
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     const previous=messagesLast.current;
     if (!swarmDelivery && !conversationOverride && !named && !newContext &&
         previous?.scope===messageScope && messageScopeRef.current===messageScope &&
@@ -4002,6 +4038,7 @@ export function ConversationDetail({
     rebuildRequest.current = null;
     restoreScroll.current = null;
     stayAtBottom.current = true;
+    upwardWheelHoldUntilRef.current = 0;
     refresh();
   };
   const headerTitleAndChip = (
@@ -4284,14 +4321,24 @@ export function ConversationDetail({
         onScroll={(event) => {
           const log = event.currentTarget;
           if (document.hidden || log.clientWidth === 0 || log.clientHeight === 0) return;
-          const distance = log.scrollHeight - log.scrollTop - log.clientHeight;
+          const scrollTop = log.scrollTop;
+          const scrollHeight = log.scrollHeight;
+          const clientHeight = log.clientHeight;
+          const distance = scrollHeight - scrollTop - clientHeight;
+          const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+          const holdingUpwardWheel = performance.now() < upwardWheelHoldUntilRef.current;
           if (programmaticPinRef.current !== null) {
             const pinned = programmaticPinRef.current;
             programmaticPinRef.current = null;
-            if (stayAtBottom.current && Math.abs(log.scrollTop - pinned) <= 2) {
+            if (stayAtBottom.current && Math.abs(scrollTop - pinned) <= 2) {
               if (distance <= CHAT_SCROLL_BOTTOM_EPSILON) {
-                lastScrollTop.current = log.scrollTop;
+                lastScrollTop.current = scrollTop;
                 lastScrollDistance.current = Math.max(0, distance);
+                lastMaxScrollTopRef.current = maxScrollTop;
+              } else if (holdingUpwardWheel) {
+                lastScrollTop.current = scrollTop;
+                lastScrollDistance.current = Math.max(0, distance);
+                lastMaxScrollTopRef.current = maxScrollTop;
               } else {
                 pinLogToBottom(log);
               }
@@ -4299,27 +4346,37 @@ export function ConversationDetail({
             }
           }
           if (autoScrolling.current) {
-            lastScrollTop.current = log.scrollTop;
+            lastScrollTop.current = scrollTop;
             lastScrollDistance.current = distance;
+            lastMaxScrollTopRef.current = maxScrollTop;
             if (distance > CHAT_SCROLL_BOTTOM_EPSILON) return;
             autoScrolling.current = false;
           }
           const next = resolveChatScroll({
-            scrollTop: log.scrollTop,
-            scrollHeight: log.scrollHeight,
-            clientHeight: log.clientHeight,
+            scrollTop,
+            scrollHeight,
+            clientHeight,
             stayAtBottom: stayAtBottom.current,
             lastScrollTop: lastScrollTop.current,
             lastDistance: lastScrollDistance.current,
+            lastMaxScrollTop: lastMaxScrollTopRef.current,
+            suppressReattach: holdingUpwardWheel,
             restoring: !!restoreScroll.current,
           });
-          stayAtBottom.current = next.stayAtBottom;
+          if (!holdingUpwardWheel) stayAtBottom.current = next.stayAtBottom;
           if (next.pinToBottom) {
-            pinLogToBottom(log);
+            if (!holdingUpwardWheel) {
+              pinLogToBottom(log);
+              return;
+            }
+            lastScrollTop.current = scrollTop;
+            lastScrollDistance.current = Math.max(0, distance);
+            lastMaxScrollTopRef.current = maxScrollTop;
             return;
           }
           lastScrollTop.current = next.lastScrollTop;
           lastScrollDistance.current = next.lastDistance;
+          lastMaxScrollTopRef.current = maxScrollTop;
           setJumpVisible(next.jumpVisible);
           if (next.clearFresh) setJumpFresh(false);
         }}
@@ -4327,11 +4384,32 @@ export function ConversationDetail({
           const log = event.currentTarget;
           autoScrolling.current = false;
           programmaticPinRef.current = null;
-          lastScrollTop.current = log.scrollTop;
-          lastScrollDistance.current = log.scrollHeight - log.scrollTop - log.clientHeight;
-          const nextStay = resolveChatWheel(log, event, stayAtBottom.current);
-          stayAtBottom.current = nextStay;
-          if (nextStay) {
+          const scrollTop = log.scrollTop;
+          const scrollHeight = log.scrollHeight;
+          const clientHeight = log.clientHeight;
+          const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+          const now = performance.now();
+          // On macOS WKWebView the trackpad compositor can move scrollTop before the wheel
+          // event arrives; detach immediately instead of clobbering lastScrollTop first.
+          if (scrollTop < lastScrollTop.current - 0.25) stayAtBottom.current = false;
+          const upwardWheel =
+            event.deltaY < 0 &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            Math.abs(event.deltaX ?? 0) <= Math.abs(event.deltaY) * 1.5;
+          if (upwardWheel) upwardWheelHoldUntilRef.current = now + 260;
+          const nextStay = resolveChatWheel(
+            { scrollTop, scrollHeight, clientHeight },
+            event,
+            stayAtBottom.current,
+          );
+          stayAtBottom.current = upwardWheel ? false : nextStay;
+          lastScrollTop.current = scrollTop;
+          lastScrollDistance.current = Math.max(0, scrollHeight - scrollTop - clientHeight);
+          lastMaxScrollTopRef.current = maxScrollTop;
+          if (nextStay && !upwardWheel) {
+            upwardWheelHoldUntilRef.current = 0;
             setJumpVisible(false);
             setJumpFresh(false);
           }
@@ -4340,8 +4418,10 @@ export function ConversationDetail({
           const log = event.currentTarget;
           autoScrolling.current = false;
           programmaticPinRef.current = null;
+          upwardWheelHoldUntilRef.current = 0;
           lastScrollTop.current = log.scrollTop;
           lastScrollDistance.current = log.scrollHeight - log.scrollTop - log.clientHeight;
+          lastMaxScrollTopRef.current = Math.max(0, log.scrollHeight - log.clientHeight);
         }}
       >
         <ReplyActionsContext.Provider value={replyActions}>
@@ -4785,6 +4865,7 @@ export function ConversationDetail({
                                 if (sent.status === 'rejected') return false;
                                 pendingInterjection.current = null;
                                 stayAtBottom.current = true;
+                                upwardWheelHoldUntilRef.current = 0;
                                 return true;
                               }
                               return await sendNewMainTurn(replyText, []);
@@ -5036,6 +5117,7 @@ export function ConversationDetail({
                 setConfirmedVersion(sent.conversation);
                 setOptimisticActive(sent.conversation.active_session_id);
                 stayAtBottom.current = true;
+                upwardWheelHoldUntilRef.current = 0;
                 refresh();
               }}
               onChanged={refresh}
@@ -5846,6 +5928,7 @@ export function ConversationDetail({
                     reloadSwarmStatus();
                     reloadForSwarm();
                     stayAtBottom.current = true;
+                    upwardWheelHoldUntilRef.current = 0;
                     return true;
                   }
                   if (asInterjection) {
@@ -5894,6 +5977,7 @@ export function ConversationDetail({
                     if (sent.status === 'rejected') return false;
                     pendingInterjection.current = null;
                     stayAtBottom.current = true;
+                    upwardWheelHoldUntilRef.current = 0;
                     return true;
                   }
                   return await sendNewMainTurn(text, attachmentIds, undefined, sentAttachments, named, submittedAt);

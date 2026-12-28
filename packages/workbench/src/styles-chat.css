@@ -138,8 +138,12 @@
 .chat-turn {
   contain-intrinsic-size: auto 240px;
 }
-.chat-turn:not(:last-child) {
-  content-visibility: auto;
+/* WKWebView lacks scroll anchoring, so skipping offscreen layout would make older
+ * turns expand and push the viewport back down while scrolling up. */
+@supports (overflow-anchor: auto) {
+  .chat-turn:not(:last-child) {
+    content-visibility: auto;
+  }
 }
 .msg-user {
   container: msg-user / inline-size;

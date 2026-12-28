@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
+import { getPowerState } from './lib-power.ts';
 
 /**
  * Motion for rows that enter a transcript. What was already on screen glides from where the reader last
@@ -20,7 +21,10 @@ const REST: Required<Pose> = { opacity: '1', translate: '0 0', scale: '1' };
 const glides = new WeakMap<HTMLElement, Animation>();
 const entrances = new WeakMap<HTMLElement, Animation>();
 
-const still = () => document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const still = () =>
+  document.hidden ||
+  getPowerState() !== 'active' ||
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /**
  * Plays from `from` to the resting pose. A new animation is pending for its first frame, which would paint

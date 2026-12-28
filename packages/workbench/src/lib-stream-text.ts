@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useReducedMotion } from "./lib-hooks.ts";
+import { getPowerState, usePowerState } from "./lib-power.ts";
 
 const SAFETY_DEADLINE_MS = 120;
 
@@ -49,19 +50,21 @@ export function nextStreamTextSlice(
 /** Smoothly pace streaming append updates across frames while keeping catch-up low-latency. */
 export function useStreamText(text: string, streaming: boolean): string {
   const reducedMotion = useReducedMotion();
+  const powerState = usePowerState();
   const [hidden, setHidden] = useState(
     () => typeof document === "undefined" || document.hidden,
   );
+  const nonActive = hidden || powerState !== "active";
   const [displayed, setDisplayed] = useState(text);
   const displayedRef = useRef(displayed);
   const latestRef = useRef(text);
   const streamingRef = useRef(streaming);
   const reducedMotionRef = useRef(reducedMotion);
-  const hiddenRef = useRef(hidden);
+  const hiddenRef = useRef(nonActive);
   latestRef.current = text;
   streamingRef.current = streaming;
   reducedMotionRef.current = reducedMotion;
-  hiddenRef.current = hidden;
+  hiddenRef.current = nonActive;
 
   const frameRef = useRef<number | null>(null);
   const deadlineRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -154,7 +157,7 @@ export function useStreamText(text: string, streaming: boolean): string {
     text,
     streaming,
     reducedMotion,
-    hidden,
+    nonActive,
   );
 
   useEffect(() => {
@@ -175,7 +178,7 @@ export function useStreamText(text: string, streaming: boolean): string {
     if (typeof document === "undefined") return cancel;
     const visibility = () => {
       const nextHidden = document.hidden;
-      hiddenRef.current = nextHidden;
+      hiddenRef.current = nextHidden || getPowerState() !== "active";
       setHidden(nextHidden);
       if (displayedRef.current !== latestRef.current) {
         flush();

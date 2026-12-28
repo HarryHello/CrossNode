@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { formatClaudeDuration, formatClaudeTokens } from './lib-claude-spinner.ts';
 import { serverClockSnapshot, sharedClock } from './lib-clock.ts';
 import { liveLine, type LiveInfo, type LiveLine, type LiveState } from './lib-live-row.ts';
-import { getPowerState } from './lib-power.ts';
+import { getPowerState, usePowerState } from './lib-power.ts';
 import { piSpinnerShape, type SpinnerShape } from './lib-provider-spinner.ts';
 import { AntigravityCrystal } from './ui-antigravity-crystal.tsx';
 import { ClaudeMark } from './ui-claude-mark.tsx';
@@ -123,7 +123,8 @@ const SHAPES: Record<LiveState, SpinnerShape> = {
  * has settled: the marks of Claude, Antigravity and ZCode leave by themselves, the others fade in the shape they had.
  */
 export function AgentIcon({ provider, state, activity }: Pick<LiveInfo, 'provider' | 'activity'> & { state: LiveState | 'gone' }) {
-  const still = useReducedMotion();
+  const powerState = usePowerState();
+  const still = useReducedMotion() || powerState !== 'active';
   const shown = useDwell(state, SHAPE_MS);
   const last = useRef<LiveState>('think');
   if (shown !== 'gone') last.current = shown;
@@ -163,6 +164,8 @@ function VerbText({ line }: { line: LiveLine }) {
  * did not change stays where it is, and whatever follows the words glides to its new position.
  */
 export function LiveWords({ line }: { line: LiveLine }) {
+  const powerState = usePowerState();
+  const calm = powerState !== 'active';
   const text = line.verb + '\n' + (line.target ?? '');
   const [shown, setShown] = useState({ line, text, words: 0, verb: 0 });
   const [ghost, setGhost] = useState<{ line: LiveLine; id: number; sameVerb: boolean } | null>(null);
@@ -170,7 +173,11 @@ export function LiveWords({ line }: { line: LiveLine }) {
   const width = useRef(0);
   if (shown.text !== text) {
     const sameVerb = !!line.target && shown.line.verb === line.verb;
-    setGhost({ line: shown.line, id: shown.words, sameVerb });
+    if (calm) {
+      if (ghost) setGhost(null);
+    } else {
+      setGhost({ line: shown.line, id: shown.words, sameVerb });
+    }
     setShown({ line, text, words: shown.words + 1, verb: shown.verb + (sameVerb ? 0 : 1) });
   }
   useLayoutEffect(() => {
@@ -178,24 +185,33 @@ export function LiveWords({ line }: { line: LiveLine }) {
     width.current = now;
     // The old words keep the width they had, so they lift away exactly as they stood.
     node.style.setProperty('--ghost-width', before + 1 + 'px');
-    if (!shown.words || Math.abs(before - now) < 2 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (
+      !shown.words ||
+      calm ||
+      Math.abs(before - now) < 2 ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) return;
     // Moving left it would run over the old words, so it waits until they have mostly gone.
     const delay = before > now ? 90 : 0;
     for (let next = node.nextElementSibling; next; next = next.nextElementSibling)
       next.animate([{ translate: `${before - now}px 0` }, { translate: '0 0' }], { duration: 260, delay, fill: 'backwards', easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' });
-  }, [shown.words]);
+  }, [shown.words, calm]);
   useEffect(() => {
     if (!ghost) return;
+    if (calm) {
+      setGhost(null);
+      return;
+    }
     const timer = window.setTimeout(() => setGhost(null), GHOST_MS);
     return () => window.clearTimeout(timer);
-  }, [ghost]);
+  }, [ghost, calm]);
   const swapped = shown.words > 0 ? '1' : undefined;
   return <span ref={ref} className="live-words" title={line.full}>
     <span className="live-text" data-shine={line.state === 'wait' ? undefined : '1'}>
       {line.verb ? <span key={'verb:' + shown.verb} className="live-verb" data-swapped={swapped}><VerbText line={line} /></span> : null}
       {line.target ? <span key={'target:' + shown.words} className="live-target" data-swapped={swapped} data-code={line.code ? '1' : undefined}>{line.target}</span> : null}
     </span>
-    {ghost ? <span key={'ghost:' + ghost.id} className="live-text live-ghost" aria-hidden="true">
+    {!calm && ghost ? <span key={'ghost:' + ghost.id} className="live-text live-ghost" aria-hidden="true">
       {ghost.line.verb ? <span className="live-verb" data-same={ghost.sameVerb ? '1' : undefined}><VerbText line={ghost.line} /></span> : null}
       {ghost.line.target ? <span className="live-target" data-code={ghost.line.code ? '1' : undefined}>{ghost.line.target}</span> : null}
     </span> : null}
