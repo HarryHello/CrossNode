@@ -37,6 +37,8 @@ mod window_state;
 mod power_state;
 #[cfg(target_os = "macos")]
 mod macos_power;
+#[cfg(target_os = "macos")]
+mod macos_notifications;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod macos_host;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
