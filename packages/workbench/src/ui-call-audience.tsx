@@ -12,6 +12,7 @@ import { Avatar } from './ui-avatar.tsx';
 import { Icon } from './ui-icons.tsx';
 import { Tip } from './ui-tip.tsx';
 import { useReservedChatWidth } from './ui-task-browser.tsx';
+import { isPowerPaused, subscribePowerState } from './lib-power.ts';
 import './styles-call-audience.css';
 
 /** Rail width; the docked tools panel leaves this much beside the chat. */
@@ -46,8 +47,22 @@ function ClaudeSpinner({ inline = false }: { inline?: boolean }) {
   const [frame, setFrame] = useState(4);
   useEffect(() => {
     if (prefersReducedMotion()) return;
-    const timer = window.setInterval(() => setFrame((value) => (value + 1) % SPINNER_FRAMES.length), 120);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const sync = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+      if (!isPowerPaused()) {
+        timer = window.setInterval(() => setFrame((value) => (value + 1) % SPINNER_FRAMES.length), 120);
+      }
+    };
+    sync();
+    const unsub = subscribePowerState(sync);
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      unsub();
+    };
   }, []);
   return (
     <i className={inline ? 'call-audience-spinner-inline' : 'call-audience-spinner'} aria-hidden="true">

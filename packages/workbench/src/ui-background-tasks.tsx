@@ -6,8 +6,11 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
 } from 'react';
+import { noClockSubscription, serverClockSnapshot, sharedClock } from './lib-clock.ts';
+import { isPowerPaused, subscribePowerState } from './lib-power.ts';
 import { createPortal } from 'react-dom';
 import type {
   BackgroundTaskCategory,
@@ -150,7 +153,13 @@ export function BackgroundTasksIndicator({
   const [open, setOpen] = useState(defaultOpen);
   const [residentExpanded, setResidentExpanded] = useState(false);
   const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const elapsedClock = sharedClock(1000);
+  const clockNow = useSyncExternalStore(
+    open ? elapsedClock.subscribe : noClockSubscription,
+    open ? elapsedClock.getSnapshot : serverClockSnapshot,
+    serverClockSnapshot,
+  );
+  const nowMs = clockNow || Date.now();
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
   const [popoverPlacement, setPopoverPlacement] = useState<'top' | 'bottom'>(
     placement === 'top' ? 'top' : 'bottom',
@@ -175,39 +184,44 @@ export function BackgroundTasksIndicator({
   // Event-driven refresh debounced at 400ms whenever SSE reports live activity changes.
   useEffect(() => {
     if (activityTick === 0) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isPowerPaused()) return;
     const timer = window.setTimeout(() => {
-      void fetchBackgroundTasksNow();
+      if (!isPowerPaused()) void fetchBackgroundTasksNow();
     }, 400);
     return () => window.clearTimeout(timer);
   }, [activityTick]);
 
-  // Lightweight 10s fallback poll while tasks exist and tab is visible; also refresh on tab return.
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const onVisibility = () => {
-      if (!document.hidden) void fetchBackgroundTasksNow();
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, []);
-
+  // Lightweight 10s fallback poll while tasks exist and power is active/background; refresh on resume.
   useEffect(() => {
     if (!hasTasks && !state.error) return;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void fetchBackgroundTasksNow();
-    }, 10_000);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    let wasPaused = isPowerPaused();
+    const sync = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+      const paused = isPowerPaused();
+      if (wasPaused && !paused) void fetchBackgroundTasksNow();
+      wasPaused = paused;
+      if (!paused) {
+        timer = window.setInterval(() => {
+          if (!isPowerPaused()) void fetchBackgroundTasksNow();
+        }, 10_000);
+      }
+    };
+    sync();
+    const unsub = subscribePowerState(sync);
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      unsub();
+    };
   }, [hasTasks, state.error]);
 
-  // Refresh immediately when popover opens and tick elapsed timers every 1s while open.
+  // Refresh immediately when popover opens; elapsed timers subscribe to sharedClock(1000) only while open.
   useEffect(() => {
     if (!open) return;
-    setNowMs(Date.now());
     void fetchBackgroundTasksNow();
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
   }, [open]);
 
   // Close automatically if the last task finishes while the popover is open and no error remains.

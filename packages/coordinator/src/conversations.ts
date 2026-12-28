@@ -4477,6 +4477,9 @@ export class Conversations {
     }
     return { conversation: this.get(conversation.id), turn: this.getTurn(args.id) };
   }
+  hasPendingBackgroundWork(): boolean {
+    return this.background.hasPendingWork();
+  }
   /** Resume only an owner-decided exact operation whose original known turn has ended. */
   reconcileBackgroundCommands(): Promise<void> {
     return this.background.reconcile();

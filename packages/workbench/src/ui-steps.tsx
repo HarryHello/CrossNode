@@ -5,6 +5,7 @@ import { client } from "./lib-api.ts";
 import { read, toApiError, type ApiError } from "./lib-api.ts";
 import { pretty } from "./lib-format.ts";
 import { href, useEventStream, type StreamStatus } from "./lib-hooks.ts";
+import { isPowerPaused, subscribePowerState } from "./lib-power.ts";
 import {
   getSharedSessionStreamLastSequence,
   getSharedSessionStreamStatus,
@@ -460,13 +461,33 @@ export function useStepEvents(
     // Also runs once when the turn finishes: its stream may close before the final
     // tool result arrives at this component. Each retry resumes after the last read.
     const pollVisible = () => {
-      if (!document.hidden) void catchUp();
+      if (!isPowerPaused()) void catchUp();
     };
-    const timer = setInterval(pollVisible, 5000);
-    document.addEventListener("visibilitychange", pollVisible);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let wasPaused = isPowerPaused();
+    let stopped = false;
+    const syncPolling = () => {
+      if (stopped) return;
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      const paused = isPowerPaused();
+      if (wasPaused && !paused) void catchUp();
+      wasPaused = paused;
+      if (!paused) {
+        timer = setInterval(pollVisible, 5000);
+      }
+    };
+    syncPolling();
+    const unsubPower = subscribePowerState(syncPolling);
     const stopPolling = () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", pollVisible);
+      stopped = true;
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      unsubPower();
     };
     if (!(live && resumeCatchUpInFlight.current)) {
       void catchUp();

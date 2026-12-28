@@ -892,9 +892,15 @@ export async function dispatchManagementProcedure(
   if (method === 'conversations.goal.set') {
     const chat = backend.conversations.get(p.conversation_id);
     await backend.readDshCommandSupport(backend.agentProfiles.get(chat.agent_profile_id));
-    return backend.conversationGoals.set(p);
+    const goal = backend.conversationGoals.set(p);
+    backend.wakeGoalLoop();
+    return goal;
   }
-  if (method === 'conversations.goal.update') return backend.conversationGoals.updateWithNativeControl(p);
+  if (method === 'conversations.goal.update') {
+    const goal = await backend.conversationGoals.updateWithNativeControl(p);
+    backend.wakeGoalLoop();
+    return goal;
+  }
   if (method === 'conversations.list') return backend.conversations.list(p);
   if (method === 'conversations.list_deleted') return backend.conversations.listDeleted(p);
   if (method === 'conversations.list_archived') return backend.conversations.listArchived(p);

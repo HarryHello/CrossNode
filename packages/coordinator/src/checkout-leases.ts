@@ -84,6 +84,7 @@ function decodeLeaseRow(row: Row): CheckoutWriteLease {
  */
 export class CheckoutLeases {
   readonly db: DatabaseSync;
+  private knownNonEmpty = true;
 
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -161,6 +162,10 @@ export class CheckoutLeases {
     return row ? decodeLeaseRow(row as Row) : null;
   }
 
+  hasLeases(): boolean {
+    return this.knownNonEmpty;
+  }
+
   list(projectId?: string): CheckoutWriteLease[] {
     const rows = projectId
       ? this.db
@@ -169,6 +174,7 @@ export class CheckoutLeases {
       : this.db
           .prepare('SELECT * FROM checkout_write_leases ORDER BY acquired_at, physical_checkout_key')
           .all();
+    if (!projectId) this.knownNonEmpty = rows.length > 0;
     return rows.map((row) => decodeLeaseRow(row as Row));
   }
 
@@ -212,6 +218,7 @@ export class CheckoutLeases {
           now,
           now,
         );
+      this.knownNonEmpty = true;
       return {
         ok: true as const,
         lease: {
@@ -316,6 +323,7 @@ export class CheckoutLeases {
           updated_at: now,
         });
       }
+      if (leases.length > 0) this.knownNonEmpty = true;
       return { ok: true as const, leases };
     });
   }
@@ -449,6 +457,7 @@ export class CheckoutLeases {
           now,
           now,
         );
+      this.knownNonEmpty = true;
       return this.byPhysicalKey(input.physical_checkout_key)!;
     });
   }

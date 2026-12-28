@@ -1,4 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { noClockSubscription, serverClockSnapshot, sharedClock } from './lib-clock.ts';
+import { isPowerPaused, subscribePowerState } from './lib-power.ts';
 import { useLocale } from './lib-i18n.ts';
 import { formatClaudeDuration, formatClaudeTokens } from './lib-claude-spinner.ts';
 import {
@@ -133,43 +135,103 @@ function HalftoneWhale({ shape, reducedMotion }: { shape: SpinnerShape; reducedM
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
-    // 30 fps is enough for dots this small; a still whale only needs to follow a theme change.
-    const interval = reducedMotion ? 500 : 33;
-    let frame = 0;
-    let drawn = -Infinity;
-    let toned = -Infinity;
-    let tones: Rgb[] = [];
-    const paint = (time: number) => {
-      frame = window.requestAnimationFrame(paint);
-      if (time - drawn < interval - 2) return;
-      drawn = time;
-      if (time - toned > 500) {
-        toned = time;
-        const style = getComputedStyle(canvas);
-        tones = ['--pv-d1', '--pv-d2', '--pv-d3'].map((name) => rgb(style.getPropertyValue(name)));
-      }
-      drawWhale(canvas, tones, shapeRef.current, time, reducedMotion);
+    const readTones = (): Rgb[] => {
+      const style = getComputedStyle(canvas);
+      return ['--pv-d1', '--pv-d2', '--pv-d3'].map((name) => rgb(style.getPropertyValue(name)));
     };
-    frame = window.requestAnimationFrame(paint);
-    return () => window.cancelAnimationFrame(frame);
+    let tones: Rgb[] = readTones();
+    let timer: number | undefined;
+    let inView = true;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const paint = () => {
+      drawWhale(canvas, tones, shapeRef.current, performance.now(), reducedMotion);
+    };
+    const themeObserver =
+      typeof MutationObserver === 'function' && typeof document !== 'undefined'
+        ? new MutationObserver(() => {
+            tones = readTones();
+            paint();
+          })
+        : null;
+    if (themeObserver && typeof document !== 'undefined') {
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme', 'data-light-palette'],
+      });
+    }
+    paint();
+    if (reducedMotion) {
+      return () => {
+        themeObserver?.disconnect();
+      };
+    }
+    const shouldAnimate = () => inView && !isPowerPaused();
+    const schedule = () => {
+      clearTimer();
+      if (!shouldAnimate()) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        if (!shouldAnimate()) return;
+        paint();
+        schedule();
+      }, 50);
+    };
+    schedule();
+    const unsubPower = subscribePowerState(() => {
+      if (shouldAnimate()) {
+        if (timer === undefined) {
+          paint();
+          schedule();
+        }
+      } else {
+        clearTimer();
+      }
+    });
+    const observer =
+      typeof IntersectionObserver === 'function'
+        ? new IntersectionObserver((entries) => {
+            inView = entries.some((entry) => entry.isIntersecting);
+            if (shouldAnimate()) {
+              if (timer === undefined) {
+                paint();
+                schedule();
+              }
+            } else {
+              clearTimer();
+            }
+          })
+        : null;
+    observer?.observe(canvas);
+    return () => {
+      clearTimer();
+      unsubPower();
+      observer?.disconnect();
+      themeObserver?.disconnect();
+    };
   }, [reducedMotion]);
 
   return <canvas ref={ref} className="pv-whale" data-shape={shape} aria-hidden="true" />;
 }
 
-function useElapsedSeconds(startedAt?: string | null): number {
+function useElapsedSeconds(startedAt?: string | null, enabled = true): number {
   const [mountTime] = useState(() => Date.now());
   const startMs = useMemo(() => {
     const parsed = startedAt ? Date.parse(startedAt) : Number.NaN;
     return Number.isFinite(parsed) ? parsed : mountTime;
   }, [startedAt, mountTime]);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [startMs]);
-  return Math.max(0, Math.floor((now - startMs) / 1000));
+  const clock = sharedClock(1000);
+  const now = useSyncExternalStore(
+    enabled ? clock.subscribe : noClockSubscription,
+    enabled ? clock.getSnapshot : serverClockSnapshot,
+    serverClockSnapshot,
+  );
+  if (!enabled) return 0;
+  return Math.max(0, Math.floor(((now || Date.now()) - startMs) / 1000));
 }
 
 /** Output tokens once there are any, otherwise what went in. */
@@ -265,7 +327,7 @@ function SpinnerLine({ provider, glyph, text, meta }: { provider: 'codex' | 'dsh
 export function CodexLiveSpinner({ seed, startedAt, tokens, activity, hideElapsed = false }: SpinnerProps) {
   useLocale();
   const reducedMotion = useReducedMotion();
-  const elapsed = useElapsedSeconds(startedAt);
+  const elapsed = useElapsedSeconds(startedAt, !hideElapsed);
   const readout = useTokenReadout(tokens, seed, reducedMotion);
   const meta = [hideElapsed ? null : formatClaudeDuration(elapsed), readout].filter(Boolean).join(' · ');
   return (
@@ -281,7 +343,7 @@ export function CodexLiveSpinner({ seed, startedAt, tokens, activity, hideElapse
 export function DshLiveSpinner({ seed, startedAt, tokens, activity, hideElapsed = false }: SpinnerProps) {
   useLocale();
   const reducedMotion = useReducedMotion();
-  const elapsed = useElapsedSeconds(startedAt);
+  const elapsed = useElapsedSeconds(startedAt, !hideElapsed);
   const readout = useTokenReadout(tokens, seed, reducedMotion);
   const spent = readout ? `${readout} tokens` : null;
   const meta = hideElapsed ? spent : `(${[formatClaudeDuration(elapsed), spent].filter(Boolean).join(' · ')})`;
@@ -298,7 +360,7 @@ export function DshLiveSpinner({ seed, startedAt, tokens, activity, hideElapsed 
 export function GrokLiveSpinner({ seed, startedAt, tokens, activity, hideElapsed = false }: SpinnerProps) {
   useLocale();
   const reducedMotion = useReducedMotion();
-  const elapsed = useElapsedSeconds(startedAt);
+  const elapsed = useElapsedSeconds(startedAt, !hideElapsed);
   const readout = useTokenReadout(tokens, seed, reducedMotion);
   const meta = [hideElapsed ? null : formatClaudeDuration(elapsed), readout].filter(Boolean).join(' · ');
   return (
@@ -314,7 +376,7 @@ export function GrokLiveSpinner({ seed, startedAt, tokens, activity, hideElapsed
 export function MinimaxLiveSpinner({ seed, startedAt, tokens, activity, hideElapsed = false }: SpinnerProps) {
   useLocale();
   const reducedMotion = useReducedMotion();
-  const elapsed = useElapsedSeconds(startedAt);
+  const elapsed = useElapsedSeconds(startedAt, !hideElapsed);
   const readout = useTokenReadout(tokens, seed, reducedMotion);
   const meta = [hideElapsed ? null : formatClaudeDuration(elapsed), readout].filter(Boolean).join(' · ');
   return (

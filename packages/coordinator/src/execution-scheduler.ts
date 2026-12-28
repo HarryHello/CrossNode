@@ -296,7 +296,8 @@ export class ExecutionScheduler {
   private nodeStates = new Map<string, NodeWindowState>();
   private lastProject = '';
   private closed = false;
-  private timer: ReturnType<typeof setInterval>;
+  private pumpIntervalMs: number;
+  private timer?: ReturnType<typeof setInterval>;
   private now: () => number;
   private monotonicNow: () => number;
   private totalAdmitted = 0;
@@ -312,8 +313,18 @@ export class ExecutionScheduler {
     db.exec(
       'CREATE TABLE IF NOT EXISTS execution_policy(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,policy_json TEXT NOT NULL)',
     );
-    this.timer = setInterval(() => this.pump(), options.pumpIntervalMs ?? 500);
-    this.timer.unref();
+    this.pumpIntervalMs = options.pumpIntervalMs ?? 500;
+  }
+
+  private syncTimer() {
+    const needed = !this.closed && this.waiting.length > 0;
+    if (needed && !this.timer) {
+      this.timer = setInterval(() => this.pump(), this.pumpIntervalMs);
+      this.timer.unref();
+    } else if (!needed && this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
   }
 
   private readPolicyState(): ParsedPolicyState {
@@ -904,6 +915,7 @@ export class ExecutionScheduler {
         abort: () => {
           this.waiting = this.waiting.filter((t) => t !== ticket);
           this.resetIdleNodes(this.readPolicyState().stored.max_active_tasks);
+          this.syncTimer();
           reject(new CrossnodeError('CANCELLED', 'Session cancelled while queued.'));
         },
       };
@@ -932,12 +944,16 @@ export class ExecutionScheduler {
   }
 
   private pump(preloadedPolicy?: ParsedPolicyState) {
-    if (this.closed) return;
+    if (this.closed) {
+      this.syncTimer();
+      return;
+    }
     if (!this.waiting.length) {
       if (this.nodeStates.size) {
         const state = preloadedPolicy ?? this.readPolicyState();
         this.resetIdleNodes(state.stored.max_active_tasks);
       }
+      this.syncTimer();
       return;
     }
     // Read policy once for this synchronous admission pass.
@@ -954,7 +970,10 @@ export class ExecutionScheduler {
         ticket.blocked_by = block?.holder ?? null;
         return !block;
       });
-      if (!ready.length) return;
+      if (!ready.length) {
+        this.syncTimer();
+        return;
+      }
       // Zero Hold-and-Wait: evaluate checkout write leases atomically inside admission.
       // Prioritize higher priority tiers (P0 -> P1 -> P2 -> P3) and within each tier
       // apply per-project round-robin. Only drop to a lower tier if no ticket in the
@@ -988,7 +1007,10 @@ export class ExecutionScheduler {
         }
         if (next) break;
       }
-      if (!next) return;
+      if (!next) {
+        this.syncTimer();
+        return;
+      }
       this.waiting = this.waiting.filter((t) => t !== next);
       next.signal.removeEventListener('abort', next.abort);
       this.lastProject = next.project_id;
@@ -1042,6 +1064,7 @@ export class ExecutionScheduler {
         }
       });
     }
+    this.syncTimer();
   }
 
   private p95WaitMs(): number {
@@ -1178,7 +1201,7 @@ export class ExecutionScheduler {
 
   close() {
     this.closed = true;
-    clearInterval(this.timer);
+    this.syncTimer();
     for (const ticket of this.waiting.splice(0)) {
       ticket.signal.removeEventListener('abort', ticket.abort);
       ticket.reject(new CrossnodeError('CANCELLED', 'Execution scheduler closed.'));

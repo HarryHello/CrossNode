@@ -110,7 +110,8 @@ export class TeamService {
   readonly ports: TeamServicePorts;
   readonly chatProjection: TeamChat;
   canAutoResumeJob?: (teamId: string, jobId: string) => boolean;
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private started = false;
   private closed = false;
   private closeTask?: Promise<void>;
   constructor(
@@ -187,16 +188,40 @@ export class TeamService {
   }
   start() {
     this.scheduler.start();
-    this.timer = setInterval(() => {
+    if (this.started || this.closed) return;
+    this.started = true;
+    this.scheduleMonitor(500);
+  }
+  private scheduleMonitor(delayMs: number) {
+    if (!this.started || this.closed) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
       if (this.closed) return;
+      let hasActiveTeams = false;
       try {
-        this.reconcileApprovals();
-        this.publishPresence();
+        const teams = this.store.list();
+        const active = teams.filter(
+          (team) => !['draft', 'cancelled', 'accepted'].includes(team.status),
+        );
+        hasActiveTeams = active.length > 0;
+        if (hasActiveTeams) {
+          this.reconcileApprovals();
+          this.publishPresence();
+        }
       } catch (error) {
         this.managementEvent('teams.presence_error', { error: publicError(error) });
       }
-    }, 500);
+      this.scheduleMonitor(hasActiveTeams ? 500 : 15_000);
+    }, delayMs);
     this.timer.unref();
+  }
+  private wakeMonitor() {
+    if (!this.started || this.closed) return;
+    this.scheduleMonitor(500);
   }
   private authorizedMember(team: TeamRecord, member: TeamMember): TeamMember {
     return { ...member, scope: this.effectiveScope?.(team, member) ?? member.scope };
@@ -584,6 +609,7 @@ export class TeamService {
       );
     else fail('NOT_FOUND', 'Unknown task-team procedure.');
     this.scheduler.wake();
+    this.wakeMonitor();
     const teamId =
       p.team_id ?? p.id ?? (p.job_id ? this.store.getJob(p.job_id).team_id : undefined);
     if (teamId) this.publishPresence(teamId);
@@ -1283,6 +1309,7 @@ export class TeamService {
       );
     } else fail('UNSUPPORTED', 'Unknown team tool.');
     this.scheduler.wake();
+    this.wakeMonitor();
     this.publishPresence(teamId);
     return result;
   }
@@ -1691,7 +1718,11 @@ export class TeamService {
   close(): Promise<void> {
     return (this.closeTask ??= (async () => {
       this.closed = true;
-      clearInterval(this.timer);
+      this.started = false;
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
       for (const team of this.store.list())
         if (team.status === 'running') this.store.suspendForShutdown(team.definition.id);
       await this.scheduler.close();

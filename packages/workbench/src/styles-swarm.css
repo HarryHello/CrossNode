@@ -991,9 +991,7 @@ button.swarm-card { cursor: pointer; }
   padding: 2px 10px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--paper) 92%, transparent);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: color-mix(in srgb, var(--paper) 96%, transparent);
   color: var(--ink-2);
   font: 500 11.5px/1.5 var(--sans);
   letter-spacing: 0.01em;
@@ -1266,7 +1264,7 @@ button.swarm-card { cursor: pointer; }
 .swarm-graph svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .swarm-graph path { fill: none; stroke: var(--line-2); stroke-width: 1.5; }
 .swarm-graph path[data-tier='standby'] { opacity: 0.55; stroke-dasharray: 3 3; }
-.swarm-graph path[data-tone='live'] { stroke: color-mix(in srgb, var(--moss) 60%, transparent); stroke-dasharray: 5 5; animation: swarm-flow 1.4s linear infinite; }
+.swarm-graph path[data-tone='live'] { stroke: color-mix(in srgb, var(--moss) 60%, transparent); stroke-dasharray: 5 5; animation: swarm-breathe 2.4s ease-in-out infinite; }
 .swarm-node {
   position: absolute;
   transform: translate(-50%, -50%);
@@ -1294,7 +1292,6 @@ button.swarm-card { cursor: pointer; }
 
 @keyframes swarm-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 @keyframes swarm-ring { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.05); opacity: 0.55; } }
-@keyframes swarm-flow { to { stroke-dashoffset: -10; } }
 
 @media (prefers-reduced-motion: reduce) {
   .swarm-status i, .swarm-state i, .swarm-figure::after, .swarm-graph path, .swarm-progress-toggle-dot, .swarm-ws-dot { animation: none !important; }

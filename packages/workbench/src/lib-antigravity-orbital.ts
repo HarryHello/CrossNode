@@ -9,6 +9,8 @@
  * floats while the pointer is on it, so an open panel left alone costs nothing.
  */
 
+import { isPowerPaused, subscribePowerState } from './lib-power.ts';
+
 export type CloudTarget = {
   l: number;
   size: number;
@@ -346,7 +348,7 @@ export function createOrbitalCloud(canvas: HTMLCanvasElement, options: OrbitalCl
 
   const loop = (now: number) => {
     frame = 0;
-    if (dead) return;
+    if (dead || isPowerPaused()) return;
     const dt = clamp((now - last) / 1000, 0, 0.05);
     const busy = lively(now);
     // The gentle float needs only half the frames.
@@ -359,10 +361,24 @@ export function createOrbitalCloud(canvas: HTMLCanvasElement, options: OrbitalCl
     if (busy || awake(now) || vigor > 0.01) frame = requestAnimationFrame(loop);
   };
   const wake = () => {
-    if (still || dead || frame) return;
+    if (still || dead || frame || isPowerPaused()) return;
     last = performance.now();
     frame = requestAnimationFrame(loop);
   };
+  const unsubPower = subscribePowerState(() => {
+    if (dead) return;
+    if (isPowerPaused()) {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      return;
+    }
+    const now = performance.now();
+    if (!still && (busyRunning || lively(now) || awake(now) || vigor > 0.01)) {
+      wake();
+    }
+  });
 
   function paint(now: number) {
     if (!ctx || !W || !H) return;
@@ -681,6 +697,7 @@ export function createOrbitalCloud(canvas: HTMLCanvasElement, options: OrbitalCl
     destroy() {
       dead = true;
       cancelAnimationFrame(frame);
+      unsubPower();
       observer.disconnect();
     },
   };
