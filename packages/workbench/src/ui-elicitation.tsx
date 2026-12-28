@@ -8,12 +8,14 @@ import {
 import type { UserInputRecord } from '../../contracts/src/user-input.ts';
 import { forgetIntent, intents, mutate, replayIntent } from './lib-api.ts';
 import {
+  elicitationAcceptResponse,
   elicitationDraftResponse,
   elicitationFieldNames,
   elicitationOptions,
   elicitationUrlTarget,
   initialElicitationDrafts,
   invalidElicitationFields,
+  isApprovalElicitation,
   type ElicitationDrafts,
   type ElicitationFieldDraft,
 } from './lib-elicitation.ts';
@@ -53,7 +55,15 @@ export function ElicitationCard({ record, name, onChanged }: {
     (intent.params as { project_id?: string }).project_id === record.project_id);
   const locked = !!action.busy || unresolved.length > 0;
   const target = request.mode === 'url' ? elicitationUrlTarget(request.url) : null;
+  const approvalRequest = isApprovalElicitation(request) ? request : null;
+  const approval = approvalRequest?.approval ?? null;
+  const hasFields = request.mode === 'form' && Object.keys(request.requested_schema.properties).length > 0;
+  const persistSet = new Set(approval?.persist_options ?? []);
+  const hasSession = persistSet.has('session');
+  const hasAlways = persistSet.has('always');
+  const primaryPersist = hasSession ? 'session' : hasAlways ? 'always' : undefined;
   const responseAction = current.elicitation_response?.action ?? (current.status === 'cancelled' ? 'cancel' : 'accept');
+  const responsePersist = current.elicitation_response?.persist;
   const webCompleted=request.mode==='url'&&responseAction==='accept'&&current.elicitation_completion?.status==='completed';
   const unresolvedRef = useRef(unresolved);
   unresolvedRef.current = unresolved;
@@ -81,7 +91,10 @@ export function ElicitationCard({ record, name, onChanged }: {
     submitting.current = true;
     setValidation(null);
     setInvalidFields([]);
-    void action.run(response.action, async () => {
+    const actionKey = response.action === 'accept' && response.persist
+      ? `accept:${response.persist}`
+      : response.action;
+    void action.run(actionKey, async () => {
       try {
         setSettled(await mutate('questions.respond', {
           project_id: record.project_id,
@@ -95,16 +108,53 @@ export function ElicitationCard({ record, name, onChanged }: {
     });
   };
 
+  const pendingTitle = approval
+    ? request.title || approval.connector_name || tr('工具授权请求', 'Tool approval request')
+    : request.title || tr('工具需要补充信息', 'A tool needs more information');
+  const settledTitle = approval
+    ? responseAction === 'accept'
+      ? responsePersist === 'always'
+        ? tr('已始终允许', 'Always allowed')
+        : responsePersist === 'session'
+          ? tr('已允许（本次会话）', 'Allowed for this session')
+          : tr('已允许', 'Allowed')
+      : responseAction === 'decline'
+        ? tr('已拒绝', 'Declined')
+        : tr('已取消', 'Cancelled')
+    : webCompleted
+      ? tr('网页操作已完成', 'Web step completed')
+      : responseAction === 'accept'
+        ? tr('已提交回复', 'Response submitted')
+        : responseAction === 'decline'
+          ? tr('已拒绝提供', 'Request declined')
+          : tr('已取消本次请求', 'Request cancelled');
+
   return <div className="user-question-entry elicitation-entry" data-status={current.status}>
-    <article className="user-question-card elicitation-card" data-question-id={record.id} data-status={current.status}>
+    <article
+      className="user-question-card elicitation-card"
+      data-question-id={record.id}
+      data-status={current.status}
+      data-approval-kind={approval?.kind}
+      data-connector-id={approval?.connector_id}
+    >
       <header className="user-question-heading">
         <h3 className="user-question-title" id={domId + '-title'}>
-          {pending ? request.title || tr('工具需要补充信息', 'A tool needs more information')
-            : webCompleted ? tr('网页操作已完成', 'Web step completed')
-            : responseAction === 'accept' ? tr('已提交回复', 'Response submitted')
-            : responseAction === 'decline' ? tr('已拒绝提供', 'Request declined') : tr('已取消本次请求', 'Request cancelled')}
+          {pending ? pendingTitle : settledTitle}
         </h3>
-        <span className="elicitation-kind">{request.mode === 'form' ? tr('填写信息', 'Form') : tr('网页操作', 'Web step')}</span>
+        {approval ? (
+          <div className="elicitation-badges">
+            {approval.risk_level === 'high' && (
+              <span className="elicitation-kind elicitation-risk-high">{tr('高风险', 'High risk')}</span>
+            )}
+            <span className="elicitation-kind">
+              {approval.connector_id === 'computer-use'
+                ? tr('桌面控制', 'Computer Use')
+                : tr('工具授权', 'Tool approval')}
+            </span>
+          </div>
+        ) : (
+          <span className="elicitation-kind">{request.mode === 'form' ? tr('填写信息', 'Form') : tr('网页操作', 'Web step')}</span>
+        )}
       </header>
       <div className="elicitation-source">
         <span>{tr('请求来源', 'Requested by')}</span>
@@ -113,15 +163,28 @@ export function ElicitationCard({ record, name, onChanged }: {
       </div>
       {pending ? <form className="user-question-body" noValidate onSubmit={event => {
         event.preventDefault();
-        if (request.mode === 'form') submit(elicitationDraftResponse(request.requested_schema, values));
+        if (request.mode === 'form') submit(elicitationAcceptResponse(request, values, primaryPersist));
       }} onKeyDown={event => {
         // Reviewing defaults never submits implicitly; text-entry Enter and IME belong to the field.
         if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.target instanceof HTMLInputElement && event.target.type !== 'checkbox') event.preventDefault();
       }}>
         <div className="elicitation-message" id={domId + '-message'}>{request.message}</div>
+        {approval?.subtitle && approval.subtitle !== request.message && (
+          <p className="elicitation-subtitle">{approval.subtitle}</p>
+        )}
+        {approval?.params_display && approval.params_display.length > 0 && (
+          <dl className="elicitation-params">
+            {approval.params_display.map((param, idx) => (
+              <div className="elicitation-param-row" key={`${param.name}:${idx}`}>
+                <dt>{param.display_name || param.name}</dt>
+                <dd>{param.value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
         {request.description && request.description !== request.message && <p className="elicitation-description">{request.description}</p>}
-        {request.mode === 'form' ? <fieldset className="elicitation-fields" disabled={locked} aria-describedby={domId + '-message'}>
+        {request.mode === 'form' ? (hasFields ? <fieldset className="elicitation-fields" disabled={locked} aria-describedby={domId + '-message'}>
           {elicitationFieldNames(request.requested_schema, request.property_order).map(fieldName => <ElicitationInput
             key={fieldName}
             id={domId + '-field-' + encodeURIComponent(fieldName)}
@@ -132,7 +195,7 @@ export function ElicitationCard({ record, name, onChanged }: {
             invalid={invalidFields.includes(fieldName)}
             onChange={change => update(fieldName, change)}
           />)}
-        </fieldset> : <div className="elicitation-web-step">
+        </fieldset> : null) : <div className="elicitation-web-step">
           {target ? <>
             <span className="elicitation-web-label">{tr('前往网站', 'Continue on')}</span>
             <strong className="elicitation-web-host">{target.host}</strong>
@@ -144,30 +207,69 @@ export function ElicitationCard({ record, name, onChanged }: {
           </> : <p role="alert">{tr('此链接无法安全打开，请拒绝或取消本次请求。', 'This link cannot be opened. Decline or cancel this request.')}</p>}
         </div>}
         {validation && <p className="elicitation-validation" role="alert">{validation}</p>}
-        <footer className="user-question-footer elicitation-footer">
+        <footer className={approval ? 'user-question-footer elicitation-footer elicitation-footer-approval' : 'user-question-footer elicitation-footer'}>
           <Button small variant="quiet" busy={action.busy === 'cancel'} disabled={locked} onClick={() => submit({ action: 'cancel' })}>{tr('取消', 'Cancel')}</Button>
-          <Button small variant="quiet" busy={action.busy === 'decline'} disabled={locked} onClick={() => submit({ action: 'decline' })}>{tr('拒绝提供', 'Decline')}</Button>
-          <Button small type={request.mode === 'form' ? 'submit' : 'button'} variant="primary" className="user-question-submit"
-            busy={action.busy === 'accept'} disabled={locked || (request.mode === 'url' && !target)}
-            onClick={request.mode === 'url' ? () => submit({ action: 'accept' }) : undefined}>
-            {request.mode === 'form' ? tr('提交信息', 'Submit information') : tr('已处理网页，继续', 'Continue after web step')}
-          </Button>
+          <Button small variant="quiet" busy={action.busy === 'decline'} disabled={locked} onClick={() => submit({ action: 'decline' })}>{approval ? tr('拒绝', 'Decline') : tr('拒绝提供', 'Decline')}</Button>
+          {approval ? (
+            hasSession && hasAlways ? <>
+              <Button small busy={action.busy === 'accept:always'} disabled={locked} onClick={() => submit(elicitationAcceptResponse(approvalRequest!, values, 'always'))}>
+                {tr('始终允许', 'Always allow')}
+              </Button>
+              <Button small type="submit" variant="primary" className="user-question-submit" busy={action.busy === 'accept:session'} disabled={locked}>
+                {tr('本次会话允许', 'Allow this session')}
+              </Button>
+            </> : hasSession ? (
+              <Button small type="submit" variant="primary" className="user-question-submit" busy={action.busy === 'accept:session'} disabled={locked}>
+                {tr('本次会话允许', 'Allow this session')}
+              </Button>
+            ) : hasAlways ? (
+              <Button small type="submit" variant="primary" className="user-question-submit" busy={action.busy === 'accept:always'} disabled={locked}>
+                {tr('始终允许', 'Always allow')}
+              </Button>
+            ) : (
+              <Button small type="submit" variant="primary" className="user-question-submit" busy={action.busy === 'accept'} disabled={locked}>
+                {tr('允许', 'Allow')}
+              </Button>
+            )
+          ) : (
+            <Button small type={request.mode === 'form' ? 'submit' : 'button'} variant="primary" className="user-question-submit"
+              busy={action.busy === 'accept'} disabled={locked || (request.mode === 'url' && !target)}
+              onClick={request.mode === 'url' ? () => submit({ action: 'accept' }) : undefined}>
+              {request.mode === 'form' ? tr('提交信息', 'Submit information') : tr('已处理网页，继续', 'Continue after web step')}
+            </Button>
+          )}
         </footer>
       </form> : <div className="elicitation-resolved">
-        {responseAction === 'accept'
-          ? request.mode === 'url'
-            ? webCompleted
-              ? tr('工具已确认网页步骤完成，后续结果以工具回复为准。', 'The tool confirmed that the web step completed. Its response will explain the outcome.')
-              : tr('已通知工具继续，正在等待网页步骤完成通知。', 'The tool has been asked to continue. Waiting for its web-step completion notice.')
-            : tr('补充信息已提交给工具。', 'The information was submitted to the tool.')
-          : responseAction === 'decline'
-            ? tr('已通知工具：你选择不提供本次信息。', 'The tool was told that you declined this request.')
-            : tr('本次信息请求已取消。', 'This information request was cancelled.')}
+        {approval
+          ? responseAction === 'accept'
+            ? responsePersist === 'always'
+              ? tr('已始终允许此工具操作。', 'Always allowed for this tool action.')
+              : responsePersist === 'session'
+                ? tr('已在本次会话内允许此工具操作。', 'Allowed for this tool action during this session.')
+                : tr('已允许本次工具操作。', 'Allowed this tool action once.')
+            : responseAction === 'decline'
+              ? tr('已拒绝本次工具操作。', 'Declined this tool action.')
+              : tr('已取消本次工具操作。', 'Cancelled this tool action.')
+          : responseAction === 'accept'
+            ? request.mode === 'url'
+              ? webCompleted
+                ? tr('工具已确认网页步骤完成，后续结果以工具回复为准。', 'The tool confirmed that the web step completed. Its response will explain the outcome.')
+                : tr('已通知工具继续，正在等待网页步骤完成通知。', 'The tool has been asked to continue. Waiting for its web-step completion notice.')
+              : tr('补充信息已提交给工具。', 'The information was submitted to the tool.')
+            : responseAction === 'decline'
+              ? tr('已通知工具：你选择不提供本次信息。', 'The tool was told that you declined this request.')
+              : tr('本次信息请求已取消。', 'This information request was cancelled.')}
       </div>}
     </article>
     {pending && <div className="user-question-statusline">
       <span className="user-question-dot" aria-hidden="true" />
-      <span className="user-question-status" role="status">{name} · {tr('等待你的补充信息', 'Needs your input')}</span>
+      <span className="user-question-status" role="status">
+        {name} · {approval
+          ? approval.connector_id === 'computer-use'
+            ? tr('等待桌面控制授权', 'Waiting for Computer Use approval')
+            : tr('等待工具授权', 'Waiting for tool approval')
+          : tr('等待你的补充信息', 'Needs your input')}
+      </span>
     </div>}
     <ErrorNote error={action.error} />
     {pending && unresolved.map(intent => <Notice key={intent.requestId} tone="unknown"

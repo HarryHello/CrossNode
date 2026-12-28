@@ -65,6 +65,7 @@ function connectionProfile(
     model_provider,
     reasoning_effort,
     subagent_policy,
+    native_computer_use,
     ...connection
   } = profile;
   return connection;
@@ -120,6 +121,9 @@ export function AgentLoaderEditor({
     (native?.kind === "codex" || native?.kind === "dsh") ? native.drift_policy ?? "strict" : "strict",
   );
   const [name, setName] = useState(profile?.name ?? "");
+  const [nativeComputerUse, setNativeComputerUse] = useState<"" | "auto" | "disabled">(
+    profile?.provider === "codex" ? (profile.native_computer_use ?? "") : "",
+  );
   const [loadResult, setLoadResult] = useState<{ value: Loaded; identity: string } | null>(null);
   const [backgroundCatalog, setBackgroundCatalog] = useState<Data<"agent_profiles.models"> | null>(null);
   const [loading, setLoading] = useState(false);
@@ -269,6 +273,7 @@ export function AgentLoaderEditor({
     if (!candidate.profile_draft) return;
     setProvider(candidate.provider);
     if (candidate.provider !== provider) setPolicy("strict");
+    if (candidate.provider !== "codex") setNativeComputerUse("");
     setNodeId(candidate.node_id);
     setLocation(
       candidate.profile_draft.executable_args[0] ??
@@ -315,6 +320,7 @@ export function AgentLoaderEditor({
     delete next.model_provider;
     delete next.reasoning_effort;
     delete next.subagent_policy;
+    delete next.native_computer_use;
     // Editing the connection keeps the new-conversation defaults chosen on the profile.
     if (profile && profile.provider === next.provider) {
       if (profile.model) next.model = profile.model;
@@ -322,6 +328,9 @@ export function AgentLoaderEditor({
       if (profile.reasoning_effort) next.reasoning_effort = profile.reasoning_effort;
       if (profile.provider === "antigravity" && profile.subagent_policy)
         next.subagent_policy = profile.subagent_policy;
+    }
+    if (next.provider === "codex" && nativeComputerUse) {
+      next.native_computer_use = nativeComputerUse;
     }
     void action
       .run(
@@ -465,6 +474,7 @@ export function AgentLoaderEditor({
               if (p === provider) return;
               setProvider(p);
               setPolicy("strict");
+              if (p !== "codex") setNativeComputerUse("");
               setLocation("");
             }}
           />
@@ -480,6 +490,27 @@ export function AgentLoaderEditor({
         />
       </Field>
       {!profile && !loaded?.existing_profile && <AgentAnimationSelect provider={provider} draft={animation} disabled={testing || !!action.busy} />}
+      {provider === "codex" && (profile || !loaded?.existing_profile) && (
+        <Field
+          label={agentT("原生桌面控制（Computer Use）", "Native Computer Use")}
+          hint={agentT(
+            "仅在本机交互式普通对话生效；远程节点、只读/规划模式及 Swarm 后台 Worker 自动禁用。",
+            "Applies only to local interactive conversations; automatically disabled on remote nodes, read-only/plan modes, and unattended Swarm workers.",
+          )}
+        >
+          <Select
+            className="select"
+            value={nativeComputerUse === "disabled" ? "disabled" : ""}
+            disabled={testing || !!action.busy}
+            onChange={(e) =>
+              setNativeComputerUse(e.target.value === "disabled" ? "disabled" : "")
+            }
+          >
+            <option value="">{agentT("跟随本机 Codex 配置（按需弹窗授权）", "Follow local Codex config (ask per app)")}</option>
+            <option value="disabled">{agentT("禁用", "Disabled")}</option>
+          </Select>
+        </Field>
+      )}
       <LocalDiscovery
         compact
         disabled={testing}

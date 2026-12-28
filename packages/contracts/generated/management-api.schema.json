@@ -10723,6 +10723,13 @@
             "aggressive"
           ]
         },
+        "native_computer_use": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "disabled"
+          ]
+        },
         "web_search": {
           "default": "disabled",
           "type": "string",
@@ -11231,6 +11238,13 @@
                 "aggressive"
               ]
             },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
+              ]
+            },
             "web_search": {
               "default": "disabled",
               "type": "string",
@@ -11610,6 +11624,13 @@
                 "aggressive"
               ]
             },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
+              ]
+            },
             "web_search": {
               "default": "disabled",
               "type": "string",
@@ -11977,6 +11998,13 @@
                 "off",
                 "balanced",
                 "aggressive"
+              ]
+            },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
               ]
             },
             "web_search": {
@@ -12351,6 +12379,13 @@
                 "off",
                 "balanced",
                 "aggressive"
+              ]
+            },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
               ]
             },
             "web_search": {
@@ -12755,6 +12790,13 @@
                 "aggressive"
               ]
             },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
+              ]
+            },
             "web_search": {
               "default": "disabled",
               "type": "string",
@@ -13157,6 +13199,13 @@
                 "off",
                 "balanced",
                 "aggressive"
+              ]
+            },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
               ]
             },
             "web_search": {
@@ -13735,6 +13784,13 @@
                 "off",
                 "balanced",
                 "aggressive"
+              ]
+            },
+            "native_computer_use": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "disabled"
               ]
             },
             "web_search": {
@@ -18703,6 +18759,13 @@
                   }
                 ]
               }
+            },
+            "persist": {
+              "type": "string",
+              "enum": [
+                "session",
+                "always"
+              ]
             }
           },
           "required": [

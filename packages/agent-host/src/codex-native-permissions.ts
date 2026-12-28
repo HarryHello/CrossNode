@@ -156,3 +156,51 @@ export async function readCodexPermissionDefault(rpc:Rpc,options:{cwd:string;mod
       error=>{signal.removeEventListener('abort',abort);reject(error);});
   });
 }
+
+/** Resolve the effective sandbox of an explicit Codex permission profile via an ephemeral thread
+ * (with Computer Use disabled) before deciding whether Computer Use is safe for the real thread. */
+export async function readCodexPermissionProfile(
+  rpc: Rpc,
+  options: { cwd: string; profileId: string; model?: string; signal?: AbortSignal },
+): Promise<CodexPermissionConfirmation> {
+  options.signal?.throwIfAborted();
+  const work = (async () => {
+    let threadId: string | undefined;
+    try {
+      const value = await rpc('thread/start', {
+        cwd: options.cwd,
+        ephemeral: true,
+        permissions: options.profileId,
+        config: { 'features.computer_use': false },
+        ...(options.model ? { model: options.model } : {}),
+      });
+      if (record(value) && record(value.thread) && typeof value.thread.id === 'string')
+        threadId = value.thread.id;
+      if (!threadId) failure('Codex returned no profile-probe thread identity.');
+      options.signal?.throwIfAborted();
+      return confirmCodexPermissions({ kind: 'profile', profileId: options.profileId }, value);
+    } finally {
+      if (threadId) await rpc('thread/unsubscribe', { threadId }).catch(() => {});
+    }
+  })();
+  if (!options.signal) return work;
+  const signal = options.signal;
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      signal.removeEventListener('abort', abort);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    void work.then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}

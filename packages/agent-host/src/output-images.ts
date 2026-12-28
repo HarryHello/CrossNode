@@ -96,16 +96,218 @@ export function nativeImageLineLimit(
     }
     if (root?.type === 'user') return foundImage ? Math.max(ordinaryLimit, 16 * 1024 * 1024) : ordinaryLimit;
   }
+  if (provider === 'codex') {
+    return codexImageLineLimit(prefix, ordinaryLimit);
+  }
   const image =
-    provider === 'codex'
-      ? /"method"\s*:\s*"(?:item\/(?:started|completed)|turn\/completed)"/.test(prefix) &&
-        /"type"\s*:\s*"imageGeneration"/.test(prefix)
-      : provider === 'claude'
-        ? /"type"\s*:\s*"assistant"/.test(prefix) && /"type"\s*:\s*"image"/.test(prefix)
-        : /"method"\s*:\s*"session\.event"/.test(prefix) &&
-          /"type"\s*:\s*"assistant\/message"/.test(prefix) &&
-          /"type"\s*:\s*"image"/.test(prefix);
+    provider === 'claude'
+      ? /"type"\s*:\s*"assistant"/.test(prefix) && /"type"\s*:\s*"image"/.test(prefix)
+      : /"method"\s*:\s*"session\.event"/.test(prefix) &&
+        /"type"\s*:\s*"assistant\/message"/.test(prefix) &&
+        /"type"\s*:\s*"image"/.test(prefix);
   return image ? MAX_NATIVE_IMAGE_LINE_BYTES : ordinaryLimit;
+}
+
+const CODEX_RASTER_B64_MAGIC = /^(?:iVBORw0KGgo|\/9j\/|UklGR|R0lGOD)/;
+const CODEX_DATA_IMAGE_URL = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]/i;
+
+/**
+ * Unified zero-copy structural scanner for Codex JSON-RPC frames containing large images:
+ * - Native `imageGeneration` items (`params.item` or `params.turn.items[]`) -> MAX_NATIVE_IMAGE_LINE_BYTES
+ * - MCP tool call `ImageContent` screenshots (`params.item.result.content[]` or
+ *   `params.turn.items[].result.content[]`) -> max(ordinaryLimit, 16 MiB)
+ *
+ * Recognizes the real JSON nesting (ignoring strings/objects nested in `arguments`, `text`, etc.)
+ * and requires substantial raster payload bytes for MCP tool results so tiny fake image markers
+ * cannot expand the line limit for huge non-image text payloads.
+ */
+function codexImageLineLimit(prefix: string, ordinaryLimit: number): number {
+  type Role =
+    | 'root'
+    | 'params'
+    | 'turn'
+    | 'turnItems'
+    | 'item'
+    | 'result'
+    | 'content'
+    | 'contentBlock'
+    | 'other';
+  type Frame = {
+    array: boolean;
+    role: Role;
+    key?: string;
+    expectsKey: boolean;
+    method?: string;
+    type?: string;
+    mime?: string;
+    item?: Frame;
+    dataBytes?: number;
+    dataUnclosed?: boolean;
+    dataMatchesMagic?: boolean;
+    dataLooksBase64?: boolean;
+    imageUrlBytes?: number;
+    imageUrlUnclosed?: boolean;
+    mcpImageBytes?: number;
+    mcpImageUnclosed?: boolean;
+  };
+  const stack: Frame[] = [];
+  let root: Frame | undefined;
+  let hasImageGenerationItem = false;
+  let totalMcpImageBytes = 0;
+  let hasUnclosedMcpImage = false;
+  const media = (value?: string) => ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(value ?? '');
+
+  const finalizeContentBlock = (block: Frame) => {
+    const item = block.item;
+    if (!item) return;
+    if (
+      block.type === 'image' &&
+      (block.dataBytes || block.dataUnclosed) &&
+      (block.dataMatchesMagic || (media(block.mime) && block.dataLooksBase64))
+    ) {
+      item.mcpImageBytes = (item.mcpImageBytes ?? 0) + (block.dataBytes ?? 0);
+      if (block.dataUnclosed) item.mcpImageUnclosed = true;
+    }
+    if (
+      (block.type === 'image' || block.type === 'inputImage') &&
+      (block.imageUrlBytes || block.imageUrlUnclosed)
+    ) {
+      item.mcpImageBytes = (item.mcpImageBytes ?? 0) + (block.imageUrlBytes ?? 0);
+      if (block.imageUrlUnclosed) item.mcpImageUnclosed = true;
+    }
+  };
+
+  const finalizeItem = (item: Frame) => {
+    if (item.type === 'imageGeneration') {
+      hasImageGenerationItem = true;
+    } else if (item.type === 'mcpToolCall') {
+      totalMcpImageBytes += item.mcpImageBytes ?? 0;
+      if (item.mcpImageUnclosed) hasUnclosedMcpImage = true;
+    }
+  };
+
+  for (let cursor = 0; cursor < prefix.length; ) {
+    const char = prefix[cursor];
+    const parent = stack.at(-1);
+    if (char === '{' || char === '[') {
+      const array = char === '[';
+      let role: Role = 'other';
+      if (!parent && !root && !array) role = 'root';
+      else if (!array && parent?.role === 'root' && parent.key === 'params') role = 'params';
+      else if (!array && parent?.role === 'params' && parent.key === 'item') role = 'item';
+      else if (!array && parent?.role === 'params' && parent.key === 'turn') role = 'turn';
+      else if (array && parent?.role === 'turn' && parent.key === 'items') role = 'turnItems';
+      else if (!array && parent?.array && parent.role === 'turnItems') role = 'item';
+      else if (!array && parent?.role === 'item' && parent.key === 'result') role = 'result';
+      else if (array && parent?.role === 'result' && parent.key === 'content') role = 'content';
+      else if (!array && parent?.array && parent.role === 'content') role = 'contentBlock';
+      const itemRef =
+        role === 'result'
+          ? parent
+          : role === 'content' || role === 'contentBlock'
+            ? parent?.item
+            : undefined;
+      const frame: Frame = {
+        array,
+        role,
+        expectsKey: !array,
+        ...(itemRef ? { item: itemRef } : {}),
+      };
+      if (role === 'root') root = frame;
+      stack.push(frame);
+      cursor++;
+      continue;
+    }
+    if (char === '}' || char === ']') {
+      const popped = stack.pop();
+      if (popped?.role === 'contentBlock') finalizeContentBlock(popped);
+      else if (popped?.role === 'item') finalizeItem(popped);
+      cursor++;
+      continue;
+    }
+    if (char === ',') {
+      if (parent && !parent.array) {
+        parent.expectsKey = true;
+        parent.key = undefined;
+      }
+      cursor++;
+      continue;
+    }
+    if (char !== '"') {
+      cursor++;
+      continue;
+    }
+    const start = cursor++;
+    let closed = false;
+    while (cursor < prefix.length) {
+      if (prefix[cursor] === '\\') {
+        cursor += 2;
+        continue;
+      }
+      if (prefix[cursor++] === '"') {
+        closed = true;
+        break;
+      }
+    }
+    if (parent && !parent.array && !parent.expectsKey && parent.role === 'contentBlock') {
+      const rawLen = closed ? cursor - start - 2 : prefix.length - start - 1;
+      if (parent.key === 'data' && rawLen > 0) {
+        const rawHead = prefix.slice(start + 1, Math.min(prefix.length, start + 65));
+        const unescapedHead = rawHead.replace(/\\\//g, '/');
+        parent.dataBytes = (parent.dataBytes ?? 0) + rawLen;
+        if (!closed) parent.dataUnclosed = true;
+        if (CODEX_RASTER_B64_MAGIC.test(unescapedHead)) parent.dataMatchesMagic = true;
+        if (/^[A-Za-z0-9+/]/.test(unescapedHead)) parent.dataLooksBase64 = true;
+      } else if ((parent.key === 'imageUrl' || parent.key === 'image_url') && rawLen > 0) {
+        const rawHead = prefix.slice(start + 1, Math.min(prefix.length, start + 65));
+        const unescapedHead = rawHead.replace(/\\\//g, '/');
+        if (CODEX_DATA_IMAGE_URL.test(unescapedHead)) {
+          parent.imageUrlBytes = (parent.imageUrlBytes ?? 0) + rawLen;
+          if (!closed) parent.imageUrlUnclosed = true;
+        }
+      }
+    }
+    if (!closed) break;
+    if (!parent || parent.array || cursor - start > 256) continue;
+    let value: string;
+    try {
+      value = JSON.parse(prefix.slice(start, cursor));
+    } catch {
+      continue;
+    }
+    if (parent.expectsKey) {
+      parent.key = value;
+      parent.expectsKey = false;
+    } else if (parent.role === 'root' && parent.key === 'method') {
+      parent.method = value;
+    } else if (parent.key === 'type') {
+      parent.type = value;
+    } else if (parent.key === 'mimeType' || parent.key === 'media_type') {
+      parent.mime = value;
+    }
+  }
+
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const frame = stack[i];
+    if (frame.role === 'contentBlock') finalizeContentBlock(frame);
+    else if (frame.role === 'item') finalizeItem(frame);
+  }
+
+  const method = root?.method;
+  if (
+    hasImageGenerationItem &&
+    (method === 'item/started' || method === 'item/completed' || method === 'turn/completed')
+  ) {
+    return MAX_NATIVE_IMAGE_LINE_BYTES;
+  }
+  const minMcpImageBytes = Math.min(256 * 1024, Math.max(1024, Math.floor(ordinaryLimit / 4)));
+  if (
+    (method === 'item/completed' || method === 'turn/completed') &&
+    (hasUnclosedMcpImage || totalMcpImageBytes >= minMcpImageBytes)
+  ) {
+    return Math.max(ordinaryLimit, 16 * 1024 * 1024);
+  }
+  return ordinaryLimit;
 }
 
 function record(value: unknown): value is Event {

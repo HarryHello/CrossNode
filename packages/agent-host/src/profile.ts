@@ -6,6 +6,8 @@ export const agentProviderSchema = z.enum(['claude', 'codex', 'dsh', 'antigravit
 export type AgentProvider = z.infer<typeof agentProviderSchema>;
 export const subagentPolicySchema = z.enum(['off', 'balanced', 'aggressive']);
 export type SubagentPolicy = z.infer<typeof subagentPolicySchema>;
+export const nativeComputerUsePolicySchema = z.enum(['auto', 'disabled']);
+export type NativeComputerUsePolicy = z.infer<typeof nativeComputerUsePolicySchema>;
 export const defaultAntigravityAppDataDir = 'crossnode';
 export const antigravitySubagentPolicySchema = subagentPolicySchema;
 export type AntigravitySubagentPolicy = SubagentPolicy;
@@ -149,6 +151,7 @@ export const agentProfileSchema = z
     model_provider: configurationName.optional(),
     reasoning_effort: effortSchema.optional(),
     subagent_policy: antigravitySubagentPolicySchema.optional(),
+    native_computer_use: nativeComputerUsePolicySchema.optional(),
     web_search: z.enum(['disabled', 'cached', 'live']).default('disabled'),
     max_turns: z.number().int().min(1).max(1000).optional(),
     environment_keys: z
@@ -195,6 +198,12 @@ export const agentProfileSchema = z
         code: 'custom',
         path: ['max_turns'],
         message: 'max_turns is only implemented for Claude Code.',
+      });
+    if (profile.provider !== 'codex' && profile.native_computer_use !== undefined)
+      context.addIssue({
+        code: 'custom',
+        path: ['native_computer_use'],
+        message: 'Native Computer Use settings currently apply only to Codex.',
       });
     if (profile.provider !== 'dsh' && profile.dsh !== undefined)
       context.addIssue({

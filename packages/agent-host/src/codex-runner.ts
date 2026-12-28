@@ -79,6 +79,8 @@ try {
     mode: input.mode,
     requestThreadTitle: input.request_thread_title,
     nativeControls: input.native_controls,
+    nativeComputerUse: input.runtime?.native_computer_use,
+    executionNode: input.execution_node,
     nativeGoal:input.native_goal,
     nativeGoalId:input.native_goal_id,
     nativeGoalAction:input.native_goal_action,

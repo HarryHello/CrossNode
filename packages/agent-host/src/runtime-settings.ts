@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import path from 'node:path';
 import { fail } from '../../contracts/src/index.ts';
-import { agentProfileSchema, antigravitySubagentPolicySchema, nativeConfigSchema } from './profile.ts';
+import {
+  agentProfileSchema,
+  antigravitySubagentPolicySchema,
+  nativeComputerUsePolicySchema,
+  nativeConfigSchema,
+} from './profile.ts';
 import type { AgentProfile } from './profile.ts';
 import { swarmRuntimeControlsSchema } from './swarm-controls.ts';
 
@@ -14,6 +19,7 @@ export const runtimeSettingsSchema = z
       .regex(/^[A-Za-z0-9_-]{1,40}$/)
       .optional(),
     subagent_policy: antigravitySubagentPolicySchema.optional(),
+    native_computer_use: nativeComputerUsePolicySchema.optional(),
     max_turns: z.number().int().min(1).max(1000).optional(),
     environment_keys: z.array(z.string()).max(64).default([]),
     native_config: nativeConfigSchema.optional(),
@@ -44,6 +50,7 @@ export function runtimeSettings(profile: AgentProfile): RuntimeSettings {
     ...(native_config === undefined ? {} : { native_config }),
     ...(profile.model_provider === undefined ? {} : { model_provider: profile.model_provider }),
     ...(profile.subagent_policy === undefined ? {} : { subagent_policy: profile.subagent_policy }),
+    ...(profile.native_computer_use === undefined ? {} : { native_computer_use: profile.native_computer_use }),
   });
 }
 

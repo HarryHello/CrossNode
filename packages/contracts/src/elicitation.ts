@@ -40,15 +40,38 @@ const safeUrl = z.string().max(16384).refine(value => {
     return !u.username && !u.password && (u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname)));
   } catch { return false; }
 }, 'A secure URL or loopback HTTP URL is required.');
+export const elicitationPersistScopeSchema = z.enum(['session', 'always']);
+export type ElicitationPersistScope = z.infer<typeof elicitationPersistScopeSchema>;
+export const elicitationApprovalParamSchema = z.object({
+  name: z.string().min(1).max(128),
+  display_name: z.string().min(1).max(256).optional(),
+  value: z.string().max(1024),
+}).strict();
+export type ElicitationApprovalParam = z.infer<typeof elicitationApprovalParamSchema>;
+export const elicitationApprovalMetaSchema = z.object({
+  kind: z.literal('mcp_tool_call'),
+  connector_id: z.string().min(1).max(128).optional(),
+  connector_name: z.string().min(1).max(256).optional(),
+  tool_name: z.string().min(1).max(256).optional(),
+  subtitle: z.string().max(2048).optional(),
+  risk_level: z.string().min(1).max(64).optional(),
+  persist_options: z.array(elicitationPersistScopeSchema).max(2).optional(),
+  params_display: z.array(elicitationApprovalParamSchema).max(32).optional(),
+}).strict();
+export type ElicitationApprovalMeta = z.infer<typeof elicitationApprovalMetaSchema>;
 export const elicitationSchema = z.discriminatedUnion('mode',[
-  z.object({...source,mode:z.literal('form'),requested_schema:elicitationFormSchema,property_order:z.array(text).max(256).optional()}).strict(),
+  z.object({...source,mode:z.literal('form'),requested_schema:elicitationFormSchema,property_order:z.array(text).max(256).optional(),approval:elicitationApprovalMetaSchema.optional()}).strict(),
   z.object({...source,mode:z.literal('url'),url:safeUrl,elicitation_id:z.string().min(1).max(4096)}).strict(),
 ]);
 export type Elicitation = z.infer<typeof elicitationSchema>;
 export const elicitationResponseSchema = z.object({
   action:z.enum(['accept','decline','cancel']),
   content:z.record(z.string(),z.union([text,z.number().finite(),z.boolean(),z.array(text).max(1024)])).optional(),
-}).strict();
+  persist:elicitationPersistScopeSchema.optional(),
+}).strict().refine(
+  v => v.persist === undefined || v.action === 'accept',
+  'Persistence scope is only valid when accepting an elicitation.',
+);
 export type ElicitationResponse = z.infer<typeof elicitationResponseSchema>;
 /** Server-reported completion of the web step; it does not certify the
  * business outcome or authorize any further action. */

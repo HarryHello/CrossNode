@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ElicitationFormSchema } from '../packages/contracts/src/elicitation.ts';
+import type { Elicitation, ElicitationFormSchema } from '../packages/contracts/src/elicitation.ts';
+import { validateElicitationResponse } from '../packages/contracts/src/elicitation-response.ts';
 import {
+  elicitationAcceptResponse,
   elicitationDraftResponse, elicitationFieldNames, elicitationOptions,
   elicitationUrlTarget, initialElicitationDrafts,
-  invalidElicitationFields,
+  invalidElicitationFields, isApprovalElicitation,
 } from '../packages/workbench/src/lib-elicitation.ts';
 import { intents, mutate, replayIntent } from '../packages/workbench/src/lib-api.ts';
 
@@ -83,4 +85,70 @@ test('uncertain elicitation submission stays in memory and retries only the orig
     assert.deepEqual(requests[1].params, requests[0].params);
     assert.deepEqual(intents.get(), []);
   } finally { intents.set([]); }
+});
+
+test('approval elicitation helpers identify mcp_tool_call requests and validate persist scopes', () => {
+  const ordinaryForm: Elicitation = {
+    mode: 'form',
+    server_name: 'forms',
+    message: 'Enter a name',
+    requested_schema: { type: 'object', properties: { name: { type: 'string' } } },
+  };
+  const urlRequest: Elicitation = {
+    mode: 'url',
+    server_name: 'oauth',
+    message: 'Sign in',
+    url: 'https://example.test/auth',
+    elicitation_id: 'req-1',
+  };
+  const approvalRequest: Extract<Elicitation, { mode: 'form' }> = {
+    mode: 'form',
+    server_name: 'computer-use',
+    title: 'Allow Safari control',
+    message: 'Codex wants to control Safari.',
+    requested_schema: { type: 'object', properties: {} },
+    approval: {
+      kind: 'mcp_tool_call',
+      connector_id: 'computer-use',
+      connector_name: 'Computer Use',
+      tool_name: 'click',
+      subtitle: 'Click button',
+      risk_level: 'high',
+      persist_options: ['session', 'always'],
+      params_display: [{ name: 'app', display_name: 'App', value: 'Safari' }],
+    },
+  };
+  const sessionOnlyApproval: Extract<Elicitation, { mode: 'form' }> = {
+    ...approvalRequest,
+    approval: { ...approvalRequest.approval!, persist_options: ['session'] },
+  };
+
+  assert.equal(isApprovalElicitation(ordinaryForm), false);
+  assert.equal(isApprovalElicitation(urlRequest), false);
+  assert.equal(isApprovalElicitation(approvalRequest), true);
+
+  const drafts = initialElicitationDrafts(approvalRequest.requested_schema);
+  const plainAccept = elicitationAcceptResponse(approvalRequest, drafts);
+  assert.deepEqual(plainAccept, { action: 'accept', content: {} });
+  assert.deepEqual(validateElicitationResponse(approvalRequest, plainAccept), plainAccept);
+
+  const sessionAccept = elicitationAcceptResponse(approvalRequest, drafts, 'session');
+  assert.deepEqual(sessionAccept, { action: 'accept', content: {}, persist: 'session' });
+  assert.deepEqual(validateElicitationResponse(approvalRequest, sessionAccept), sessionAccept);
+
+  const alwaysAccept = elicitationAcceptResponse(approvalRequest, drafts, 'always');
+  assert.deepEqual(alwaysAccept, { action: 'accept', content: {}, persist: 'always' });
+  assert.deepEqual(validateElicitationResponse(approvalRequest, alwaysAccept), alwaysAccept);
+
+  // Unoffered persist scope must be rejected by shared validation.
+  const unofferedAlways = elicitationAcceptResponse(sessionOnlyApproval, drafts, 'always');
+  assert.throws(
+    () => validateElicitationResponse(sessionOnlyApproval, unofferedAlways),
+    /persistence scope/i,
+  );
+  // Plain form requests never accept persist.
+  assert.throws(
+    () => validateElicitationResponse(ordinaryForm, elicitationAcceptResponse(ordinaryForm, initialElicitationDrafts(ordinaryForm.requested_schema), 'session')),
+    /persistence scope/i,
+  );
 });
