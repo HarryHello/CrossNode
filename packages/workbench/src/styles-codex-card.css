@@ -315,7 +315,7 @@
   background: linear-gradient(105deg, transparent 40%, rgba(255, 255, 255, 0.22) 50%, transparent 60%) 120% 0 / 260%
     100% no-repeat;
   pointer-events: none;
-  animation: gx-sheen 7s cubic-bezier(0.45, 0, 0.55, 1) 2s infinite;
+  animation: gx-sheen 2.2s cubic-bezier(0.45, 0, 0.55, 1) 0.8s 1 both;
 }
 
 :root[data-theme='dark'] .gx-plan[data-rank='premium']::before {

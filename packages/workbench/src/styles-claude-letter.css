@@ -383,7 +383,7 @@ button.cl-seal {
     )
     120% 0 / 260% 100% no-repeat;
   pointer-events: none;
-  animation: cl-glint 7s cubic-bezier(0.45, 0, 0.55, 1) 2s infinite;
+  animation: cl-glint 2.2s cubic-bezier(0.45, 0, 0.55, 1) 0.8s 1 both;
 }
 
 .cl-plan:not([data-tier='other']):hover {

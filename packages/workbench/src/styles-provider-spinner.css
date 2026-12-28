@@ -93,35 +93,27 @@
   text-overflow: ellipsis;
   line-height: 22px;
   font-weight: 500;
-  color: transparent;
-  background-color: var(--pv-lo);
-  background-image: linear-gradient(100deg, transparent 38%, var(--pv-hi) 50%, transparent 62%);
-  background-size: 250% 100%;
-  background-repeat: no-repeat;
-  -webkit-background-clip: text;
-  background-clip: text;
-  animation: pv-label-in 340ms cubic-bezier(0.2, 0.9, 0.25, 1) both, pv-shimmer 2s linear infinite;
+  color: var(--pv-hi);
+  animation: pv-label-in 340ms cubic-bezier(0.2, 0.9, 0.25, 1) both, pv-label-breathe 2.2s ease-in-out 340ms infinite;
 }
 
 @keyframes pv-label-in {
   from {
     opacity: 0;
     transform: translateY(6px);
-    filter: blur(3px);
   }
   to {
     opacity: 1;
     transform: none;
-    filter: none;
   }
 }
 
-@keyframes pv-shimmer {
-  from {
-    background-position: 100% 0;
+@keyframes pv-label-breathe {
+  0%, 100% {
+    opacity: 0.92;
   }
-  to {
-    background-position: 0% 0;
+  50% {
+    opacity: 0.52;
   }
 }
 

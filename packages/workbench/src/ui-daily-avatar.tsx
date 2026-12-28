@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { usePowerState } from './lib-power.ts';
 import './styles-daily-avatar.css';
 
 const USER_IDLE_MS = 30_000;
@@ -201,10 +202,11 @@ export function DailyAvatar({ pack, size, label, onLoopEnd }: { pack: DailyAvata
   const [visible, setVisible] = useState(false);
   const [activated, setActivated] = useState(false);
   const env = useSyncExternalStore(subscribeAvatarEnv, getAvatarEnvSnapshot, getAvatarEnvSnapshot);
+  const powerState = usePowerState();
   const { pageVisible, windowFocused, userActive, reduced, pixelRatio } = env;
   const [failedSource, setFailedSource] = useState<string | null>(null);
   const selected = selectPortraitSource(pack, cssWidth, pixelRatio);
-  const canActivate = visible && pageVisible && windowFocused && !reduced;
+  const canActivate = visible && pageVisible && windowFocused && powerState === 'active' && !reduced;
   const playing = canActivate && userActive && failedSource !== selected.src;
 
   const attachVideo = useCallback((node: HTMLVideoElement | null) => {

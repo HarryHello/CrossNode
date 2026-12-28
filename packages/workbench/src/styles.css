@@ -2005,23 +2005,17 @@ summary {
     animation: ping 0.9s var(--ease);
   }
   .skeleton {
-    animation: shimmer 1.4s infinite linear;
+    animation: breathe 1.8s infinite var(--ease);
   }
   .pill[data-tone='active'] .glyph {
     animation: breathe 1.8s infinite var(--ease);
   }
   .ticket[data-tone='active'] .stub {
-    background: linear-gradient(180deg, var(--persimmon) 0 40%, color-mix(in srgb, var(--persimmon) 55%, var(--paper)) 50%, var(--persimmon) 60%);
-    background-size: 100% 300%;
-    animation: flow 2.4s infinite linear;
+    background: var(--persimmon);
+    animation: breathe 1.8s infinite var(--ease);
   }
   .ticket.enter {
     animation: slide-in 0.45s var(--ease) both;
-  }
-  .pebble[data-state='standby'] .eyes,
-  .pebble[data-state='queued'] .eyes,
-  .pebble[data-state='paused'] .eyes {
-    animation: blink 5.2s infinite;
   }
   .pebble[data-state='working'] .body-g {
     animation: bob 1.5s infinite var(--ease);
@@ -2410,34 +2404,9 @@ html[lang='en'] .ticket.cancel-req::after { content: 'Stopping'; }
 /* ---------- Power efficiency lifecycle ---------- */
 :root[data-power-paused='true'] *,
 :root[data-power-paused='true'] *::before,
-:root[data-power-paused='true'] *::after {
-  animation-play-state: paused !important;
-}
-
-:root[data-power-state='background'] .dashboard-clawd,
-:root[data-power-state='background'] .dashboard-clawd *,
-:root[data-power-state='background'] .dashboard-whale,
-:root[data-power-state='background'] .dashboard-whale *,
-:root[data-power-state='background'] .dashboard-cat,
-:root[data-power-state='background'] .dashboard-cat *,
-:root[data-power-state='background'] .dashboard-minimax,
-:root[data-power-state='background'] .dashboard-minimax *,
-:root[data-power-state='background'] .dashboard-grok,
-:root[data-power-state='background'] .dashboard-grok *,
-:root[data-power-state='background'] [class*='agy-'],
-:root[data-power-state='background'] [class*='agy-']::before,
-:root[data-power-state='background'] [class*='agy-']::after,
-:root[data-power-state='background'] .cl-glint,
-:root[data-power-state='background'] .gx-sheen,
-:root[data-power-state='background'] [class^='es-'],
-:root[data-power-state='background'] [class*=' es-'],
-:root[data-power-state='background'] .chat-jump-halo,
-:root[data-power-state='background'] .swarm-figure::after,
-:root[data-power-state='background'] .swarm-graph path,
-:root[data-power-state='background'] .ag-px-dust,
-:root[data-power-state='background'] .ag-gem-dream-blur,
-:root[data-power-state='background'] .ag-px-sheen,
-:root[data-power-state='background'] .ag-px-twinkle-1,
-:root[data-power-state='background'] .ag-px-twinkle-2 {
+:root[data-power-paused='true'] *::after,
+:root[data-power-state='background'] *,
+:root[data-power-state='background'] *::before,
+:root[data-power-state='background'] *::after {
   animation-play-state: paused !important;
 }

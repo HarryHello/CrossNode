@@ -45,7 +45,8 @@
 .swarm-status-check { flex: none; color: var(--moss); }
 .swarm-status[data-status='standby'],
 .swarm-status[data-status='completed'] { color: var(--moss-ink, var(--moss)); }
-.swarm-status[data-status='active'] i { background: var(--moss); animation: swarm-breathe 1.8s ease-in-out infinite; }
+.swarm-status[data-status='active'] i { background: var(--moss); }
+.swarm-status[data-status='active'][data-live='true'] i { animation: swarm-breathe 1.8s ease-in-out infinite; }
 .swarm-status[data-status='paused'] i { background: var(--saffron); }
 .swarm-status[data-status='needs_attention'] { color: var(--saffron-ink, var(--saffron)); }
 .swarm-status[data-status='needs_attention'] i { background: var(--persimmon); }
