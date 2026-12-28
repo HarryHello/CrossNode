@@ -77,6 +77,27 @@ function setSvgAnimationPlayback(paused: boolean) {
   }
 }
 
+function setAvatarVideoPlayback(paused: boolean) {
+  if (typeof document === 'undefined') return;
+  for (const video of document.querySelectorAll<HTMLVideoElement>('.character-video video')) {
+    try {
+      if (paused) {
+        if (!video.paused) {
+          video.dataset.powerPausedVideo = '1';
+          video.pause();
+        }
+      } else if (video.dataset.powerPausedVideo === '1') {
+        delete video.dataset.powerPausedVideo;
+        if (video.isConnected && video.hasAttribute('src')) {
+          void video.play().catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore detached or non-playable media elements.
+    }
+  }
+}
+
 function applyState(next: PowerState) {
   const prev = currentState;
   currentState = next;
@@ -89,6 +110,8 @@ function applyState(next: PowerState) {
   if (prev !== next) {
     if (next === 'paused') setSvgAnimationPlayback(true);
     else if (prev === 'paused') setSvgAnimationPlayback(false);
+    if (next !== 'active') setAvatarVideoPlayback(true);
+    else if (prev !== 'active') setAvatarVideoPlayback(false);
     for (const listener of listeners) listener();
   }
 }
@@ -145,6 +168,7 @@ export function initPowerLifecycle(): () => void {
 
   sync();
   if (currentState === 'paused') setSvgAnimationPlayback(true);
+  if (currentState !== 'active') setAvatarVideoPlayback(true);
 
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('focus', onFocus);

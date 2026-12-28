@@ -1,5 +1,6 @@
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { usePowerState } from './lib-power.ts';
 import type { AnimationMedia, AnimationSlot } from '../../teams/src/animation-contracts.ts';
 import type { PresenceState } from './lib-types.ts';
 import { animationClipFor, animationPlaybackRange, animationSlotFor, animationSlotLabel, resolveAnimationFrame, sameOriginAnimationUrl, type AnimationBuiltinProvider, type PlayableAnimationPack } from './lib-animation-player.ts';
@@ -69,8 +70,9 @@ function CharacterEntry({ pack, media, slot, size, label, playing = true, allowR
   const sourceProblem = frame.media && !fullSource ? agentT("素材地址不可用", "Media URL unavailable")
     : frame.media && !isVideo && !isStill ? agentT("请重新导入此动画", "Import this animation again") : null;
   const problem = failure ?? sourceProblem ?? (frame.reason === 'media_unavailable' ? agentT("素材暂不可用", "Media temporarily unavailable") : null);
+  const powerState = usePowerState();
   const motionAllowed = playing && (!reduced || allowReducedMotion);
-  const moving = motionAllowed && pageVisible && visible && !problem;
+  const moving = motionAllowed && pageVisible && powerState === 'active' && visible && !problem;
   const shouldPlay = moving && isVideo && !ended;
   const showVideo = motionAllowed && isVideo && !problem;
   const clip = frame.clip;

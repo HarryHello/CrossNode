@@ -5,7 +5,6 @@ import { useLocale } from './lib-i18n.ts';
 import { formatClaudeDuration, formatClaudeTokens } from './lib-claude-spinner.ts';
 import {
   HOLLOW_SPIRIT_DUST,
-  HOLLOW_SPIRIT_MASK_PIXELS,
   HOLLOW_SPIRIT_SHARDS,
   resolveAntigravitySpinnerText,
   type AntigravityTurnTokens,
@@ -33,8 +32,6 @@ const AntigravitySpiritCrystal = memo(function AntigravitySpiritCrystal() {
   }, []);
   const dreamGlowId = `ag-dream-glow-${uid}`;
   const voidFlashId = `ag-void-${uid}`;
-  const bodyMaskId = `ag-mask-${uid}`;
-  const sheenId = `ag-sheen-${uid}`;
 
   const renderShards = (prefix: string) =>
     HOLLOW_SPIRIT_SHARDS.map((shard) => {
@@ -80,17 +77,6 @@ const AntigravitySpiritCrystal = memo(function AntigravitySpiritCrystal() {
             <stop offset="72%" stopColor="#c4a6ff" stopOpacity="0.28" />
             <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
           </radialGradient>
-          <mask id={bodyMaskId}>
-            {HOLLOW_SPIRIT_MASK_PIXELS.map((p, idx) => (
-              <rect key={idx} x={p.x} y={p.y} width="1.08" height="1.08" fill="#fff" />
-            ))}
-          </mask>
-          <linearGradient id={sheenId} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
-            <stop offset="46%" stopColor="#ffffff" stopOpacity="0.96" />
-            <stop offset="56%" stopColor="#d8f4ff" stopOpacity="0.9" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
         </defs>
 
         <circle className="ag-core-flash" cx="15" cy="15" r="6.8" fill={`url(#${voidFlashId})`} />
@@ -121,10 +107,6 @@ const AntigravitySpiritCrystal = memo(function AntigravitySpiritCrystal() {
               />
             );
           })}
-        </g>
-
-        <g mask={`url(#${bodyMaskId})`}>
-          <polygon className="ag-px-sheen" points="11,3 17,3 11,27 5,27" fill={`url(#${sheenId})`} />
         </g>
 
         <g className="ag-px-twinkle-1" shapeRendering="crispEdges">

@@ -57,27 +57,20 @@ test('resolvePowerState classifies active, background, and paused tiers', () => 
 test('global and component CSS pause decorative animations and drop expensive compositor hints', () => {
   const styles = readText('packages/workbench/src/styles.css');
   assert.match(styles, /:root\[data-power-paused='true'\]\s*\*/);
+  assert.match(styles, /:root\[data-power-state='background'\]\s*\*/);
   assert.match(styles, /animation-play-state:\s*paused\s*!important/);
-  assert.match(styles, /:root\[data-power-state='background'\]/);
-  for (const selector of [
-    '.dashboard-clawd',
-    '.dashboard-whale',
-    '.dashboard-cat',
-    '.dashboard-minimax',
-    '.dashboard-grok',
-    '.cl-glint',
-    '.gx-sheen',
-    '.chat-jump-halo',
-    '.swarm-figure::after',
-    '.swarm-graph path',
-    '.ag-px-dust',
-    '.ag-gem-dream-blur',
-    '.ag-px-sheen',
-    '.ag-px-twinkle-1',
-    '.ag-px-twinkle-2',
-  ]) {
-    assert.ok(styles.includes(selector), `expected background power rule selector ${selector}`);
-  }
+
+  const providerCss = readText('packages/workbench/src/styles-provider-spinner.css');
+  assert.doesNotMatch(providerCss, /@keyframes\s+pv-shimmer/);
+  assert.match(providerCss, /@keyframes\s+pv-label-breathe/);
+
+  const swarmPane = readText('packages/workbench/src/ui-swarm-pane.tsx');
+  assert.match(swarmPane, /animated=\{false\}/);
+  assert.match(swarmPane, /data-live=\{live > 0 \? 'true' : undefined\}/);
+
+  const sessionVideo = readText('packages/workbench/src/ui-session-video-layer.tsx');
+  assert.match(sessionVideo, /usePowerState/);
+  assert.match(sessionVideo, /powerPausedVideo/);
 
   const swarmCss = readText('packages/workbench/src/styles-swarm.css');
   assert.doesNotMatch(swarmCss, /@keyframes\s+swarm-flow/);

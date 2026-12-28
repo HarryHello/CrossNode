@@ -369,15 +369,17 @@ function MemberFigure({
   size: number;
   calmStandby?: boolean;
 }) {
+  const tone = memberTone(member, { calmStandby });
+  const shouldAnimate = !calmStandby && (tone === 'live' || tone === 'attention');
   return (
-    <span className="swarm-figure" data-tone={memberTone(member, { calmStandby })} style={{ '--swarm-fig': size + 'px' } as CSSProperties}>
+    <span className="swarm-figure" data-tone={tone} style={{ '--swarm-fig': size + 'px' } as CSSProperties}>
       <Avatar
         seedId={member.agent_profile_id}
         provider={member.provider}
         size={size}
         framing="portrait"
         surface={size <= 58 ? 'board' : undefined}
-        animated
+        animated={shouldAnimate}
         label={member.name}
         state={presenceOf(member, swarmStatus, calmStandby)}
         waitingForUser={member.member_state === 'waiting_for_user' && !calmStandby}
@@ -537,7 +539,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
         <div className="swarm-head-main">
           <span className="swarm-head-title" title={swarm.overview.goal || swarm.goal || undefined}>{title}</span>
           <span className="swarm-head-meta">
-            <span className="swarm-status" data-status={headerStatusTone} title={budgetTooltip}>
+            <span className="swarm-status" data-status={headerStatusTone} data-live={live > 0 ? 'true' : undefined} title={budgetTooltip}>
               {headerStatusTone === 'completed' || (standby && wsSummary.total > 0 && !wsSummary.cancelled) ? (
                 <Icon name="check" size={12} className="swarm-status-check" />
               ) : (
@@ -1233,7 +1235,7 @@ function OverviewTab({
                       size={52}
                       framing="portrait"
                       surface="board"
-                      animated
+                      animated={!calmStandby && (tone === 'live' || tone === 'attention')}
                       label={member.name}
                       state={presenceOf(member, swarm.status, calmStandby)}
                       waitingForUser={member.member_state === 'waiting_for_user' && !calmStandby}
@@ -1505,7 +1507,7 @@ const SwarmBoardPost = memo(function SwarmBoardPost({
               size={52}
               framing="portrait"
               surface="board"
-              animated
+              animated={false}
               label={sender.name}
               state={senderPresence}
               waitingForUser={senderWaitingForUser}

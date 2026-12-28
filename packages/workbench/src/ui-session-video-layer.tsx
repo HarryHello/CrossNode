@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject, type VideoHTMLAttributes } from 'react';
+import { getPowerState, usePowerState } from './lib-power.ts';
 import { selectSessionAvatarSource } from './lib-session-avatar-assets.ts';
 
 export interface SessionAvatarSurface { cssWidth: number; pixelRatio: number; portrait: boolean; half: boolean }
@@ -107,7 +108,8 @@ export function usePrefetchSessionClips(sources: readonly string[], surface: Ses
 }
 
 /** Preserve semantic clip identity and playback time when switching display-resolution variants. */
-export function SessionVideoLayer({ source, poster, activated, surface, slotIndex, slotRefs, onLoadedMetadata, onError, ...props }: SessionVideoLayerProps) {
+export function SessionVideoLayer({ source, poster, activated, surface, slotIndex, slotRefs, onLoadedMetadata, onError, onPlay, ...props }: SessionVideoLayerProps) {
+  const powerState = usePowerState();
   const [failedSource, setFailedSource] = useState<string | null>(null);
   const nodeRef = useRef<HTMLVideoElement | null>(null);
   const saved = useRef({ source: '', time: 0 });
@@ -132,6 +134,23 @@ export function SessionVideoLayer({ source, poster, activated, surface, slotInde
     });
     return () => { live = false; };
   }, [mediaSource, hasPrepared]);
+  useEffect(() => {
+    const node = nodeRef.current;
+    if (!node) return;
+    if (powerState !== 'active') {
+      if (!node.paused) {
+        node.dataset.powerPausedVideo = '1';
+        node.pause();
+      }
+      return;
+    }
+    if (node.dataset.powerPausedVideo === '1') {
+      delete node.dataset.powerPausedVideo;
+      if (activated && node.hasAttribute('src')) {
+        void node.play().catch(() => {});
+      }
+    }
+  }, [powerState, activated]);
   const attach = useCallback((node: HTMLVideoElement | null) => {
     const old = nodeRef.current;
     if (!node && old) saved.current = { source: old.dataset.originalSource ?? '', time: old.currentTime };
@@ -141,6 +160,15 @@ export function SessionVideoLayer({ source, poster, activated, surface, slotInde
   return <video disablePictureInPicture onContextMenu={(event) => event.preventDefault()} {...props} key={mediaSource} ref={attach}
     src={activated && mediaSource ? playable.current.url : undefined} poster={prepared?.poster ?? poster}
     data-original-source={source} data-preframed={!!prepared} data-source-pixels={prepared?.width}
+    onPlay={(event) => {
+      if (getPowerState() !== 'active') {
+        const video = event.currentTarget;
+        video.dataset.powerPausedVideo = '1';
+        video.pause();
+        return;
+      }
+      onPlay?.(event);
+    }}
     onLoadedMetadata={(event) => {
       const video = event.currentTarget;
       if (saved.current.source === source && saved.current.time > 0 && Number.isFinite(video.duration) && video.duration > 0) {
