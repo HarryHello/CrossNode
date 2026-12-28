@@ -3,6 +3,7 @@ import { TerminalSettingsSection } from './view-system-terminal.tsx';
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { mutate, read, type Data } from './lib-api.ts';
 import { reloadCapabilities, useCapabilities } from './lib-caps.ts';
+import { examplePaths, useLocalPlatform } from './lib-platform-paths.ts';
 import { href, useResource } from './lib-hooks.ts';
 import { ago, bytes, clock, isRecord, pretty, shortHash } from './lib-format.ts';
 import { toast } from './lib-store.ts';
@@ -1227,6 +1228,7 @@ function Backups() {
 
 function RestoreDialog({ backup, onClose }: { backup: Backup; onClose: () => void }) {
   useLocale();
+  const localPaths = examplePaths(useLocalPlatform());
   const [destination, setDestination] = useState('');
   const [result, setResult] = useState<Data<'backups.restore'> | null>(null);
   const action = useAction();
@@ -1288,7 +1290,7 @@ function RestoreDialog({ backup, onClose }: { backup: Backup; onClose: () => voi
         <>
           <Notice tone="muted">{t('恢复不包含项目源码和 SSH 认证，不会启动服务，旧授权会全部撤销。', 'Project source and SSH credentials are excluded. No services start and all old grants are revoked.')}</Notice>
           <Field label={t('目标目录', 'Destination folder')} hint={t('必须是新目录，且不在任何项目或状态目录内部', 'Use a new folder outside all project and state folders')}>
-            <input className="input mono" disabled={frozen} value={destination} onChange={e => setDestination(e.target.value)} placeholder="D:\Crossnode\restore" autoFocus />
+            <input className="input mono" disabled={frozen} value={destination} onChange={e => setDestination(e.target.value)} placeholder={localPaths.restoreFolder} autoFocus />
           </Field>
         </>
       )}
