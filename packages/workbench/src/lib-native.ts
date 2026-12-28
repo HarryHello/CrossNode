@@ -26,9 +26,11 @@ export function notifyNative(title: string, body: string): void {
     browserNotification(title, body);
     return;
   }
-  void invoke('plugin:notification|notify', { options: { title, body } }).catch(() =>
-    browserNotification(title, body),
-  );
+  const fallback = () =>
+    invoke('plugin:notification|notify', { options: { title, body, sound: 'default' } }).catch(() =>
+      browserNotification(title, body),
+    );
+  void invoke('macos_notify', { title, body }).catch(() => fallback());
 }
 
 /** Local desktop timing only. Browsers and older shells need no bridge. */
