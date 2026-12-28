@@ -137,6 +137,8 @@ A restrained monochromatic surface ladder keeps focus on transcripts, code, and 
 ### Named Rules
 **The Earned Accent Rule.** Chromatic accents denote state or active focus only — never use gradient text, rainbow chips, or decorative colored card strips.
 
+**The Agent Progress Rule.** Progress inside an agent's own work (running step dots, task checklist rings and ticks) wears that agent's colour (`--agent-dot`; Antigravity's checklist blends blue into violet). Failure, interruption, and skipped states keep the shared semantic colours for every agent, and Warm Persimmon there belongs to Claude.
+
 **The Single Selection Cue Rule.** Highlight active rail rows via tonal fill (`surface-selected`) and semibold text weight rather than colored `border-left` tabs.
 
 ## Typography
@@ -149,7 +151,8 @@ A restrained monochromatic surface ladder keeps focus on transcripts, code, and 
 ### Hierarchy
 - **Headline** (`600`, `24px`, `1.25`, `-0.03em`): Top-of-page view titles in `.page-head`.
 - **Title** (`600`, `14px`, `1.4`, `-0.01em`): Section headers, detail panel headings, dialog titles.
-- **Body** (`400`, `13.5px`, `1.55`, `-0.003em`): Default prose, form inputs (`14px`), list titles, transcripts.
+- **Body** (`400`, `13.5px`, `1.55`, `-0.003em`): Default prose, form inputs (`14px`), list titles.
+- **Transcript** (`400`, `15px`, `1.65`): Conversation messages; operation and thinking lines are `14px` in `ink-3` on the same left edge. A running turn has a single live row at the bottom (the agent's own glyph, current operation, time and tokens) that stays one element for the whole turn while summaries and text slide in above it; it is the same for every agent, only the glyph and the brand colour of its status words differ. Compacting the context is a state of its own; once done it leaves a hairline across the transcript with the sizes before and after.
 - **Label** (`600`, `12px`, `1.35`, `+0.02em`): Table headers, metadata keys, badge labels, muted subtitles.
 - **Mono** (`400`, `12px / 0.88em`, `1.5`): File paths, commit hashes, operation/agent IDs, node hosts, diffs.
 

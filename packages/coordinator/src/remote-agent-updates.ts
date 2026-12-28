@@ -22,6 +22,7 @@ function payload(node: ReturnType<Nodes['config']>, input: Request): Request {
     provider: item.provider,
     executable: item.executable ?? resolveRemoteProviderExecutable(item.provider, node) ?? null,
     executable_args: item.executable_args,
+    ...(item.config_dir ? { config_dir: item.config_dir } : {}),
   });
   if (input.action === 'check') return { action: 'check', targets: input.targets.map(target) };
   const r = input.request;
@@ -29,7 +30,8 @@ function payload(node: ReturnType<Nodes['config']>, input: Request): Request {
     ...target(r), expected_owner: r.expected_owner, expected_package_name: r.expected_package_name,
     expected_install_dir: r.expected_install_dir, expected_registry: publicRegistry(r.expected_registry),
     expected_dist_tag: r.expected_dist_tag, expected_update_executable: r.expected_update_executable,
-    exact_version: r.exact_version, reinstall: r.reinstall,
+    exact_version: r.exact_version, ...(r.target_channel ? { target_channel: r.target_channel } : {}),
+    reinstall: r.reinstall,
   } };
 }
 
@@ -65,9 +67,9 @@ async function execute(
     const decoder = new StringDecoder('utf8');
     let channel: ClientChannel | undefined;
     let done = false, dispatched = false, pending = '';
-    // Allow a full registry/Grok check per target, and the 5 minute install
-    // plus both version probes for updates. Activity refreshes the deadline.
-    const timer = setTimeout(() => interrupted(), input.action === 'check' ? 90_000 : 420_000);
+    // Allow a full registry/Grok check per target, and up to a 10 minute source
+    // build/install plus both version probes for updates. Activity refreshes the deadline.
+    const timer = setTimeout(() => interrupted(), input.action === 'check' ? 90_000 : 660_000);
     const finish = (result: Result) => {
       if (done) return;
       done = true;

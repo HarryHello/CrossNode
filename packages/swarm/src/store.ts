@@ -12,6 +12,7 @@ import {
   deriveSwarmMemberAccessScope,
   isSwarmBroadcastDeliveredTo,
   partitionSwarmMembersByScope,
+  resolveSwarmHostPermissionMode,
   swarmAttestedEvidenceSchema,
   swarmBaseModeSchema,
   swarmBoardKindSchema,
@@ -52,6 +53,7 @@ import type {
   SwarmCreateLandingInput,
   SwarmDeliveryReceipt,
   SwarmDeliveryStatus,
+  SwarmHostPermissionMode,
   SwarmKillInput,
   SwarmLandingRecord,
   SwarmLoopEdge,
@@ -62,6 +64,7 @@ import type {
   SwarmOscillationRecord,
   SwarmOverviewUpdateInput,
   SwarmPendingModelSwitch,
+  SwarmPermission,
   SwarmRecord,
   SwarmSnapshot,
   SwarmSpawnInput,
@@ -90,11 +93,9 @@ export function adaptiveEpochWakeLimit(activeWorkers: number): number {
   return Math.max(30, Math.min(100, 24 + 6 * count));
 }
 
-export function canManageSwarmMember(
-  actorName: string,
-  target: Pick<SwarmMemberRecord, 'spawned_by'>,
-): boolean {
-  return actorName === SWARM_COORDINATOR_NAME || target.spawned_by === actorName;
+/** Only the Coordinator manages members, including helpers that a worker spawned in older Swarms. */
+export function canManageSwarmMembers(actorName: string): boolean {
+  return actorName === SWARM_COORDINATOR_NAME;
 }
 
 export function computeSwarmBudgetSummary(
@@ -264,7 +265,7 @@ export class SwarmStore {
         epoch INTEGER NOT NULL DEFAULT 1,
         epoch_wake_count INTEGER NOT NULL DEFAULT 0,
         epoch_wake_limit INTEGER NOT NULL,
-        max_active_workers INTEGER NOT NULL DEFAULT 6,
+        max_active_workers INTEGER NOT NULL DEFAULT 0,
         overview_json TEXT NOT NULL,
         board_head_seq INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
@@ -292,6 +293,7 @@ export class SwarmStore {
         pending_model_switch_json TEXT,
         permission TEXT NOT NULL,
         workspace_mode TEXT NOT NULL,
+        allow_external_read INTEGER NOT NULL DEFAULT 0,
         checkout_id TEXT NOT NULL,
         physical_checkout_key TEXT,
         ephemeral_dsh_home TEXT,
@@ -431,6 +433,7 @@ export class SwarmStore {
     this.migrateSwarmMembersWakeCountedSeq();
     this.migrateSwarmMembersPendingModelSwitch();
     this.migrateSwarmModelProvider();
+    this.migrateSwarmMembersAllowExternalRead();
     // Legacy spent and retired slots share the same representation. Keep both closed
     // until reauthorized rather than accidentally restoring superseded authority.
     applySqliteMigrations(this.db, 'swarm', [{
@@ -438,6 +441,12 @@ export class SwarmStore {
       name: 'preserve_inactive_authorized_slots',
       sql: `UPDATE swarm_authorized_slots SET max_instances = 0
             WHERE max_instances > 0 AND spawned_count >= max_instances`,
+    }, {
+      // Earlier Hosts paused a finished Swarm after 30 idle minutes. Only the owner pauses now.
+      version: 2,
+      name: 'reopen_idle_paused_swarms',
+      sql: `UPDATE swarms SET status = 'active', attention_reason = NULL
+            WHERE status = 'paused' AND attention_reason = 'ROUND_COMPLETE'`,
     }]);
   }
 
@@ -480,6 +489,18 @@ export class SwarmStore {
     }
   }
 
+  private migrateSwarmMembersAllowExternalRead(): void {
+    const columns = this.db
+      .prepare(`PRAGMA table_info(swarm_members)`)
+      .all()
+      .map((row) => asString(row.name));
+    if (!columns.includes('allow_external_read')) {
+      this.db.exec(
+        `ALTER TABLE swarm_members ADD COLUMN allow_external_read INTEGER NOT NULL DEFAULT 0;`,
+      );
+    }
+  }
+
   private migrateSwarmsConversationUniqueness(): void {
     const row = this.db
       .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'swarms'`)
@@ -507,7 +528,7 @@ export class SwarmStore {
           epoch INTEGER NOT NULL DEFAULT 1,
           epoch_wake_count INTEGER NOT NULL DEFAULT 0,
           epoch_wake_limit INTEGER NOT NULL,
-          max_active_workers INTEGER NOT NULL DEFAULT 6,
+          max_active_workers INTEGER NOT NULL DEFAULT 0,
           overview_json TEXT NOT NULL,
           board_head_seq INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
@@ -601,8 +622,8 @@ export class SwarmStore {
     );
   }
 
-  canManage(actorName: string, target: SwarmMemberRecord): boolean {
-    return canManageSwarmMember(actorName, target);
+  canManage(actorName: string): boolean {
+    return canManageSwarmMembers(actorName);
   }
 
   createSwarm(input: SwarmCreateInput): SwarmCreateResult {
@@ -631,7 +652,6 @@ export class SwarmStore {
       permission_ceiling: parsed.permission_ceiling,
       write_ceiling_confirmed: writeCeilingConfirmed,
       base_mode: parsed.base_mode,
-      max_active_workers: parsed.max_active_workers,
       authorized_slots: parsed.authorized_slots,
     });
 
@@ -728,7 +748,7 @@ export class SwarmStore {
           1,
           0,
           initialWakeLimit,
-          parsed.max_active_workers,
+          0,
           JSON.stringify(overview),
           0,
           now,
@@ -874,6 +894,69 @@ export class SwarmStore {
     });
   }
 
+  /**
+   * Owner-driven host permission sync: updates swarm ceiling and coordinator's permission for
+   * subsequent turns/spawns. Existing workers are never auto-upgraded or modified.
+   */
+  updatePermissionCeiling(
+    swarmId: string,
+    permissionCeiling: SwarmPermission,
+  ): { swarm: SwarmRecord; previous_permission_ceiling: SwarmPermission; changed: boolean } {
+    id.parse(swarmId);
+    const parsedCeiling = swarmPermissionSchema.parse(permissionCeiling);
+    return this.transaction(() => {
+      const swarm = this.getSwarm(swarmId);
+      if (CLOSED_SWARM_STATUSES.has(swarm.status)) {
+        return {
+          swarm,
+          previous_permission_ceiling: swarm.permission_ceiling,
+          changed: false,
+        };
+      }
+      const coordinatorRow = this.db
+        .prepare(
+          `SELECT permission, member_state FROM swarm_members
+           WHERE swarm_id = ? AND role = 'coordinator'
+           LIMIT 1`,
+        )
+        .get(swarmId) as { permission?: unknown; member_state?: unknown } | undefined;
+      const coordinatorNeedsUpdate =
+        coordinatorRow !== undefined &&
+        coordinatorRow.member_state !== 'killed' &&
+        coordinatorRow.member_state !== 'killing' &&
+        coordinatorRow.permission !== parsedCeiling;
+      if (swarm.permission_ceiling === parsedCeiling && !coordinatorNeedsUpdate) {
+        return {
+          swarm,
+          previous_permission_ceiling: swarm.permission_ceiling,
+          changed: false,
+        };
+      }
+      const now = this.now();
+      this.db
+        .prepare(
+          `UPDATE swarms
+           SET permission_ceiling = ?, write_ceiling_confirmed = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(parsedCeiling, parsedCeiling === 'workspace_full' ? 1 : 0, now, swarmId);
+      if (coordinatorNeedsUpdate) {
+        this.db
+          .prepare(
+            `UPDATE swarm_members
+             SET permission = ?, updated_at = ?
+             WHERE swarm_id = ? AND role = 'coordinator' AND member_state NOT IN ('killed', 'killing')`,
+          )
+          .run(parsedCeiling, now, swarmId);
+      }
+      return {
+        swarm: this.getSwarm(swarmId),
+        previous_permission_ceiling: swarm.permission_ceiling,
+        changed: true,
+      };
+    });
+  }
+
   getSwarmByConversation(hostConversationId: string): SwarmRecord | null {
     id.parse(hostConversationId);
     const row = this.db
@@ -987,9 +1070,37 @@ export class SwarmStore {
     return this.mapAuthorizedSlotRow(row);
   }
 
-  snapshot(swarmId: string, options: { recent_messages_limit?: number } = {}): SwarmSnapshot {
+  snapshot(
+    swarmId: string,
+    options: {
+      recent_messages_limit?: number;
+      host_permission_mode?: SwarmHostPermissionMode | null;
+    } = {},
+  ): SwarmSnapshot {
     const swarm = this.getSwarm(swarmId);
     const limit = z.number().int().min(0).max(200).parse(options.recent_messages_limit ?? 50);
+    let hostPermissionMode: SwarmHostPermissionMode | null =
+      options.host_permission_mode !== undefined ? options.host_permission_mode : null;
+    if (options.host_permission_mode === undefined) {
+      try {
+        const convRow = this.db
+          .prepare(
+            `SELECT settings_json FROM conversations
+             WHERE id = ? AND project_id = ? AND deleted_at IS NULL AND archived_at IS NULL`,
+          )
+          .get(swarm.host_conversation_id, swarm.project_id) as
+          | { settings_json?: unknown }
+          | undefined;
+        if (typeof convRow?.settings_json === 'string' && convRow.settings_json) {
+          const parsed = JSON.parse(convRow.settings_json) as {
+            authorization?: { permission_mode?: string; modes?: string[] };
+          };
+          hostPermissionMode = resolveSwarmHostPermissionMode(parsed?.authorization);
+        }
+      } catch {
+        hostPermissionMode = null;
+      }
+    }
     const members = this.listMembers(swarmId);
     const authorizedSlots = this.listAuthorizedSlots(swarmId);
     const activeLoopEdges = this.listLoopEdges(swarmId, swarm.epoch);
@@ -1009,7 +1120,7 @@ export class SwarmStore {
 
     const assignmentRows = this.db
       .prepare(
-        `SELECT kind, mentions_json, body, delivery_receipts_json FROM swarm_board_messages
+        `SELECT sender_name, kind, mentions_json, body, delivery_receipts_json FROM swarm_board_messages
          WHERE swarm_id = ? AND kind IN ('brief', 'directive', 'review_request')
          ORDER BY seq ASC`,
       )
@@ -1017,6 +1128,8 @@ export class SwarmStore {
     let coordinatorEarliestBrief: string | null = null;
     const latestAssignmentByMember = new Map<string, string>();
     for (const row of assignmentRows) {
+      const senderName = asNullableString(row.sender_name);
+      if (senderName !== null && senderName !== SWARM_COORDINATOR_NAME) continue;
       const kind = asString(row.kind);
       const mentions = z.array(z.string()).parse(JSON.parse(asString(row.mentions_json)));
       const body = asString(row.body);
@@ -1075,7 +1188,7 @@ export class SwarmStore {
         active_workstream_id: activeWorkstream?.id ?? null,
         active_workstream_title: activeWorkstream?.title ?? null,
         last_activity_at: member.updated_at,
-        access_scope: deriveSwarmMemberAccessScope(member),
+        access_scope: deriveSwarmMemberAccessScope(member, { hostPermissionMode }),
       };
     }
 
@@ -1131,10 +1244,13 @@ export class SwarmStore {
       if (caller.member_state === 'unknown') {
         fail('UNKNOWN_MEMBER_FENCED', `Fenced unknown member "${callerName}" cannot spawn.`);
       }
-      if (caller.depth > 1) {
-        fail('SCOPE_DENIED', 'Depth-2 helpers are forbidden from spawning sub-members.');
+      if (caller.depth !== 0) {
+        fail(
+          'SCOPE_DENIED',
+          'No member was created: only @coordinator can add Swarm members. Ask @coordinator on the board with the split you need.',
+        );
       }
-      const childDepth = (caller.depth + 1) as SwarmMemberDepth;
+      const childDepth: SwarmMemberDepth = 1;
 
       if (parsed.n !== undefined && parsed.tasks !== undefined) {
         fail('INVALID_REQUEST', 'Provide either "n" or "tasks", not both.');
@@ -1144,9 +1260,13 @@ export class SwarmStore {
         swarmPermissionRank(parsed.permission) > swarmPermissionRank(caller.permission) ||
         swarmPermissionRank(parsed.permission) > swarmPermissionRank(swarm.permission_ceiling)
       ) {
+        const ceilingHint =
+          swarm.permission_ceiling === 'read_only'
+            ? ' Switch the host conversation to a writable permission mode (ask, auto, or full_access), or start a new Swarm with write permissions.'
+            : '';
         fail(
           'SCOPE_DENIED',
-          `Requested permission "${parsed.permission}" exceeds caller ("${caller.permission}") or swarm ceiling ("${swarm.permission_ceiling}").`,
+          `Requested permission "${parsed.permission}" exceeds caller ("${caller.permission}") or swarm ceiling ("${swarm.permission_ceiling}").${ceilingHint}`,
         );
       }
 
@@ -1226,12 +1346,6 @@ export class SwarmStore {
       let origin: SwarmMemberRecord['origin'] = 'autonomous_spawn';
 
       if (parsed.authorized_slot_id !== undefined) {
-        if (caller.depth !== 0) {
-          fail(
-            'SCOPE_DENIED',
-            'Only the Coordinator (depth=0) may spawn members using an authorized_slot_id.',
-          );
-        }
         const slot = this.getAuthorizedSlot(swarmId, parsed.authorized_slot_id);
         if (slot.max_instances <= 0) {
           fail('SCOPE_DENIED', `Authorized slot "${slot.slot_id}" is retired.`);
@@ -1310,17 +1424,18 @@ export class SwarmStore {
         const ephemeralDshHome = resolved?.ephemeral_dsh_home ?? null;
         const nativeSessionId = resolved?.native_session_id ?? null;
 
+        const allowExternalRead = parsed.permission === 'read_only' && Boolean(parsed.allow_external_read);
         this.db
           .prepare(
             `INSERT INTO swarm_members (
               swarm_id, name, member_id, role, depth, spawned_by, origin,
               agent_profile_id, provider, node_id, model, model_provider, reasoning_effort,
-              permission, workspace_mode, checkout_id, physical_checkout_key,
+              permission, allow_external_read, workspace_mode, checkout_id, physical_checkout_key,
               ephemeral_dsh_home, member_epoch, conversation_id, native_session_id,
               active_session_id, active_grant_id, member_state, runtime_state,
               delivered_seq, acked_seq, pending_wake_seq, verified_tree_oid,
               last_error_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             swarmId,
@@ -1337,6 +1452,7 @@ export class SwarmStore {
             modelProvider,
             reasoningEffort,
             parsed.permission,
+            allowExternalRead ? 1 : 0,
             parsed.workspace,
             checkoutId,
             physicalCheckoutKey,
@@ -1571,7 +1687,7 @@ export class SwarmStore {
       if (target.name === SWARM_COORDINATOR_NAME || target.role === 'coordinator') {
         fail('SCOPE_DENIED', 'The Coordinator cannot be killed; use swarm shutdown instead.');
       }
-      if (callerName !== null && !this.canManage(callerName, target)) {
+      if (callerName !== null && !this.canManage(callerName)) {
         fail(
           'SCOPE_DENIED',
           `Member "${callerName}" is not permitted to kill "${targetName}".`,
@@ -3054,7 +3170,6 @@ export class SwarmStore {
       epoch: asNumber(row.epoch),
       epoch_wake_count: asNumber(row.epoch_wake_count),
       epoch_wake_limit: asNumber(row.epoch_wake_limit),
-      max_active_workers: asNumber(row.max_active_workers),
       overview: swarmOverviewSchema.parse(JSON.parse(asString(row.overview_json))),
       board_head_seq: asNumber(row.board_head_seq),
       created_at: asString(row.created_at),
@@ -3087,6 +3202,7 @@ export class SwarmStore {
         }
       })(),
       permission: swarmPermissionSchema.parse(asString(row.permission)),
+      ...(asBoolean(row.allow_external_read) ? { allow_external_read: true } : {}),
       workspace_mode: swarmWorkspaceModeSchema.parse(asString(row.workspace_mode)),
       checkout_id: asString(row.checkout_id),
       physical_checkout_key: asNullableString(row.physical_checkout_key),

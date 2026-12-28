@@ -64,6 +64,8 @@
 
 ## 5. 操作组标题：运行中显示当前操作
 
+> 会话已改为第 8 节的运行行（所有 Agent）；本节只适用于仍使用 `StepGroup` 的地方，如 Swarm 成员抽屉。
+
 **问题**：回复运行时，操作组标题显示的就是汇总，如“运行 1 条命令，1 个其他操作，1项失败”。CCD 运行中只显示当前正在执行的操作，汇总等完成后才出现。
 
 **改动**
@@ -130,7 +132,7 @@
   - 读取失败时退回成文件芯片。
   - 网络图片仍显示为卡片：工作台 CSP 是 `img-src 'self' data: blob:`，放开它会让远程服务器知道回复被打开过。
 - Files 面板里的图片可点击放大；Markdown 预览中的相对路径图片按文档所在目录解析。
-- 不带目录的文件名：行内代码里只有文件名、没有目录（如 `ui-file-refs.tsx`、`main.rs:40`）时也会识别。条件是扩展名属于已知文件类型（`bareFileRefFromCode`），并且新增的只读接口 `files.locate` 能在项目里找到同名文件。找到后才显示芯片，同名有多个时取目录层级最浅的那个；找不到时保持普通代码（所以 `Node.js` 不会变成芯片）。`files.locate` 在后端保留 30 秒的文件名索引，最多 5 万个文件，跳过以 `.` 开头的目录和 node_modules、dist、build、target、out、coverage、vendor 等生成目录，匹配结果同样经过 `Files` 的敏感路径策略。
+- 不带目录的文件名：行内代码里只有文件名、没有目录（如 `ui-file-refs.tsx`、`main.rs:40`）时也会识别。条件是扩展名属于已知文件类型（`bareFileRefFromCode`），并且新增的只读接口 `files.locate` 能在项目里找到同名文件。找到后才显示芯片，同名有多个时取目录层级最浅的那个；找不到时保持普通代码（所以 `Node.js` 不会变成芯片）。没加反引号、直接写在正文或列表里的文件名（如“- 封面-16x9.jpg”）按同样的条件识别（`splitProseFileNames`），找不到时保持普通文字；链接文字里不识别。`files.locate` 在后端保留 30 秒的文件名索引，最多 5 万个文件，跳过以 `.` 开头的目录和 node_modules、dist、build、target、out、coverage、vendor 等生成目录，匹配结果同样经过 `Files` 的敏感路径策略。
 
 **文件**：`packages/coordinator/src/file-preview-read.ts`（`locateProjectFile`）、`contracts.ts`、`backend.ts`、`frontend-preview.ts`、`packages/client/src/types.ts`；`packages/workbench/src/ui-file-icons.tsx`、`ui-reply-image.tsx`（均为新增）、`lib-file-refs.ts`、`ui-file-refs.tsx`、`ui-file-viewer.tsx`、`ui-markdown.tsx`、`ui-task-browser.tsx`、`ui-step-image-viewer.tsx`、`ui-icons.tsx`、`styles-file-viewer.css`、`styles-chat.css`、`styles-redesign.css`；`tests/reply-file-refs.test.ts`
 
@@ -150,6 +152,67 @@
 - 修复：快照属于正在进行的流时，写入这条流；那条只含不可见内容的旧条目被合并后移除，它的记录 UUID 转到流上，撤回仍然有效。同一条消息里有两个文字块时，两段各保留一份（修复前第一段会被第二段覆盖）。Claude 等非 Codex 的显示缓存版本从 7 升到 9，已有会话在下次读取时会从原始事件重建，历史里的重复也会消失。
 
 **文件**：`packages/coordinator/src/assistant-output.ts`、`assistant-output-store.ts`；`tests/assistant-output.test.ts`（新增 2 项）及 4 个断言缓存版本的测试
+
+## 7. 会话消息排版（2026-12-22）
+
+- **一条左边线、一种字号**：过程说明和最终回答同为 15px / 1.65，去掉过程说明前的圆点和操作行的缩进；思考和操作行为 14px，只用较浅的墨色区分。各段间距统一由 `.turn-timeline` 的间隙决定，正文首尾不再自带外边距。
+- **标题**：一、二级为正文加 2px，三至六级与正文同字号，只靠字重区分。
+- **用户气泡**：最宽 85%，圆角 12px，底色按墨色 7% 与纸色混合。时间、复制、编辑、回退在气泡下方一行（24px），悬停或聚焦时出现（2026-12-23 从气泡左侧移回下方，所有 Agent 一致）。
+- **回复操作**：历史轮次的操作放进与下一条消息之间的空隙（该轮自己的下内边距），不占高度；有变更卡时位于卡片下方。最后一轮保持常显。
+- **运行圆点**：放在正文左侧的页边，出现和消失都不推动文字（会话中已由第 8 节的运行行取代）。
+- **字体**：回复正文默认改为无衬线，已明确保存过衬线体的用户不受影响。默认值由 Host 返回，更新 Host 并重启后生效。
+- **顺带修复**：会话标题少 6px 被提前截断；150% 缩放时顶部和底部边缘漏出一行文字；表格横线右侧短 12px；只有 1 个文件时变更卡底部的重复统计。
+- **未改**：头像条、右键菜单、轮次导航、输入框。
+
+**文件**：`styles-redesign.css`、`styles-conversation-motion.css`、`styles-conversation-edit.css`、`styles-step-detail.css`、`styles-chat.css`、`styles-theme.css` 等；`ui-conversation.tsx`、`ui-turn-timeline.tsx`、`ui-changes-card.tsx`、`lib-typography.ts`；`packages/coordinator/src/preferences.ts`
+
+## 8. 运行行（2026-12-23，所有 Agent）
+
+**问题**：运行中的操作标题和底部状态行是两行，图标与文字不对齐，说的又是同一件事。
+
+**改动**
+- **一行**：每轮只有一行运行状态，固定在最下面：图标 + 正在执行的操作 + 用时 · token。图标和文字取自同一个步骤，优先取正在运行的那一步。空间不够时只截断操作文字。
+- **收尾**：正文开始输出时，运行行留在最下面不动，汇总和正文插在它上面（见 8.1 节）。
+- **汇总**：先写改动的文件名，再写命令和搜索次数，并显示增删行数。改过的文件不再重复列为“读取”。
+- **展开列表**：细线分隔的卡片，不带图标和竖线。
+- **图标**：各 Agent 沿用自己的图标，没有专属图标的显示圆点；形态随当前操作变化，每种至少停留 0.6 秒。等待审批时文字不闪光；系统开启“减少动态效果”时图标静止。
+- **Claude 专属**：思考、读取、搜索网页、编辑、写文档、运行命令、等待审批各有一种形态的图标动画，只用于 Claude。图形为自行绘制，没有使用 Anthropic 的素材。
+- **Antigravity 专属**：沿用原来的像素水晶，思考、回复、读取、搜索网页、编辑、写文档、运行命令、等待审批各有一种形态。水晶的像素不重画，各形态由它的碎片移动或分开得到；新增部件用同一套色阶、像素大小和棱面。
+- **ZCode 专属**（2026-12-24）：沿用 ZCode 自己加载动画里“点阵球聚成点阵 Z”的形象，始终是同样的 40 颗点，按操作排成不同形状：思考是自转的球，读取是带折角的文件，搜索网页是放大镜，编辑和写文档是代码行，运行命令是沿 Z 斜笔飞驰的光点，回复是飘动的布，等待审批是静止的 Z。换状态时点直接流向新位置（约 0.4 秒）。颜色取 ZCode 默认主题的天蓝。
+- **文字**：状态词（动词、思考和等待文字）用各 Agent 的品牌色（`--live-tone`；Codex 和没有专属配色的 Agent 为灰色），操作对象用正文色，“用时 · token”为灰色；思考时仍用各自的动词。Claude 和 Antigravity 动词后的三个点依次跳动，其他 Agent 为静止的“…”。
+- **未改**：Swarm 成员抽屉、执行记录里的操作列表。
+
+**文件**：共用部分 `lib-live-row.ts`、`ui-live-row.tsx`、`ui-turn-work.tsx`、`styles-live-row.css`、`ui-thinking.tsx`；Claude 图标 `lib-claude-mark.ts`、`ui-claude-mark.tsx`；Antigravity 图标 `lib-antigravity-crystal.ts`、`ui-antigravity-crystal.tsx`；ZCode 图标 `lib-zcode-dots.ts`、`ui-zcode-dots.tsx`（三者共用 `lib-motion.ts`）；其他 Agent 图标 `ui-provider-spinner.tsx` 及其样式（只保留图标）；修改 `ui-turn-timeline.tsx`、`ui-steps.tsx`（仅导出）、`lib-steps.ts`、`lib-step-presentation.ts`、`ui-conversation.tsx`、`ui-assistant-output.tsx`、`styles-conversation-edit.css`；测试 `tests/live-row.test.ts`、`tests/turn-timeline-claude-flow-browser.test.ts`、`tests/pi-live-ui-browser.test.ts`
+
+### 8.1 衔接过渡（2026-12-24）
+
+**问题**：命令结束、Agent 说一句话再继续时，运行行被拆掉重建，上方内容同一帧跳约 70px，看起来像刷新了一下。发送消息时也是直接出现。
+
+**改动**
+- **运行行全程是同一个元素**：从发送后的 Connecting 到回合结束，图标、位置和不透明度都不重置，只换文字。
+- **插入新行**：滚动仍一步到位；原有内容从原位置平滑移到新位置（240ms，`cubic-bezier(0.165, 0.84, 0.44, 1)`，不回弹），新行只淡入。前一次没走完又来新行时，从当前位置接着走。
+- **发送消息**：气泡从输入框（或上方的排队托盘）升到对话里，带轻微回弹（450ms，`cubic-bezier(0.34, 1.3, 0.64, 1)`，从 0.92 倍放大，最多升 140px）。服务端确认后沿用同一个气泡，不再入场第二次。
+- **不做动画的情况**：加载历史、翻到更早的消息、页面在后台、系统开启“减少动态效果”；正在往上看的人位置不动。
+- **回合高度**：最后一个回合也记住自己的高度（`contain-intrinsic-size`），否则下一回合出现时它会先按 240px 计算，滚动位置被压掉。
+
+曲线取自 Claude Code 桌面版：行间滑动沿用其曲线，时长由 200ms 调为 240ms；发送气泡沿用其时长、曲线和缩放，升起的距离是本项目加的。
+
+**文件**：新增 `lib-transcript-motion.ts`；修改 `sessions/ConversationDetail.tsx`、`ui-turn-timeline.tsx`、`ui-turn-work.tsx`、`ui-steps.tsx`、`ui-subagent-chat.tsx`、`styles-chat.css`、`styles-live-row.css`、`styles-conversation-motion.css`；测试 `tests/transcript-motion-browser.test.ts`、`tests/conversation-optimistic-send-browser.test.ts`
+
+### 8.2 打开正在执行的会话（2026-12-24）
+
+**问题**：很久没点开的会话正在执行时，点开后回复先堆在一起，操作记录再一页一页插进来，把回复慢慢挤开。
+
+**原因**：回复和操作分两次读取。操作每 200 条一页从头串行读，每读一页就重画一次。运行中的 Claude 回合还连同逐字的流事件一起读：实测一轮 14,419 条里有 12,209 条是流事件，要读 70 页，而读取上限是 25 页，后面的操作根本加载不到。
+
+**改动**
+- **一次到位**：打开时，回复不越过已经加载的操作。以前看过的先显示上次离开时的样子，第一次打开的先只显示运行行；回复和操作都更新后，一次补齐，不播放插入动画。最多等 3 秒，读取失败或超时就先显示回复。
+- **不读噪声**：`sessions.events` 新增可选参数 `stream_events: 'usage'`，只保留统计 token 用的流事件，上面那一轮降到 10 页。旧 Host 不认识这个参数时改为完全排除流事件，此时运行中的 token 数会偏低，重启 Crossnode 后恢复。
+- **不处理子代理的内部事件**：`crossnode/subagent` 和 `crossnode/subagentEvent` 记在主回合名下，但主时间线不显示它们。`sessions.events` 新增可选参数 `exclude_subagents`，读取时跳过；实时到达的也不再重算时间线、不再重读回复。实测一轮里这类事件最多 2,276 条；跳过后，两个用了子代理的回合打开时分别从 6.9 MB / 389 ms 降到 1.2 MB / 198 ms、从 7.1 MB / 349 ms 降到 3.1 MB / 273 ms。子代理面板和 Swarm 成员视图跟随项目事件流，不受影响。旧 Host 不认识这个参数时仍会读到这些记录，由前端丢弃。
+- **不留缺口**：补读时实时事件可能先到；缓存记录的续读位置停在缺口处，中途离开再回来不会漏掉中间的操作。
+- **密集事件合并刷新**：每次更新都要重算整轮操作，最长的 Codex 回合一次 20–34 ms，事件成串到来时会排队，显示最多落后约 0.75 秒。现在第一条立即显示，之后最多每 100 ms 更新一次。回合结束或正文更新时，先补上等待中的操作再绘制，避免闪现“未完成”或把正文挤开；缓存只记到已显示的最后一条，切走再回来会接着读。没有改成增量计算：后到的事件会改写前面的结果，风险大，而实测主线程占用本来只有 5%–9%。
+
+**文件**：`ui-steps.tsx`、`ui-turn-timeline.tsx`、`lib-turn-timeline.ts`、`lib-live-stream.ts`、`sessions/ConversationDetail.tsx`；`packages/coordinator/src/sessions.ts`、`contracts.ts`、`backend-dispatch.ts`；测试 `tests/turn-opening-browser.test.ts`、`tests/session-pagination.test.ts`
 
 ---
 

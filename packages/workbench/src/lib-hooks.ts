@@ -7,6 +7,7 @@ import { eventStreamTransport } from './lib-event-transport.ts';
 import { sharedClock, noClockSubscription, serverClockSnapshot } from './lib-clock.ts';
 import { isAppClosing, onAppClosing } from './lib-closing.ts';
 import { takeBootstrapStreamCursor } from './lib-bootstrap.ts';
+import { isConversationItemId } from './lib-conversation-id.ts';
 
 export interface Resource<T> {
   data: T | undefined;
@@ -379,6 +380,9 @@ export type View =
   | 'connections'
   | 'usage'
   | 'extensions'
+  | 'plugins'
+  /** A page added by a plugin; the item is `<plugin>:<page>`. */
+  | 'plugin'
   | 'projects'
   | 'system';
 const views = new Set<View>([
@@ -396,6 +400,8 @@ const views = new Set<View>([
   'connections',
   'usage',
   'extensions',
+  'plugins',
+  'plugin',
   'projects',
   'system',
 ]);
@@ -404,12 +410,16 @@ export interface Route {
   view: View;
   item: string | null;
 }
+export { isConversationItemId };
 export function conversationRoute(route: Route): Route {
   if (['squads', 'squad-run', 'team', 'tasks'].includes(route.view)) {
     return { ...route, view: 'sessions', item: null };
   }
   if (route.view === 'sessions' && /^(teamchat|teamrun)-/.test(route.item ?? '')) {
     return { ...route, item: null };
+  }
+  if (route.view === 'sessions' && route.item && !isConversationItemId(route.item)) {
+    return { ...route, view: 'executions', item: route.item };
   }
   return route;
 }
@@ -439,16 +449,16 @@ const subscribeHash = (listener: () => void) => {
   window.addEventListener('hashchange', listener);
   return () => window.removeEventListener('hashchange', listener);
 };
-export function useRoute(): [Route, (next: Partial<Route>) => void] {
-  const hash = useSyncExternalStore(subscribeHash, () => location.hash, () => '');
+export function readRoute(hash = location.hash): Route {
   const route = parse(hash);
   if (route.project === '-') route.project = null;
-  const go = useCallback(
-    (next: Partial<Route>) => {
-      const target = href({ ...parse(location.hash), item: null, ...next });
-      if (target !== location.hash) location.hash = target;
-    },
-    [],
-  );
-  return [route, go];
+  return route;
+}
+export function navigate(next: Partial<Route>) {
+  const target = href({ ...parse(location.hash), item: null, ...next });
+  if (target !== location.hash) location.hash = target;
+}
+export function useRoute(): [Route, (next: Partial<Route>) => void] {
+  const hash = useSyncExternalStore(subscribeHash, () => location.hash, () => '');
+  return [readRoute(hash), navigate];
 }

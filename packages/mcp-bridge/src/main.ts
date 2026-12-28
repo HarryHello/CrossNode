@@ -59,15 +59,15 @@ const descriptions: Record<string, string> = {
   swarm_inspect_evidence:
     "Paginated read-only inspection of another Swarm member's recorded operations, diffs, command output, and sanitized last_error in this Swarm.",
   swarm_models:
-    'List available models and reasoning effort options for your own profile, or pass target_name to inspect any managed Swarm member (including cross-vendor workers).',
+    'Coordinator only: list available models and reasoning effort options for your own profile, or pass target_name to inspect any Swarm member (including cross-vendor workers).',
   swarm_spawn:
-    'Spawn Swarm worker(s) (single name, n copies, or tasks[] slices). Omit authorized_slot_id to spawn same-provider helper worker(s) on your own profile; pass authorized_slot_id only for Coordinator cross-vendor slots. Supports read_only/workspace_full; use workspace="worktree" for isolated Git branches from HEAD, or workspace="inherit" for non-Git repos / uncommitted primary edits (with disjoint file ownership or read_only). Preserve idempotency_key.',
+    'Coordinator only: spawn Swarm worker(s) (single name, n copies, or tasks[] slices). Omit authorized_slot_id to spawn same-provider helper worker(s) on your own profile; pass authorized_slot_id only for cross-vendor slots. Supports read_only/workspace_full (pass allow_external_read:true on read_only scouts when they need to read non-sensitive files outside the workspace and the host conversation allows external reads); use workspace="worktree" for an isolated Git worktree that starts from the current project content including uncommitted edits (worktree_base="head" starts from the last commit only, for a branch that will be pushed), or workspace="inherit" to share the primary checkout (disjoint file ownership or read_only; also for non-Git repos). Preserve idempotency_key.',
   swarm_switch_model:
-    'Switch a managed Swarm member (including cross-vendor workers or yourself) to another model and/or reasoning effort (at least one required). Applies immediately when idle/waiting/stopped/failed; when working, queues a deferred switch for the next turn (or pass cancel_active_turn:true to interrupt a working worker and apply immediately). Preserve idempotency_key.',
+    'Coordinator only: switch a Swarm member (including cross-vendor workers or yourself) to another model and/or reasoning effort (at least one required). Applies immediately when idle/waiting/stopped/failed; when working, queues a deferred switch for the next turn (or pass cancel_active_turn:true to interrupt a working worker and apply immediately). Preserve idempotency_key.',
   swarm_cancel_turn:
-    'Interrupt an active or queued turn (or clear a failed/rate-limited state) of a managed Swarm member so it stops and does not re-run the cancelled wake. Preserve idempotency_key.',
+    'Coordinator only: interrupt an active or queued turn (or clear a failed/rate-limited state) of a Swarm member so it stops and does not re-run the cancelled wake. Preserve idempotency_key.',
   swarm_kill:
-    'Terminate an idle, stopped, or failed managed member (does not cascade to helpers), or (Coordinator only) batch-retire obsolete workers via target_names[] (mutually exclusive with target_name; defaults to safe retirement and never auto force_discard). Worktrees with unlanded changes require worktree_action: keep_branch or force_discard (single-target only). Preserve idempotency_key.',
+    'Coordinator only: terminate an idle, stopped, or failed member (does not cascade to helpers), or batch-retire obsolete workers via target_names[] (mutually exclusive with target_name; defaults to safe retirement and never auto force_discard). Worktrees with unlanded changes require worktree_action: keep_branch or force_discard (single-target only). Preserve idempotency_key.',
   swarm_overview_update:
     'Coordinator only: update the Swarm title, goal, structured workstreams, or recorded decisions on the shared Overview card. Preserve idempotency_key.',
   swarm_land_plan:
@@ -83,9 +83,11 @@ const descriptions: Record<string, string> = {
   memory_read:
     'Read the full Markdown topic content and revision metadata of a specific persistent Crossnode memory entry by scope_kind and slug.',
   memory_upsert:
-    'Create or update a persistent Crossnode memory entry (project, profile, or global scope) automatically with full revision history for undo. Keep summaries concise and preserve idempotency_key.',
+    'Create or update a persistent Crossnode memory entry (project, profile, or global scope) with full revision history. Updating an existing entry (including archived) replaces the whole entry and requires expected_rev from memory_read/memory_list (omit or pass 0 only to create). Pass owner_requested:true only when the user explicitly asked in this conversation to change a manual entry. Preserve idempotency_key.',
+  memory_archive:
+    'Retire an obsolete or merged Crossnode memory entry: it leaves the session-start index but stays readable (memory_list include_archived:true). Requires expected_rev from memory_read/memory_list; pass owner_requested:true only when the user explicitly asked in this conversation to archive a manual entry. Undo with memory_revert, or memory_upsert with expected_rev to reactivate. Preserve idempotency_key.',
   memory_revert:
-    'Undo a persistent Crossnode memory entry back to its previous revision (or archive an initial creation) using its revision ledger. Preserve idempotency_key.',
+    'Undo a persistent Crossnode memory entry back to its previous revision (or archive an initial creation) using its revision ledger. Requires expected_rev from memory_read/memory_list; pass owner_requested:true only when the user explicitly asked in this conversation to revert a manual entry. Preserve idempotency_key.',
   extensions_list:
     'List skills and MCP tools authorized for this session. Read a skill with skills_read before using it.',
   skills_read:

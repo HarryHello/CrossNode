@@ -49,7 +49,6 @@ function description(text:string) {
     case 'Read-only project tools through Crossnode; edits and commands are disabled':return tr('仅通过 Crossnode 只读查看项目，修改文件与执行命令不启用。',text);
     case 'Node-wide Crossnode tool access; native file and command tools remain disabled':return tr('允许 Crossnode 工具访问本机节点范围，原生文件和命令工具仍不启用。',text);
     case 'No native file sandbox; no ordinary approval prompts':return tr('不设原生文件沙箱。','No native file sandbox.');
-    case 'Workspace-write sandbox; ask before sandbox escalation':return tr('可写入工作区，沙箱扩展请求自动处理。',text);
     case 'No native file sandbox; escalation prompts are disabled':return tr('不设原生文件沙箱。','No native file sandbox.');
     default:return text;
   }
@@ -259,7 +258,7 @@ export function NativePermissionPicker({capabilities, value, workMode, onChange,
         if(event.key==='ArrowDown' || event.key==='ArrowUp'){event.preventDefault();show(event.key==='ArrowUp'?'last':'first');}
         else if(event.key==='Escape' && open){event.preventDefault();event.stopPropagation();close(true);}
       }}>
-      <span className="native-permission-label">{selected?.controls.codex_permissions?.mode==='default'?tr('跟随原生配置','Follow native configuration'):selected?.label ?? tr('选择权限','Select permissions')}{pending?tr(' · 下轮应用',' · Next turn'):''}</span><Icon name="chev" size={12}/>
+      <span className="native-permission-label">{selected?.controls.codex_permissions?.mode==='default'?tr('跟随原生配置','Follow native configuration'):selected?.label ?? tr('选择权限','Select permissions')}{pending?tr(' · 下轮应用',' · Next turn'):''}</span>
     </button>:<div className="native-permission-inline">{content}</div>}
     {compact && open && createPortal(<div ref={panel} className="native-permission-popover" style={position}
       onSubmit={event=>event.stopPropagation()} onClick={event=>event.stopPropagation()}>{content}</div>,document.body)}

@@ -61,6 +61,13 @@ const EDIT_TOOLS = new Set<string>(['changes_apply', 'changes_restore']);
 
 const EXECUTE_COMMAND_TOOLS = new Set<string>(['commands_exec', 'commands_cancel']);
 
+const BROWSER_READ_TOOLS = new Set<string>([
+  'browser_tabs',
+  'browser_snapshot',
+  'browser_screenshot',
+  'browser_release',
+]);
+
 const BROWSER_MUTATION_TOOLS = new Set<string>([
   'browser_open',
   'browser_navigate',
@@ -79,22 +86,21 @@ const SWARM_BASE_TOOLS = new Set<string>([
   'swarm_inspect_evidence',
 ]);
 
-const SWARM_WORKER_L1_TOOLS = new Set<string>([
+/** Roster, Overview and landing control. Workers split their own work with native subagents and ask
+ * the Coordinator on the board when they need another member. */
+export const SWARM_COORDINATOR_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   'swarm_models',
   'swarm_spawn',
   'swarm_switch_model',
   'swarm_cancel_turn',
   'swarm_kill',
-]);
-
-const SWARM_COORDINATOR_ONLY_TOOLS = new Set<string>([
   'swarm_overview_update',
   'swarm_land_plan',
   'swarm_land_execute',
 ]);
 
 const MEMORY_READ_TOOLS = new Set<string>(['memory_list', 'memory_read']);
-const MEMORY_MUTATION_TOOLS = new Set<string>(['memory_upsert', 'memory_revert']);
+const MEMORY_MUTATION_TOOLS = new Set<string>(['memory_upsert', 'memory_archive', 'memory_revert']);
 
 export function parseToolScope(value: unknown): ToolScope | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -192,13 +198,14 @@ export function filterAgentToolNames(
       return canRunCommands || canStartProfile || scope.modes.includes('execute');
     }
 
-    if (BROWSER_MUTATION_TOOLS.has(name)) return canExecute;
+    if (BROWSER_READ_TOOLS.has(name)) return swarmRole !== 'worker';
+    if (BROWSER_MUTATION_TOOLS.has(name)) return canExecute && swarmRole !== 'worker';
     if (name === 'visual_capture') return scope.has_visual_origins;
     if (name === 'artifacts_read') return scope.has_artifacts;
     if (name === 'artifacts_save') return canEdit && scope.has_artifacts;
 
     if (name === 'mcp_call') return canExecute && scope.has_mcp_extensions;
-    if (SKILL_MUTATION_TOOLS.has(name)) return canExecute;
+    if (SKILL_MUTATION_TOOLS.has(name)) return canExecute && swarmRole !== 'worker';
 
     if (name === 'host_conversation_read') return scope.is_call_sidecar;
     if (name === 'call_result_read') return scope.has_calls;
@@ -215,10 +222,6 @@ export function filterAgentToolNames(
 
     if (SWARM_COORDINATOR_ONLY_TOOLS.has(name)) {
       return isSwarmCoordinator;
-    }
-    if (SWARM_WORKER_L1_TOOLS.has(name)) {
-      if (isSwarmCoordinator) return true;
-      return swarmRole === 'worker' && swarmDepth === 1;
     }
     if (SWARM_BASE_TOOLS.has(name)) {
       return isSwarmCoordinator || swarmRole === 'worker';

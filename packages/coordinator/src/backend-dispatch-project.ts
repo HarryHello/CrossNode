@@ -25,6 +25,7 @@ import {
   invalidateGitReadCaches,
 } from '../../p0-host/src/git.ts';
 import { PRIMARY_CHECKOUT_ID } from './checkout-status-cache.ts';
+import type { CheckoutWriteLease } from './checkout-leases.ts';
 import {
   invalidateProjectIndex,
   listProjectDirectory,
@@ -42,7 +43,55 @@ import {
   recordRequestOutcome,
 } from '../../contracts/src/request-outcome.ts';
 
-const DEFAULT_PROJECT_COMMAND_SLOTS = 6;
+const DEFAULT_PROJECT_COMMAND_SLOTS = 64;
+
+function describeSessionBlocker(backend: Backend, sessionId: string): string {
+  let conversationId: string | null = null;
+  let conversationTitle: string | null = null;
+  try {
+    conversationId = backend.sessions.conversationForSession?.(sessionId) ?? null;
+    conversationTitle = conversationId
+      ? (backend.sessions.conversationTitle?.(conversationId) ?? null)
+      : null;
+  } catch {
+    /* Presentation metadata must never break error formatting. */
+  }
+  const title = conversationTitle?.trim();
+  return title ? `session "${sessionId}" ("${title}")` : `session "${sessionId}"`;
+}
+
+function formatMergeLeaseBlocker(
+  backend: Backend,
+  targetLabel: string,
+  lease: CheckoutWriteLease,
+): string {
+  let holder: string;
+  let needsReconcile = false;
+  if (lease.owner_kind === 'session') {
+    let status: string | null = null;
+    try {
+      const row = backend.db
+        .prepare('SELECT status FROM agent_sessions WHERE id=?')
+        .get(lease.owner_id);
+      status = row ? String(row.status) : null;
+    } catch {
+      /* ignore session lookup errors */
+    }
+    const label = describeSessionBlocker(backend, lease.owner_id);
+    needsReconcile = status === 'unknown' && !backend.sessions.live.has(lease.owner_id);
+    holder = status === 'unknown' ? `${label} (outcome unknown)` : label;
+  } else {
+    holder = `${lease.owner_kind} "${lease.owner_id}"`;
+  }
+  const drainDetail =
+    lease.state === 'draining' && lease.drain_reason ? ` (${lease.drain_reason})` : '';
+  const nextStep = needsReconcile
+    ? 'Inspect for uncommitted edits and reconcile the lease (workspaces.leases.reconcile) before retrying.'
+    : lease.state === 'draining'
+      ? 'Wait for the lease to finish draining, or reconcile it if stuck, then retry merging.'
+      : 'Wait for the holder to finish, stop it, or reconcile the lease, then retry merging.';
+  return `Not merged. ${targetLabel} has a ${lease.state} write lease held by ${holder}${drainDetail}. ${nextStep}`;
+}
 
 export async function dispatchProjectProcedure(
   backend: Backend,
@@ -302,6 +351,7 @@ export async function dispatchProjectProcedure(
       const removed = await backend.workspaces.remove(host, p.workspace_id, {
         force: p.force,
         delete_branch: p.delete_branch,
+        keep_unmerged: true,
       });
       if (wsCodeRoot) invalidateProjectIndex(wsCodeRoot);
       backend.checkoutStatusCache.markStale(p.project_id);
@@ -341,40 +391,106 @@ export async function dispatchProjectProcedure(
     }
     case 'workspaces.merge': {
       backend.sessions.releaseSettledCheckoutLeases();
-      for (const live of backend.sessions.live.values()) {
-        const grant = live.host?.config?.grants?.find((g) => g.id === live.grant_id);
-        const liveCheckout = grant?.checkout?.id ?? PRIMARY_CHECKOUT_ID;
-        if (
-          live.host?.config?.workspace?.id === p.project_id &&
-          (liveCheckout === p.workspace_id || liveCheckout === PRIMARY_CHECKOUT_ID)
-        ) {
-          const err = new CrossnodeError(
-            'BUSY',
-            'A session is currently running in the primary directory or this worktree. Wait for it to finish before merging.',
-          );
-          markRequestRejected(err);
-          throw err;
-        }
-      }
-      if (
-        backend.checkoutLeases.activeForCheckout(p.project_id, p.workspace_id) ||
-        backend.checkoutLeases.activeForCheckout(p.project_id, PRIMARY_CHECKOUT_ID)
-      ) {
-        const err = new CrossnodeError(
-          'BUSY',
-          'An active write lease is held on the primary directory or this worktree. Finish or reconcile it before merging.',
-        );
+      const rejectBusy = (message: string): never => {
+        const err = new CrossnodeError('BUSY', message);
         markRequestRejected(err);
         throw err;
+      };
+      const primaryRecord =
+        host.checkouts.getOptional(PRIMARY_CHECKOUT_ID) ?? (await host.checkouts.ensurePrimary());
+      const wtRecord = host.checkouts.getOptional(p.workspace_id);
+
+      // 1. A merge only reads the worktree's commits, so work going on there matters only when the
+      //    worktree is removed afterwards.
+      if (p.delete_after) {
+        for (const [sessionId, live] of backend.sessions.live.entries()) {
+          if (live.host?.config?.workspace?.id !== p.project_id) continue;
+          const grant = live.host?.config?.grants?.find((g) => g.id === live.grant_id);
+          const liveCheckout = grant?.checkout?.id ?? PRIMARY_CHECKOUT_ID;
+          if (liveCheckout === p.workspace_id) {
+            rejectBusy(
+              `Not merged. Worktree "${p.workspace_id}" is currently used by running ${describeSessionBlocker(backend, sessionId)}. Wait for it to finish or stop that session, or merge without removing the worktree.`,
+            );
+          }
+        }
+        const wtLease =
+          backend.checkoutLeases.activeForCheckout(p.project_id, p.workspace_id) ??
+          (wtRecord ? backend.checkoutLeases.byPhysicalKey(wtRecord.physical_key) : null);
+        if (wtLease) {
+          rejectBusy(formatMergeLeaseBlocker(backend, `Worktree "${p.workspace_id}"`, wtLease));
+        }
+        if (host.isCheckoutBusy(p.workspace_id)) {
+          rejectBusy(
+            `Not merged. Worktree "${p.workspace_id}" currently has an in-progress file write operation on the host. Wait for it to finish, then retry merging.`,
+          );
+        }
       }
-      const merged = await backend.workspaces.merge(host, p.workspace_id, {
-        mode: p.mode,
-        commit_message: p.commit_message,
-        delete_after: p.delete_after,
-        idempotency_key: p.idempotency_key,
-      });
-      backend.checkoutStatusCache.markStale(p.project_id);
-      return merged;
+
+      // 2. Guard primary directory: only block on writes Crossnode knows about. A running command
+      //    does not block; Git refuses to overwrite uncommitted edits.
+      const primaryLease =
+        backend.checkoutLeases.activeForCheckout(p.project_id, PRIMARY_CHECKOUT_ID) ??
+        backend.checkoutLeases.byPhysicalKey(primaryRecord.physical_key);
+      if (primaryLease) {
+        rejectBusy(formatMergeLeaseBlocker(backend, 'Primary directory', primaryLease));
+      }
+      if (host.isCheckoutBusy(PRIMARY_CHECKOUT_ID)) {
+        rejectBusy(
+          'Not merged. Primary directory currently has an in-progress file write operation on the host. Wait for it to finish, then retry merging.',
+        );
+      }
+
+      // 3. Hold a short-lived git_op lease for the duration of the merge so concurrent merges serialize cleanly.
+      const leaseOwnerId = `workspaces.merge:${p.workspace_id}:${p.idempotency_key}`;
+      const leaseTargets = [
+        {
+          physical_checkout_key: primaryRecord.physical_key,
+          project_id: p.project_id,
+          checkout_id: primaryRecord.checkout_id,
+          checkout_generation: primaryRecord.generation,
+          owner_kind: 'git_op' as const,
+          owner_id: leaseOwnerId,
+        },
+        ...(p.delete_after && wtRecord
+          ? [
+              {
+                physical_checkout_key: wtRecord.physical_key,
+                project_id: p.project_id,
+                checkout_id: wtRecord.checkout_id,
+                checkout_generation: wtRecord.generation,
+                owner_kind: 'git_op' as const,
+                owner_id: leaseOwnerId,
+              },
+            ]
+          : []),
+      ];
+      const acquired = backend.checkoutLeases.tryAcquireMultiple(leaseTargets);
+      if (!acquired.ok) {
+        const targetLabel =
+          acquired.holder.checkout_id === PRIMARY_CHECKOUT_ID
+            ? 'Primary directory'
+            : `Worktree "${acquired.holder.checkout_id}"`;
+        throw rejectBusy(formatMergeLeaseBlocker(backend, targetLabel, acquired.holder));
+      }
+      try {
+        const merged = await backend.workspaces.merge(host, p.workspace_id, {
+          mode: p.mode,
+          commit_message: p.commit_message,
+          delete_after: p.delete_after,
+          idempotency_key: p.idempotency_key,
+        });
+        backend.checkoutStatusCache.markStale(p.project_id);
+        return merged;
+      } finally {
+        for (const held of acquired.leases) {
+          backend.checkoutLeases.completeRelease(held.physical_checkout_key, leaseOwnerId, {
+            grant_revoked: true,
+            host_quiescent: true,
+            worker_stopped_or_reconciled: true,
+          });
+        }
+        backend.sessions.scheduler?.wake();
+      }
     }
     case 'workspaces.policy.get':
       return backend.workspaces.policyGet(p.project_id);
@@ -529,6 +645,7 @@ export async function dispatchProjectProcedure(
         artifact_ids: p.artifact_ids,
         approval_tools: p.approval_tools,
         ...(p.workspace_jailed !== undefined ? { workspace_jailed: p.workspace_jailed } : {}),
+        ...(p.allow_external_read !== undefined ? { allow_external_read: p.allow_external_read } : {}),
         ...(p.swarm !== undefined ? { swarm: p.swarm } : {}),
         expires_at: new Date(Date.now() + p.ttl_seconds * 1000).toISOString(),
       };
@@ -636,6 +753,12 @@ export async function dispatchProjectProcedure(
     }
     case 'subagents.list':
       return backend.subagents.list(p);
+    case 'subagents.swarm.get':
+      return backend.subagents.swarmOverview(p);
+    case 'subagents.turn.get':
+      return backend.subagents.turn(p);
+    case 'subagents.family.get':
+      return backend.subagents.family(p);
     case 'subagents.get':
       return backend.subagents.get(p);
     case 'subagents.stop': {

@@ -3,6 +3,8 @@ import type { ClawdMood, SpeedMascot } from './lib-clawd.ts';
 import { catFrames, catPaths, type CatFrame, type CatIdlePose } from './lib-cat-sprite.ts';
 import { DRAGON_BOX, DRAGON_GRID, DRAGON_K, dragonPicture, paintDragon } from './lib-dragon-sprite.ts';
 import { isPowerBackground, isPowerPaused, subscribePowerState } from './lib-power.ts';
+import { ZCODE_PARTS } from './ui-provider-mark.tsx';
+import './styles-zcode-mascot.css';
 
 // Clawd, cell for cell from Claude Code's welcome art:  ▐▛███▜▌ / ▝▜█████▛▘ / ▘▘ ▝▝
 // Quadrant blocks are half a cell wide and half a cell tall, so one pixel is 1 wide and 2 tall.
@@ -365,17 +367,89 @@ export function GrokSprite({ x, y, size, mood }: { x: number; y: number; size: n
   );
 }
 
+// The Pi mark on its 4x4 grid, as a creature: two eyes in the coral bar, the hole as its mouth, and the blue
+// column and gold block as its two legs. A grid cell is two units wide.
+const PI_CELLS: ReadonlyArray<readonly [tone: string, cells: ReadonlyArray<readonly [x: number, y: number, w: number, h: number]>]> = [
+  ['coral', [[0, 0, 3, 1], [2, 1, 1, 1]]],
+  ['blue', [[0, 1, 1, 3], [1, 2, 1, 1]]],
+  ['gold', [[3, 2, 1, 2]]],
+];
+
+/** Pi speed companion: the block mark on two feet, `x` its middle and `y` the ground. */
+export function PiSprite({ x, y, size, mood }: { x: number; y: number; size: number; mood: ClawdMood }) {
+  const cell = 2 * size, left = x - 2 * cell, top = y - 4 * cell - size;
+  return (
+    <g className="dashboard-pi" data-mood={mood}>
+      {mood === 'dash' && <Streaks x={left} unit={size} ys={[top + size, top + 4 * size, top + 7 * size]} />}
+      {mood === 'sleep' && [0, 1].map(index => (
+        <g key={index} className="dashboard-clawd-z" style={{ animationDelay: `${-index * 1.2}s` }}>
+          {Z.map(([col, row]) => (
+            <rect key={`${col}:${row}`} x={left + 4 * cell + col * size * 0.75} y={top - size + row * size * 0.75}
+              width={size * 0.75} height={size * 0.75} />
+          ))}
+        </g>
+      ))}
+      <g className="dashboard-pi-bob">
+        {PI_CELLS.map(([tone, cells]) => (
+          <g key={tone} className={`dashboard-pi-${tone}`}>
+            {cells.map(([cx, cy, w, h]) => (
+              <rect key={`${cx}:${cy}`} x={left + cx * cell} y={top + cy * cell} width={w * cell} height={h * cell} />
+            ))}
+          </g>
+        ))}
+        <g className="dashboard-pi-eyes">
+          {[1, 4].map(col => <rect key={col} x={left + col * size} y={top + size * 0.5} width={size} height={size} />)}
+        </g>
+      </g>
+      <rect className="dashboard-pi-blue dashboard-pi-foot" data-step="a" x={left} y={y - size} width={cell} height={size} />
+      <rect className="dashboard-pi-gold dashboard-pi-foot" data-step="b" x={left + 3 * cell} y={y - size} width={cell} height={size} />
+    </g>
+  );
+}
+
+/** ZCode speed companion: the official Z on two feet, `x` its middle and `y` the ground. The slash and the bottom
+ *  bar step in turn; dashing it leans into the run. */
+export function ZcodeSprite({ x, y, size, mood }: { x: number; y: number; size: number; mood: ClawdMood }) {
+  // The mark is 22 wide and 18.7 high on its 24 grid; here it stands ten pixels high.
+  const k = (10 * size) / 18.7, left = x - 11 * k, top = y - 10 * size;
+  const place = `translate(${left - k} ${y - 21.35 * k}) scale(${k})`;
+  return (
+    <g className="dashboard-zcode" data-mood={mood} style={{ '--zu': `${size}px` } as CSSProperties}>
+      {mood === 'dash' && <Streaks x={left} unit={size} ys={[top + 3.5 * size, top + 6 * size, top + 8.5 * size]} />}
+      {mood === 'sleep' && [0, 1].map(index => (
+        <g key={index} className="dashboard-clawd-z" style={{ animationDelay: `${-index * 1.2}s` }}>
+          {Z.map(([col, row]) => (
+            <rect key={`${col}:${row}`} x={left + 22 * k + col * size * 0.75} y={top - 2 * size + row * size * 0.75}
+              width={size * 0.75} height={size * 0.75} />
+          ))}
+        </g>
+      ))}
+      <g className="dashboard-zcode-lean" style={{ transformOrigin: `${x}px ${y}px` }}>
+        <g className="dashboard-zcode-a">
+          <path d={ZCODE_PARTS.top + ZCODE_PARTS.slash} transform={place} />
+          <g className="dashboard-zcode-eyes">
+            {[1.1, 3.1].map(col => <rect key={col} x={x + col * size - 0.5 * size} y={top + 2 * size} width={size} height={1.5 * size} />)}
+          </g>
+        </g>
+        <g className="dashboard-zcode-b"><path d={ZCODE_PARTS.bottom} transform={place} /></g>
+      </g>
+    </g>
+  );
+}
+
 function MascotSprite(props: { mascot: SpeedMascot; x: number; y: number; size: number; mood: ClawdMood; stride: number }) {
   const { mascot, stride, ...sprite } = props;
   if (mascot === 'cat') return <CatSprite x={sprite.x} y={sprite.y} mood={sprite.mood} />;
   if (mascot === 'dragon') return <DragonSprite x={sprite.x} y={sprite.y} mood={sprite.mood} stride={stride} />;
   if (mascot === 'minimax') return <MinimaxSprite {...sprite} />;
   if (mascot === 'grok') return <GrokSprite {...sprite} />;
+  if (mascot === 'pi') return <PiSprite {...sprite} />;
+  if (mascot === 'zcode') return <ZcodeSprite {...sprite} />;
   return mascot === 'whale' ? <WhaleSprite {...sprite} /> : <ClawdSprite {...sprite} />;
 }
 
 /** Pixel edge on the speed trail: the whale is shorter than Clawd, so its pixels are larger; the cat and dragon are drawn at their own scale. */
-const TRAIL_PIXEL: Record<SpeedMascot, number> = { clawd: 2, whale: 3, cat: 1, dragon: 1, minimax: 2, grok: 2 };
+const TRAIL_PIXEL: Record<SpeedMascot, number> = { clawd: 2, whale: 3, cat: 1, dragon: 1, minimax: 2, grok: 2, pi: 2, zcode: 2 };
 
 const strideStyle = (stride: number) => ({ '--clawd-stride': `${stride.toFixed(2)}s` }) as CSSProperties;
 
@@ -406,6 +480,7 @@ export function SpeedTrail({ samples, mascot, mood, stride }: {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const prism = `${uid}-prism`;
   const minimaxGrad = `${uid}-minimax`;
+  const piBlocks = `${uid}-pi`;
   const snap = (value: number) => Math.round(value / 2) * 2;
   const floor = H - 2, pixel = TRAIL_PIXEL[mascot];
   let line = '', start = 0, peakY: number | null = null, endX = END, endY = floor;
@@ -445,6 +520,15 @@ export function SpeedTrail({ samples, mascot, mood, stride }: {
           </linearGradient>
         </defs>
       )}
+      {mascot === 'pi' && (
+        <defs>
+          {/* Hard stops: the trail is laid in the mark's three colours, like its blocks. */}
+          <linearGradient id={piBlocks} x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0.4" stopColor="#f09082" /><stop offset="0.4" stopColor="#4d9abf" />
+            <stop offset="0.8" stopColor="#4d9abf" /><stop offset="0.8" stopColor="#f1be58" />
+          </linearGradient>
+        </defs>
+      )}
       <line className="dashboard-speed-base" x1="0" x2={W} y1={H - 0.5} y2={H - 0.5} />
       {peakY !== null && <line className="dashboard-speed-peak" x1="0" x2={W} y1={peakY} y2={peakY} />}
       {line && <path className="dashboard-speed-area" d={`${line}V${H}H${start}Z`} />}
@@ -457,11 +541,14 @@ export function SpeedTrail({ samples, mascot, mood, stride }: {
               ? { stroke: `url(#${prism})` }
               : mascot === 'minimax'
                 ? { stroke: `url(#${minimaxGrad})` }
-                : undefined
+                : mascot === 'pi'
+                  ? { stroke: `url(#${piBlocks})` }
+                  : undefined
           }
         />
       )}
-      <MascotSprite mascot={mascot} x={endX} y={endY - 1} size={pixel} mood={mood} stride={stride} />
+      {/* The Z's flat foot would melt into a line of its own colour, so it stands a little clear of it. */}
+      <MascotSprite mascot={mascot} x={endX} y={endY - (mascot === 'zcode' ? 3 : 1)} size={pixel} mood={mood} stride={stride} />
     </svg>
   );
 }

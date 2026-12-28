@@ -22,7 +22,19 @@ export type AgentUpdateCapability =
   | 'source_checkout'
   | 'unsupported';
 
-export type AgentUpdateCheckMode = 'grok_cli_json' | 'npm_registry' | 'update_only' | 'none';
+export type AgentUpdateCheckMode =
+  | 'grok_cli_json'
+  | 'npm_registry'
+  | 'claude_native_release'
+  | 'antigravity_release'
+  | 'git_source'
+  | 'update_only'
+  | 'none';
+
+export type AgentUpdateChannel = 'stable' | 'latest' | 'next' | 'alpha' | 'beta';
+
+/** Backward-compatible alias for AgentUpdateChannel. */
+export type ClaudeReleaseChannel = AgentUpdateChannel;
 
 export type AgentInstallationHealth = 'ok' | 'broken' | 'unknown';
 
@@ -53,6 +65,7 @@ export interface AgentUpdateBlocker {
     | 'RUNTIME_BUSY'
     | 'EXTERNAL_PROCESS'
     | 'GROK_LEADER_ACTIVE'
+    | 'SOURCE_DIRTY'
     | 'NODE_OFFLINE'
     | 'UNSUPPORTED_TARGET';
   message: string;
@@ -85,6 +98,13 @@ export interface AgentUpdateInstallation {
   install_dir: string | null;
   registry: string | null;
   dist_tag: string | null;
+  channel_versions?: Record<string, string> | null;
+  supported_channels?: AgentUpdateChannel[];
+  supports_version_pin?: boolean;
+  source_branch?: string | null;
+  source_commit?: string | null;
+  source_remote_commit?: string | null;
+  source_dirty?: boolean | null;
   profiles: AgentUpdateProfileRef[];
   current_version: string | null;
   latest_version: string | null;
@@ -134,6 +154,8 @@ export interface AgentUpdateJob {
   state: 'running' | 'completed' | 'failed' | 'uncertain' | 'cancelled';
   reinstall: boolean;
   skip_busy: boolean;
+  target_channel?: AgentUpdateChannel | null;
+  target_version?: string | null;
   created_at: string;
   updated_at: string;
   finished_at: string | null;
@@ -157,6 +179,7 @@ export interface UpdateCommandPlan {
   args: string[];
   cwd?: string;
   stripEnvKeys?: string[];
+  extraEnv?: Record<string, string>;
   displayCommand: string;
   targetVersion: string | null;
   /** True when the updater replaces the binary in-place (vs side-by-side release dir). */
@@ -168,6 +191,7 @@ export interface RemoteInspectTarget {
   provider: AgentProvider;
   executable: string | null;
   executable_args: string[];
+  config_dir?: string | null;
 }
 
 export interface RemoteCheckItemResult {
@@ -179,6 +203,11 @@ export interface RemoteCheckItemResult {
   latest_version: string | null;
   update_available: boolean | null;
   dist_tag: string | null;
+  channel_versions?: Record<string, string> | null;
+  source_branch?: string | null;
+  source_commit?: string | null;
+  source_remote_commit?: string | null;
+  source_dirty?: boolean | null;
   probe_reason: string | null;
   check_error: string | null;
 }
@@ -196,6 +225,7 @@ export interface RemoteUpdateTargetRequest {
   provider: AgentProvider;
   executable: string | null;
   executable_args: string[];
+  config_dir?: string | null;
   expected_owner: AgentUpdateOwner;
   expected_package_name: string | null;
   expected_install_dir: string | null;
@@ -203,6 +233,7 @@ export interface RemoteUpdateTargetRequest {
   expected_dist_tag: string | null;
   expected_update_executable: string | null;
   exact_version: string | null;
+  target_channel?: AgentUpdateChannel | null;
   reinstall: boolean;
 }
 
@@ -216,6 +247,11 @@ export interface RemoteUpdateTargetResult {
   message: string;
   resolved_path?: string | null;
   classification?: InstallationClassification;
+  channel_versions?: Record<string, string> | null;
+  source_branch?: string | null;
+  source_commit?: string | null;
+  source_remote_commit?: string | null;
+  source_dirty?: boolean | null;
 }
 
 export interface RemoteAgentUpdater {

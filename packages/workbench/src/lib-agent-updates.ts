@@ -1,8 +1,12 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import type { AgentUpdateInstallation, AgentUpdateJob } from '../../coordinator/src/agent-updates-types.ts';
+import type { AgentUpdateChannel, AgentUpdateInstallation, AgentUpdateJob } from '../../coordinator/src/agent-updates-types.ts';
 import { mutate, read, toApiError, type ApiError, type Data } from './lib-api.ts';
 import { t } from './lib-i18n.ts';
 import { toast } from './lib-store.ts';
+
+export type { AgentUpdateChannel };
+export type ExtendedAgentUpdateCheckMode = AgentUpdateInstallation['check_mode'];
+export type ExtendedAgentUpdateInstallation = AgentUpdateInstallation;
 
 export type AgentUpdatesInventoryData = Data<'agent_updates.inventory'>;
 export type AgentUpdateInstallationItem = AgentUpdateInstallation;
@@ -112,18 +116,29 @@ export async function startAgentUpdate(options: {
   installation_keys: string[];
   skip_busy?: boolean;
   reinstall?: boolean;
+  target_channel?: AgentUpdateChannel;
+  target_version?: string;
 }): Promise<AgentUpdateJob | null> {
   if (!options.installation_keys.length) return null;
   setBusy('startingKeys', options.installation_keys, true);
   try {
+    const label = options.reinstall
+      ? t('重新安装 Agent', 'Reinstall Agent')
+      : options.target_version
+        ? t('安装指定版本 Agent', 'Install Agent version')
+        : options.target_channel
+          ? t('切换 Agent 更新通道', 'Switch Agent update channel')
+          : t('更新 Agent', 'Update Agent');
     const job = await mutate(
       'agent_updates.start',
       {
         installation_keys: options.installation_keys,
         skip_busy: options.skip_busy ?? true,
         reinstall: options.reinstall ?? false,
+        ...(options.target_channel ? { target_channel: options.target_channel } : {}),
+        ...(options.target_version ? { target_version: options.target_version } : {}),
       },
-      options.reinstall ? t('重新安装 Agent', 'Reinstall Agent') : t('更新 Agent', 'Update Agent'),
+      label,
     );
     setState({ activeJob: job });
     await refreshAfterChange();

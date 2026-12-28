@@ -3,8 +3,8 @@ import { GROK_MARK } from './ui-provider-mark.tsx';
 
 /**
  * Pixel-art faces for called agents: Clawd (Claude), the Codex cloud, the Antigravity arch,
- * the DeepSeek whale, the MiniMax waveform M and the Grok black hole. Each sprite is a square colour grid rasterised
- * once into a hard-edged 320px PNG, so it stays crisp when shown large and downsamples cleanly at 20px.
+ * the DeepSeek whale, the MiniMax waveform M, the Grok black hole and the Pi block mark. Each sprite is a square
+ * colour grid rasterised once into a hard-edged 320px PNG, so it stays crisp when shown large and downsamples cleanly at 20px.
  */
 
 type Grid = (string | null)[][];
@@ -62,7 +62,7 @@ function paint(n: number, draw: (s: {
  */
 function pathMask(d: string, n: number, span: number, threshold: number, fillRule: CanvasFillRule = 'nonzero'): Mask {
   const path = new Path2D(d);
-  const context = document.createElement('canvas').getContext('2d');
+  const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
   const off = (n - span) / 2, scale = span / 24, ss = 4;
   return (x, y) => {
     if (!context) return false;
@@ -168,6 +168,18 @@ const SPRITES: Record<string, () => Grid> = {
       const mark = pathMask(GROK_MARK, 32, 25, 0.45, 'evenodd');
       s.shape((x, y) => Math.hypot(x - 16, y - 16) <= 15.7, (x, y) => (mark(x, y) ? '#ffffff' : '#0a0a0a'));
     }),
+  // Pi: the official block mark with two eyes in its coral bar; the mark's own hole is the mouth.
+  pi: () =>
+    paint(20, (s) => {
+      s.block('#f09082', 2, 2, 12, 4);
+      s.block('#f09082', 10, 6, 4, 4);
+      s.block('#4d9abf', 2, 6, 4, 12);
+      s.block('#4d9abf', 6, 10, 4, 4);
+      s.block('#f1be58', 14, 10, 4, 8);
+      s.block('#1f2430', 4, 3, 2, 2);
+      s.block('#1f2430', 10, 3, 2, 2);
+      s.px('#fff4ee', [[4, 3], [10, 3]]);
+    }),
 };
 
 const urls = new Map<string, string>();
@@ -183,7 +195,8 @@ export function pixelMascotUrl(provider: string): string | null {
   const k = Math.ceil(320 / n);
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = n * k;
-  const context = canvas.getContext('2d');
+  // Drawn once and read straight back, so keep it off the GPU.
+  const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) return null;
   grid.forEach((row, y) =>
     row.forEach((colour, x) => {
@@ -195,6 +208,23 @@ export function pixelMascotUrl(provider: string): string | null {
   const url = canvas.toDataURL('image/png');
   urls.set(provider, url);
   return url;
+}
+
+/** Draws the faces ahead of their first use, one per idle moment. Returns a cancel function. */
+export function warmPixelMascots(providers: readonly string[]): () => void {
+  const waiting = providers.filter((provider) => SPRITES[provider] && !urls.has(provider));
+  const idle = typeof requestIdleCallback === 'function';
+  let handle = 0;
+  const next = () => {
+    if (!waiting.length) return;
+    const draw = () => {
+      pixelMascotUrl(waiting.shift()!);
+      next();
+    };
+    handle = idle ? requestIdleCallback(draw, { timeout: 3000 }) : window.setTimeout(draw, 200);
+  };
+  next();
+  return () => (idle ? cancelIdleCallback(handle) : clearTimeout(handle));
 }
 
 /** A called agent's face: its pixel mascot when the provider has one, otherwise the usual avatar. */

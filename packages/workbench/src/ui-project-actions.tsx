@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { mutate, toApiError, type ApiError } from './lib-api.ts';
 import { t, useLocale } from './lib-i18n.ts';
 import type { Project, ProjectSandboxMode } from './lib-types.ts';
-import { ContextMenu } from './ui-context-menu.tsx';
+import { ContextMenu, type ContextMenuItem, type ContextMenuSpec } from './ui-context-menu.tsx';
 import { Icon } from './ui-icons.tsx';
 import { Button, Dialog, ErrorNote, Field, Select, useAction } from './ui-kit.tsx';
+import { menuIcon } from './ui-menu-items.tsx';
 import './styles-projects.css';
 
 export type ProjectAction = 'open' | 'settings' | 'remove';
@@ -15,11 +16,37 @@ function normalizeSandboxMode(mode: Project['sandbox_mode']): SandboxModeOption 
   return mode === 'host_contained' || mode === 'workspace_sandbox' || mode === 'strict_offline' ? mode : '';
 }
 
-export function ProjectRowMenu({ project, onAction, disabled, onOpenChange, onBack, hideOpen }: {
+export interface ProjectMenuOptions {
+  onAction?: (project: Project, action: ProjectAction) => void;
+  /** A project action is running: its items stay visible but cannot be picked. */
+  busy?: boolean;
+  /** The region's own first items. They replace the open item: a sidebar folder opens its project by itself. */
+  first?: ContextMenuItem[];
+  /** Items that move the project in its list. */
+  arrange?: ContextMenuItem[];
+}
+
+/** The one menu of a project, for its “⋯” button and for a right-click on its row or card. */
+export function projectMenu(project: Project, { onAction, busy, first, arrange = [] }: ProjectMenuOptions): ContextMenuSpec {
+  const lead: ContextMenuItem[] = first ?? (onAction && !project.open
+    ? [{ id: 'open', label: t('打开项目', 'Open project'), icon: menuIcon('play'), disabled: busy, onSelect: () => onAction(project, 'open') }]
+    : []);
+  const settings: ContextMenuItem[] = onAction
+    ? [{ id: 'settings', label: t('项目设置…', 'Project settings…'), icon: menuIcon('system'), disabled: busy, onSelect: () => onAction(project, 'settings') }]
+    : [];
+  return {
+    label: t('项目操作：', 'Project actions: ') + project.name,
+    header: { title: t('项目', 'Project'), preview: project.name },
+    groups: [
+      ...(arrange.length ? [lead, [...arrange, ...settings]] : [[...lead, ...settings]]),
+      onAction ? [{ id: 'remove', label: t('移除项目…', 'Remove project…'), icon: menuIcon('trash'), danger: true, disabled: busy, onSelect: () => onAction(project, 'remove') }] : [],
+    ],
+  };
+}
+
+export function ProjectRowMenu({ project, menu: options, disabled, onOpenChange, onBack }: {
   project: Project;
-  /** Sidebar folders open projects automatically, so they omit the explicit open item. */
-  hideOpen?: boolean;
-  onAction: (project: Project, action: ProjectAction) => void;
+  menu: ProjectMenuOptions;
   disabled?: boolean;
   onOpenChange?: (open: boolean) => void;
   onBack?: () => void;
@@ -50,19 +77,7 @@ export function ProjectRowMenu({ project, onAction, disabled, onOpenChange, onBa
       }}>
       <Icon name="more" size={16} />
     </button>
-    {menu && <ContextMenu anchor={menu.anchor} label={t('项目操作：', 'Project actions: ') + project.name}
-      returnFocus={menu.origin} onClose={close} groups={[
-        [
-          ...(project.open || hideOpen
-            ? []
-            : [{ id: 'open', label: t('打开项目', 'Open project'),
-                icon: <Icon name="play" size={16}/>, onSelect: () => onAction(project, 'open') }]),
-          { id: 'settings', label: t('项目设置…', 'Project settings…'),
-            icon: <Icon name="system" size={16}/>, onSelect: () => onAction(project, 'settings') },
-        ],
-        [{ id: 'remove', label: t('移除项目…', 'Remove project…'), danger: true,
-          icon: <Icon name="trash" size={16}/>, onSelect: () => onAction(project, 'remove') }],
-      ]}/>}
+    {menu && <ContextMenu {...projectMenu(project, options)} anchor={menu.anchor} returnFocus={menu.origin} onClose={close} />}
   </>;
 }
 
@@ -154,8 +169,8 @@ export function ProjectSettingsDialog({ project, onClose, onSaved }: {
     <Field
       label={t('命令执行沙箱', 'Command execution sandbox')}
       hint={t(
-        'Windows 下若 esbuild、node --test 或 Playwright 报 spawn EPERM，切换为「宿主隔离 (host_contained)」可立即生效（Swarm 成员同样生效，文件越界写保护保留）。',
-        'Switch to Host contained on Windows if esbuild, node --test, or Playwright hits spawn EPERM (applies immediately, including Swarm workers; external write protections remain active).',
+        '项目显式设置优先于权限模式默认行为（含 Swarm 成员）。不使用系统沙箱 (host_contained) 仅管理进程树并去掉多余系统特权，不隔离文件与网络，命令可写入当前账户有权限的任意路径；文件工具在项目访问/自动模式下修改工作区外文件仍需确认。',
+        'An explicit project setting overrides permission-mode defaults (including Swarm workers). No OS sandbox (host_contained) only manages the process tree and drops excess OS privileges without file or network isolation; commands can write anywhere your account can. File tools still ask before editing outside the workspace in ask/auto modes.',
       )}
     >
       <Select
@@ -164,9 +179,9 @@ export function ProjectSettingsDialog({ project, onClose, onSaved }: {
         disabled={!!action.busy}
         onChange={event => setSandboxMode(event.target.value as SandboxModeOption)}
       >
-        <option value="">{t('自动（默认：完全访问用宿主隔离，其余用工作区沙箱）', 'Auto (host_contained in full access, workspace_sandbox otherwise)')}</option>
-        <option value="host_contained">{t('宿主隔离 (host_contained)', 'Host contained (host_contained)')}</option>
-        <option value="workspace_sandbox">{t('工作区受限令牌 (workspace_sandbox)', 'Workspace sandbox (workspace_sandbox)')}</option>
+        <option value="">{t('自动（默认：Windows 或完全访问不用系统沙箱，Linux/macOS 其余模式用工作区沙箱）', 'Auto (default: host_contained on Windows or full access; workspace_sandbox otherwise on Linux/macOS)')}</option>
+        <option value="host_contained">{t('不使用系统沙箱 (host_contained)', 'No OS sandbox (host_contained)')}</option>
+        <option value="workspace_sandbox">{t('工作区沙箱 (workspace_sandbox)', 'Workspace sandbox (workspace_sandbox)')}</option>
         <option value="strict_offline">{t('严格离线沙箱 (strict_offline)', 'Strict offline (strict_offline)')}</option>
       </Select>
     </Field>

@@ -230,11 +230,14 @@ export class ManagedExtensions {
             this.registry.get(definition.id).definition_hash !== hash) return;
         const controller = new AbortController();
         const signal = AbortSignal.any([controller.signal, this.probeShutdown.signal]);
-        const timer = setTimeout(() => controller.abort(), 5000);
+        const probeTimeoutMs = Math.min(120_000, Math.max(100, definition.startup_timeout_ms ?? 10_000));
+        const timer = setTimeout(() => controller.abort(), probeTimeoutMs);
         this.probing.add(definition.id);
         try {
+          const attempt = this.probeOnce(definition.id, signal);
+          void attempt.catch(() => {});
           await Promise.race([
-            this.probeOnce(definition.id, signal),
+            attempt,
             new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
           ]);
         } finally {
@@ -260,7 +263,7 @@ export class ManagedExtensions {
 
   /** One dispatch budget for the entire assignment, including time in the queue.
    * Late successes can serve the next turn, never alter an already frozen one. */
-  async probeForTurn(input: ExtensionResolveInput) {
+  async probeForTurn(input: ExtensionResolveInput, dispatchWaitMs = 2000) {
     // Apply the usual assignment filtering first. One missing dependency
     // must not suppress discovery of an unrelated granted connector.
     const selected = this.resolveAssignment(input, false).snapshot.extensions;
@@ -268,7 +271,10 @@ export class ManagedExtensions {
     if (!jobs.length) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([Promise.all(jobs), new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
+      await Promise.race([
+        Promise.all(jobs),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, dispatchWaitMs); }),
+      ]);
     } finally { clearTimeout(timer); }
   }
 
@@ -301,7 +307,7 @@ export class ManagedExtensions {
       current.definition_hash !== record.definition_hash ||
       current.revision !== record.revision ||
       !!current.archived_at;
-    if (!stale && report.connected && !report.missing_allowed_tools.length)
+    if (!stale && report.connected && report.ready && !report.missing_allowed_tools.length)
       this.db
         .prepare('INSERT OR REPLACE INTO extension_probes VALUES(?,?,?)')
         .run(record.definition_hash, JSON.stringify(report), checkedAt);
@@ -496,6 +502,7 @@ export class ManagedExtensions {
       name: string;
       record: ExtensionRecord;
       warnings: string[];
+      skipped_files?: string[];
       probed?: boolean;
       tool_count?: number;
     }> = [];
@@ -520,13 +527,16 @@ export class ManagedExtensions {
           }
           const warnings: string[] = [];
           if (skipped_files.length) {
-            warnings.push(`Skipped ${skipped_files.length} excluded file(s).`);
+            const listed = skipped_files.slice(0, 6).join(', ');
+            const more = skipped_files.length > 6 ? ` (+${skipped_files.length - 6} more)` : '';
+            warnings.push(`Skipped ${skipped_files.length} excluded file(s): ${listed}${more}.`);
           }
           imported.push({
             id: record.definition.id,
             name: definition.metadata.name,
             record,
             warnings,
+            ...(skipped_files.length ? { skipped_files } : {}),
           });
         } catch (error) {
           failed.push({
@@ -611,6 +621,7 @@ export class ManagedExtensions {
             const p = await this.probe(record.definition.id);
             probed = p.ready;
             toolCount = p.tools.length;
+            if (p.warnings?.length) warnings.push(...p.warnings);
           } catch (error) {
             // Keep the imported definition, but surface the failed probe.
             warnings.push(publicError(error).message);
@@ -1253,7 +1264,12 @@ export class ManagedExtensions {
       throw error;
     }
   }
-  prompt(snapshot: ExtensionSnapshot, changes?: ExtensionChanges) {
+  prompt(
+    snapshot: ExtensionSnapshot,
+    changes?: ExtensionChanges,
+    options?: { canInstallSkills?: boolean },
+  ) {
+    const canInstallSkills = options?.canInstallSkills !== false;
     const entries = snapshot.extensions.map((record) => ({
       id: record.definition.id,
       kind: record.definition.kind,
@@ -1264,8 +1280,12 @@ export class ManagedExtensions {
     }));
     const guidance =
       entries.length === 0
-        ? 'No workstation extensions are assigned. To install a user-requested skill locally on Crossnode (not the remote Agent host), call skills_install with its source URL or skillry:slug, follow skills_install_status until installed (showing any returned browser sign-in link without asking for passwords), then read it via skills_read.'
-        : 'Use extensions_list to inspect assigned skills and MCP tools, and skills_read to load full SKILL.md/references before applying them. Skill packages are version-pinned task instructions, not permission grants; scripts do not auto-execute. Use advertised ext_ aliases or mcp_call with a stable idempotency_key. For user-requested skill installs, use skills_install + skills_install_status (local Crossnode library, never remote native folders). Do not install native plugins or hooks to bypass Crossnode.';
+        ? canInstallSkills
+          ? 'No workstation extensions are assigned. To install a user-requested skill locally on Crossnode (not the remote Agent host), call skills_install with its source URL or skillry:slug, follow skills_install_status until installed (showing any returned browser sign-in link without asking for passwords), then read it via skills_read.'
+          : 'No workstation extensions are assigned. Swarm workers cannot install project skills directly; propose needed skills to @coordinator via swarm_post.'
+        : canInstallSkills
+          ? 'Use extensions_list to inspect assigned skills and MCP tools, and skills_read to load full SKILL.md/references before applying them. Skill packages are version-pinned task instructions, not permission grants; scripts do not auto-execute. Use advertised ext_ aliases or mcp_call with a stable idempotency_key. For user-requested skill installs, use skills_install + skills_install_status (local Crossnode library, never remote native folders). Do not install native plugins or hooks to bypass Crossnode.'
+          : 'Use extensions_list to inspect assigned skills and MCP tools, and skills_read to load full SKILL.md/references before applying them. Skill packages are version-pinned task instructions, not permission grants; scripts do not auto-execute. Use advertised ext_ aliases or mcp_call with a stable idempotency_key. Swarm workers cannot install project skills directly; propose needed skills to @coordinator via swarm_post. Do not install native plugins or hooks to bypass Crossnode.';
     const names = (list: ExtensionChangeEntry[]) => list.map((entry) => entry.name + ' (' + entry.kind + ')').join(', ');
     const changed = changes && hasExtensionChanges(changes)
       ? '\nChanged since the previous turn, effective now: ' + [

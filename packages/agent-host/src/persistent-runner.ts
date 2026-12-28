@@ -44,6 +44,7 @@ import { samePlatformPath } from './windows-control-platform.ts';
 import { dashboardUpdateSchema } from '../../contracts/src/dashboard.ts';
 import { fitDashboardUpdateToFrameBudget } from './context-breakdown-parsers.ts';
 import { runtimeFailure, runtimeFailurePhase } from './runtime-failure.ts';
+import { resolveEffectiveSubagentPolicy } from './swarm-controls.ts';
 import type { RuntimeFailurePhase } from './runtime-failure.ts';
 import { nativeForkSchema } from './native-fork.ts';
 import { seededSubagentSchema } from '../../contracts/src/native-subagents.ts';
@@ -223,6 +224,10 @@ interface Runtime {
     emit: (event: Record<string, any>) => void;
     onSubmissionStarted?: () => void;
   }): Promise<TurnResult>;
+  forkSession?(
+    options: { sourceNativeSessionId: string; cwd: string },
+    signal?: AbortSignal,
+  ): Promise<{ native_session_id: string }>;
   close(): Promise<void>;
 }
 
@@ -239,7 +244,9 @@ type PreparedPrewarmValue =
       liveScope: string;
       close(): Promise<void>;
     }
-  | { kind:'claude_history'; gate:RuntimeBridgeGate; close():Promise<void> }
+  | { kind:'history'; gate:RuntimeBridgeGate; pending():boolean;
+      /** Join the one resumed CLI. An aborted turn stops it before returning. */
+      claim(signal:AbortSignal):Promise<ResumedHistory|undefined>; close():Promise<void> }
   | {
       kind: 'session_starter';
       provider: 'codex' | 'antigravity' | 'grok' | 'minimax' | 'zcode' | 'pi';
@@ -247,7 +254,10 @@ type PreparedPrewarmValue =
       invariant: string;
       close(): Promise<void>;
     };
+interface ResumedHistory { runtime:Runtime; stamp:string; inferenceInvariantStamp:string; liveScope:string|null }
 let prewarm: RuntimePrewarmSlot<PreparedPrewarmValue> | undefined;
+/** Whether an unclaimed resumed CLI is absent or proven idle. */
+let historyStandbyIdle: (()=>boolean) | undefined;
 let unsafeStandby=false;
 function assertStandbyQuiet(){
   if(unsafeStandby)throw Object.assign(new Error('Unexpected activity on a parked Codex thread; input was not submitted.'),
@@ -364,6 +374,74 @@ async function startNativeMcpOAuth(request:RuntimeMcpRequest,signal:AbortSignal)
     return value;
   }finally{mcpMaintenanceTask=undefined;release();}
 }
+async function forkResidentSession(
+  request: { session_id: string; expected_native_session_id: string; fork_cwd: string },
+  signal: AbortSignal,
+): Promise<{ ok: true; native_session_id: string } | { ok: false; code: string; message: string }> {
+  if (
+    activeId ||
+    mcpMaintenanceTask ||
+    commandAdmitted ||
+    commandReading ||
+    gate?.poisoned ||
+    !runtime?.alive ||
+    !runtime.forkSession ||
+    runtime.sessionId !== request.expected_native_session_id
+  ) {
+    return { ok: false, code: 'RESIDENT_FORK_UNAVAILABLE', message: 'Resident runtime is busy or unavailable.' };
+  }
+  const owner = runtime;
+  let release!: () => void;
+  mcpMaintenanceTask = new Promise<void>((resolve) => { release = resolve; });
+  let createdDir = false;
+  let succeeded = false;
+  try {
+    if (!path.isAbsolute(request.fork_cwd)) {
+      return { ok: false, code: 'INVALID_CONFIG', message: 'Fork runtime directory must be absolute.' };
+    }
+    try {
+      const stat = await fs.lstat(request.fork_cwd);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        return { ok: false, code: 'INVALID_CONFIG', message: 'Fork runtime directory must be an ordinary directory.' };
+      }
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+        await fs.mkdir(request.fork_cwd, { recursive: true, mode: 0o700 });
+        createdDir = true;
+      } else {
+        throw cause;
+      }
+    }
+    if (activeId || runtime !== owner || !owner.alive || owner.sessionId !== request.expected_native_session_id) {
+      return { ok: false, code: 'RESIDENT_FORK_UNAVAILABLE', message: 'Resident runtime state changed before fork.' };
+    }
+    const forked = await owner.forkSession!(
+      { sourceNativeSessionId: request.expected_native_session_id, cwd: request.fork_cwd },
+      signal,
+    );
+    if (!forked.native_session_id || forked.native_session_id === request.expected_native_session_id) {
+      return { ok: false, code: 'NATIVE_SESSION_MISMATCH', message: 'Resident fork did not confirm a distinct child session.' };
+    }
+    succeeded = true;
+    return { ok: true, native_session_id: forked.native_session_id };
+  } catch (cause) {
+    const code =
+      typeof (cause as { code?: unknown } | null)?.code === 'string' && (cause as { code: string }).code.trim()
+        ? (cause as { code: string }).code.trim()
+        : 'RESIDENT_FORK_UNAVAILABLE';
+    const message =
+      cause instanceof Error && cause.message.trim()
+        ? cause.message.trim()
+        : 'Could not fork native session in resident runtime.';
+    return { ok: false, code, message };
+  } finally {
+    if (!succeeded && createdDir) {
+      await fs.rm(request.fork_cwd, { recursive: true, force: true }).catch(() => {});
+    }
+    mcpMaintenanceTask = undefined;
+    release();
+  }
+}
 const currentInterrupt = () => interrupting;
 async function interruptCurrent(request: RuntimeInterruptRequest): Promise<RuntimeInterruptResult> {
   if (!promptActive || activeId !== request.session_id || !activeAbort || activeAbort.signal.aborted ||
@@ -419,6 +497,7 @@ const controls =
         modelCatalog: () => catalogReader?.() ?? Promise.resolve(null),
         accountInfo:signal=>accountReader?.(signal) ?? Promise.resolve(null),
         quotaRead: (signal) => quotaReader?.(signal) ?? Promise.resolve(null),
+        forkSession: forkResidentSession,
         nativeMetadata: async(request,signal)=>{
           if(activeId||mcpMaintenanceTask)return null;
           const owner=await currentMcpOwner(request,signal).catch(()=>null);
@@ -519,7 +598,7 @@ const canRetireIdle = (expected: IdleRetirementExpected): boolean => {
         candidate.runtime.alive && candidate.runtime.idleForRetirement === true && candidate.gate.idleForRetirement &&
         (candidate.runtime.sessionId ?? null) === expected.native_session_id;
     }
-    return !runtime && !dashboardSessionId && initialContextSettled &&
+    return !runtime && !dashboardSessionId && initialContextSettled && historyStandbyIdle?.() !== false &&
       !!bootstrap.prewarm && (bootstrap.prewarm.input.provider !== 'claude' || !!bootstrap.prewarm.input.history_native_id) &&
       expected.native_session_id === null;
   }
@@ -611,7 +690,7 @@ async function create(
       ...base,
       mcpConfig: bridgeGate.mcpConfig,
       modelProvider: input.runtime.model_provider,
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? 'off' : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       controlIntent: input.dsh_control_intent,
       controlRequested: input.dsh_control_requested,
       nativePlan: input.dsh_native_plan,
@@ -631,7 +710,7 @@ async function create(
       webSearch: input.runtime?.web_search,
       nativeComputerUse: input.runtime?.native_computer_use,
       executionNode: input.execution_node,
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? ('off' as const) : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       knownSubagents: input.known_subagents,
       onIdleTitle: (title: string, nativeId: string) => {
         if (!dashboardSessionId || !bootstrap.control_lease || lifetime.signal.aborted ||
@@ -648,8 +727,8 @@ async function create(
     return createCodexRuntime(codexOptions);
   }
   if (input.provider === 'antigravity') {
-    if (preparing)
-      throw Object.assign(new Error('Antigravity ACP prewarm is unavailable.'), {code:'AGENT_PLATFORM_UNSUPPORTED'});
+    if (preparing && !input.resume)
+      throw Object.assign(new Error('Antigravity ACP prewarm needs a known history.'), {code:'AGENT_PLATFORM_UNSUPPORTED'});
     if (base.nativeConfig && base.nativeConfig.kind !== 'antigravity')
       throw Object.assign(new Error('Antigravity requires its own native configuration reference.'), {code:'INVALID_CONFIG'});
     let createdRuntime: Runtime | undefined;
@@ -660,7 +739,7 @@ async function create(
       mcpConfig: bridgeGate.mcpConfig,
       env: environment,
       webSearch: (input.runtime?.web_search === 'live' ? 'live' : 'disabled') as 'live' | 'disabled',
-      subagentPolicy: input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       knownSubagents: input.known_subagents,
       onSessionInfo: (info: { sessionId: string; title: string }) => {
         if (activeId || !dashboardSessionId || !bootstrap.control_lease || lifetime.signal.aborted) return;
@@ -700,7 +779,7 @@ async function create(
       nativeConfig: base.nativeConfig,
       mcpConfig: bridgeGate.mcpConfig,
       env: environment,
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? ('off' as const) : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       onSessionInfo: (info: { sessionId: string; title: string }) => {
         if (activeId || !dashboardSessionId || !bootstrap.control_lease || lifetime.signal.aborted) return;
         const title = nativeTitleEvent(info.title, info.sessionId, 'provider');
@@ -732,7 +811,7 @@ async function create(
       nativeConfig: base.nativeConfig,
       mcpConfig: bridgeGate.mcpConfig,
       env: environment,
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? 'off' : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       onSessionInfo: (info) => {
         if (activeId || !dashboardSessionId || !bootstrap.control_lease || lifetime.signal.aborted) return;
         const title = nativeTitleEvent(info.title, info.sessionId, 'provider');
@@ -760,7 +839,7 @@ async function create(
       nativeConfig: base.nativeConfig,
       mcpConfig: bridgeGate.mcpConfig,
       env: environment,
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? ('off' as const) : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       onSessionInfo: (info: { sessionId: string; title: string }) => {
         if (activeId || !dashboardSessionId || !bootstrap.control_lease || lifetime.signal.aborted) return;
         const title = nativeTitleEvent(info.title, info.sessionId, 'provider');
@@ -791,7 +870,7 @@ async function create(
       nativeConfig: base.nativeConfig,
       mcpConfig: bridgeGate.mcpConfig,
       env: environment,
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? 'off' : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
       onSessionInfo: (info) => {
         if (activeId || !dashboardSessionId || !bootstrap.control_lease || lifetime.signal.aborted) return;
         const title = nativeTitleEvent(info.title, info.sessionId, 'provider');
@@ -811,7 +890,8 @@ async function create(
     return createPiRuntime(piOptions);
   }
   if (input.provider === 'claude') {
-    const createRuntime = preparing
+    // The SDK spare is fresh-only. A known history resumes through the ordinary CLI transport.
+    const createRuntime = preparing && !input.resume
       ? (await import('./claude-sdk-runtime.ts')).prepareClaudeSdkRuntime
       : (await import('./claude-runtime.ts')).createClaudeRuntime;
     return createRuntime({
@@ -820,12 +900,28 @@ async function create(
       mcpConfig: bridgeGate.mcpConfig,
       env: environment,
       webSearch: input.runtime?.web_search === 'disabled' ? 'disabled' : 'live',
-      subagentPolicy: input.runtime?.swarm?.role === 'worker' ? 'off' : input.runtime?.subagent_policy,
+      subagentPolicy: resolveEffectiveSubagentPolicy(input.runtime?.subagent_policy, input.runtime?.swarm),
     });
   }
   throw Object.assign(new Error(`Unsupported persistent runtime provider: ${String(input.provider)}`), {
     code: 'AGENT_PLATFORM_UNSUPPORTED',
   });
+}
+
+/** Install Crossnode's Antigravity policy before any configuration identity is read. */
+async function antigravityPrewarmPolicy(settings: Command['input']['runtime']) {
+  const nativeConfig = settings?.native_config;
+  if (nativeConfig && nativeConfig.kind !== 'antigravity')
+    throw Object.assign(new Error('Antigravity requires its own native configuration reference.'), { code: 'INVALID_CONFIG' });
+  const { prepareAntigravityCrossnodePolicy } = await import('./antigravity-runtime.ts');
+  let preparedPolicy: Awaited<ReturnType<typeof prepareAntigravityCrossnodePolicy>> | undefined;
+  if (!nativeConfig?.gemini_dir)
+    preparedPolicy = await prepareAntigravityCrossnodePolicy({ nativeConfig, env: process.env });
+  const environment = settings
+    ? await nativeAgentEnvironment('antigravity', settings, process.env)
+    : nodeChildEnvironment();
+  preparedPolicy ??= await prepareAntigravityCrossnodePolicy({ nativeConfig, env: environment });
+  return { nativeConfig, environment, preparedPolicy };
 }
 
 function startPrewarm() {
@@ -835,7 +931,7 @@ function startPrewarm() {
   const trySafeExpiry = (): boolean => {
     if (lifetime.signal.aborted) return true;
     if (!bootstrap.durable) {
-      if (!runtime && !dashboardSessionId && retirementInputIdle()) { stop(); return true; }
+      if (!runtime && !dashboardSessionId && retirementInputIdle() && historyStandbyIdle?.() !== false) { stop(); return true; }
       return false;
     }
     if (!runtime && !dashboardSessionId && retirementInputIdle() &&
@@ -874,31 +970,76 @@ function startPrewarm() {
       write({type:'crossnode.runtime.prewarm', state:nextState, ...(reason ? {reason} : {})});
       if(nextState==='ready')void readInitialContext();
       else if(nextState==='claimed'||nextState==='discarded'||nextState==='failed'){
-        initialCandidate=undefined; initialContextSettled=false;
+        initialCandidate=undefined; initialContextSettled=false; historyStandbyIdle=undefined;
       }
     },
     prepare: async (signal, identify) => {
-      if (request.input.provider === 'claude') {
+      const claude = request.input.provider === 'claude';
+      const expected = path.join(bootstrap.runtime_directory, 'runtime-prewarm-mcp.json');
+      if (claude) {
         if (!request.input.mcp_config || !request.mcp) {
           throw new Error('Claude prewarm requires MCP metadata.');
         }
-        const expected = path.join(bootstrap.runtime_directory, 'runtime-prewarm-mcp.json');
         if (!samePlatformPath(request.input.mcp_config, expected)) throw new Error('Invalid prewarm MCP template location.');
-        if (request.input.history_native_id) {
-          // Opening a real --resume or SDK startup may run session hooks. Park only
-          // the owned worker, loaded adapter, configuration and inactive bridge.
-          if (!bootstrap.durable || bootstrap.initial_context || request.input.native_cwd!==bootstrap.runtime_directory)
-            throw Error('History preparation requires the original durable directory.');
-          const [before] = await Promise.all([
-            runtimePrewarmIdentity(request.input,request.mcp), import('./claude-runtime.ts')
-          ]);
-          identify(before.startupIdentity);
-          signal.throwIfAborted();
-          const bridge=await RuntimeBridgeGate.openTemplate(bootstrap.runtime_directory,request.mcp);
-          initialContextSettled=true;
-          const value:PreparedPrewarmValue={kind:'claude_history',gate:bridge,close:()=>bridge.close()};
-          return {identity:before.identity,value,close:value.close};
-        }
+      }
+      if (request.input.history_native_id) {
+        // The bridge is ready at once; the real resumed CLI starts behind it, so a
+        // quick send joins that same process instead of starting a second one.
+        // Resuming submits no input (Claude runs its SessionStart hooks). An unused
+        // Claude CLI is killed, not closed gracefully, so it appends nothing to the
+        // transcript; Antigravity writes nothing to a history it only resumed.
+        if (!request.mcp) throw Error('History preparation requires MCP metadata.');
+        // Claude finds a history by its cwd: the runtime directory on a remote node, the project locally.
+        // Antigravity finds it by ID in its own data directory and always runs in the runtime directory.
+        if (bootstrap.initial_context || (claude && (bootstrap.durable
+          ? request.input.native_cwd!==bootstrap.runtime_directory : !request.input.native_cwd)))
+          throw Error('History preparation requires the original working directory.');
+        const preparedAntigravityPolicy=claude ? undefined : (await antigravityPrewarmPolicy(request.input.runtime)).preparedPolicy;
+        const [before] = await Promise.all([
+          runtimePrewarmIdentity(request.input,request.mcp), claude ? import('./claude-runtime.ts') : undefined
+        ]);
+        identify(before.startupIdentity);
+        signal.throwIfAborted();
+        const bridge=await RuntimeBridgeGate.openTemplate(bootstrap.runtime_directory,request.mcp);
+        initialContextSettled=true;
+        const stopping=new AbortController();
+        let settled=false, resumed:ResumedHistory|undefined, identity=before.identity;
+        const starting=(async()=>{
+          let owner:Runtime|undefined;
+          try {
+            owner=await create({...request.input,mcp_config:bridge.mcpConfig,resume:request.input.history_native_id},
+              AbortSignal.any([signal,stopping.signal]),()=>{},{gate:bridge,current:()=>!!owner&&runtime===owner},
+              preparedAntigravityPolicy ? {preparedAntigravityPolicy} : undefined);
+            const after=await runtimePrewarmIdentity(request.input,request.mcp);
+            if(signal.aborted||stopping.signal.aborted||!owner.alive||after.scope!==before.scope||(claude&&!after.scope)||
+                after.snapshot.startupInvariantStamp!==before.snapshot.startupInvariantStamp)
+              throw Error('The resumed CLI is not usable.');
+            // The CLI may refresh its own credentials while starting.
+            identity=after.identity;
+            resumed={runtime:owner,stamp:after.snapshot.stamp,
+              inferenceInvariantStamp:after.snapshot.inferenceInvariantStamp,liveScope:after.scope};
+          } catch {
+            // Optional: the turn keeps the bridge and starts its own CLI, reporting any real error.
+            await owner?.close().catch(()=>{});
+          } finally { settled=true; }
+        })();
+        // Antigravity reports no idle state of its own; before the first turn it has no work.
+        historyStandbyIdle=()=>settled&&(!resumed||!resumed.runtime.alive||resumed.runtime.idleForRetirement!==false);
+        const release=async()=>{ stopping.abort(); await starting; await resumed?.runtime.close(); };
+        const value:PreparedPrewarmValue={kind:'history',gate:bridge,pending:()=>!settled,
+          claim:async claimSignal=>{
+            const cancel=()=>stopping.abort();
+            claimSignal.addEventListener('abort',cancel,{once:true});
+            if(claimSignal.aborted)cancel();
+            try { await starting; } finally { claimSignal.removeEventListener('abort',cancel); }
+            if(!claimSignal.aborted&&resumed?.runtime.alive)return resumed;
+            await release();
+            return undefined;
+          },
+          close:async()=>{ try { await release(); } finally { await bridge.close(); } }};
+        return {get identity(){return identity;},value,close:value.close};
+      }
+      if (request.input.provider === 'claude') {
         const bytes = JSON.stringify({mcpServers:{crossnode:request.mcp}});
         try { await fs.writeFile(expected, bytes, {mode:0o600, flag:'wx'}); }
         catch (error) {
@@ -911,10 +1052,10 @@ function startPrewarm() {
         const before = await runtimePrewarmIdentity(request.input);
         identify(before.startupIdentity);
         signal.throwIfAborted();
-        const preparedGate = await RuntimeBridgeGate.open(bootstrap.runtime_directory, request.input.mcp_config);
+        const preparedGate = await RuntimeBridgeGate.open(bootstrap.runtime_directory, expected);
         let preparedRuntime: Runtime | undefined;
         try {
-          preparedRuntime = await create({ ...request.input, mcp_config: request.input.mcp_config }, signal, () => {}, {
+          preparedRuntime = await create({ ...request.input, mcp_config: expected }, signal, () => {}, {
             gate: preparedGate, current: () => !!preparedRuntime && runtime === preparedRuntime,
           });
           signal.throwIfAborted();
@@ -956,21 +1097,8 @@ function startPrewarm() {
       let before: Awaited<ReturnType<typeof runtimePrewarmIdentity>>;
       let starter: PreparedSessionStarter<Runtime>;
       if (provider === 'antigravity') {
-        const nativeConfig = request.input.runtime?.native_config;
-        if (nativeConfig && nativeConfig.kind !== 'antigravity') {
-          throw Object.assign(new Error('Antigravity requires its own native configuration reference.'), { code: 'INVALID_CONFIG' });
-        }
-        const { prepareAntigravityCrossnodePolicy, prepareAntigravityRuntime } = await import('./antigravity-runtime.ts');
-        let preparedPolicy: Awaited<ReturnType<typeof prepareAntigravityCrossnodePolicy>> | undefined;
-        if (!nativeConfig?.gemini_dir) {
-          preparedPolicy = await prepareAntigravityCrossnodePolicy({ nativeConfig, env: process.env });
-        }
-        const environment = request.input.runtime
-          ? await nativeAgentEnvironment('antigravity', request.input.runtime, process.env)
-          : nodeChildEnvironment();
-        if (nativeConfig?.gemini_dir) {
-          preparedPolicy = await prepareAntigravityCrossnodePolicy({ nativeConfig, env: environment });
-        }
+        const { nativeConfig, environment, preparedPolicy } = await antigravityPrewarmPolicy(request.input.runtime);
+        const { prepareAntigravityRuntime } = await import('./antigravity-runtime.ts');
         before = await runtimePrewarmIdentity(request.input);
         identify(before.startupIdentity);
         signal.throwIfAborted();
@@ -1002,7 +1130,7 @@ function startPrewarm() {
             cwd,
             model: request.input.model,
             reasoningEffort: request.input.runtime?.reasoning_effort,
-            subagentPolicy: request.input.runtime?.swarm?.role === 'worker' ? ('off' as const) : request.input.runtime?.subagent_policy,
+            subagentPolicy: resolveEffectiveSubagentPolicy(request.input.runtime?.subagent_policy, request.input.runtime?.swarm),
             webSearch: request.input.runtime?.web_search,
             nativeComputerUse: request.input.runtime?.native_computer_use,
             executionNode:
@@ -1067,6 +1195,7 @@ function startPrewarm() {
             executable: request.input.executable,
             executableArgs: request.input.executable_args,
             cwd,
+            subagentPolicy: resolveEffectiveSubagentPolicy(request.input.runtime?.subagent_policy, request.input.runtime?.swarm),
             env: environment,
             nativeConfig,
             nativeControls: request.input.native_controls,
@@ -1263,8 +1392,8 @@ async function execute(command: Command): Promise<void> {
     lifetime.signal.throwIfAborted();
     if (prewarm && !runtime) {
       const handoff = performance.now();
-      if (command.input.provider === 'claude') {
-        const history=bootstrap.prewarm?.input.history_native_id;
+      const history=bootstrap.prewarm?.input.history_native_id;
+      if (command.input.provider === 'claude' || history) {
         const candidate = !runtime && command.input.resume===history && !command.input.fork && !command.input.control && !command.input.native_goal
           ? runtimePrewarmInputSchema.safeParse({provider: command.input.provider,
             executable: command.input.executable, executable_args: command.input.executable_args,
@@ -1273,11 +1402,29 @@ async function execute(command: Command): Promise<void> {
         const prepared = candidate?.success
           ? await prewarm.handoff(() => runtimePrewarmIdentity(candidate.data), abort.signal) : undefined;
         if (!candidate?.success) prewarm.discard();
+        // Never let a rejected spare and a cold CLI hold the same history at once.
+        if (history && !prepared) await prewarm.close().catch(() => {});
         if (prepared) {
-          if (history && prepared.kind==='claude_history' && !prepared.gate.poisoned) {
+          if (history && prepared.kind==='history' && !prepared.gate.poisoned) {
             gate=prepared.gate;
-            historyBridge=true;
-            emit({method:'crossnode/runtimeDecision',params:{decision:'reuse',provider:'claude',reason:'prewarmed_history_bridge'}});
+            if(prepared.pending())emit({method:'crossnode/runtimeProgress',params:{phase:'initializing_agent',provider:command.input.provider}});
+            const resumed=await prepared.claim(abort.signal);
+            abort.signal.throwIfAborted();
+            if(gate.poisoned){
+              // A parked CLI used a tool without a turn. Neither it nor its bridge may continue.
+              await prepared.close().catch(()=>{});
+              gate=undefined;
+            }else if(resumed){
+              runtime=resumed.runtime;
+              runtimeStamp=resumed.stamp;
+              runtimeInferenceInvariant=resumed.inferenceInvariantStamp;
+              runtimeLiveScope=resumed.liveScope;
+              adoptedPrewarm=true;
+              emit({method:'crossnode/runtimeDecision',params:{decision:'reuse',provider:command.input.provider,reason:'prewarmed_history_session'}});
+            }else{
+              historyBridge=true;
+              emit({method:'crossnode/runtimeDecision',params:{decision:'reuse',provider:command.input.provider,reason:'prewarmed_history_bridge'}});
+            }
           } else if (!history && prepared.kind === 'claude' && prepared.runtime.alive && !prepared.gate.poisoned) {
             runtime = prepared.runtime;
             gate = prepared.gate;
@@ -1349,7 +1496,7 @@ async function execute(command: Command): Promise<void> {
       timing.observe('snapshot', pending);
       return pending;
     };
-    const historySnapshot = historyBridge ? readSnapshot() : undefined;
+    const historySnapshot = historyBridge && command.input.provider !== 'antigravity' ? readSnapshot() : undefined;
     void historySnapshot?.catch(()=>{});
     const checking = resident && command.input.provider !== 'antigravity'
       ? readSnapshot().then(snapshot => {
@@ -1539,7 +1686,7 @@ async function execute(command: Command): Promise<void> {
       if(unchanged && runtime.configureTurn && !command.input.fork && runtimeStamp!==nextStamp &&
           runtimeInferenceInvariant===nextInvariant && runtime.sessionId && command.input.resume===runtime.sessionId) {
         catalogReader=undefined;
-        const configured=await runtime.configureTurn({model:command.input.model,reasoningEffort:command.input.runtime?.reasoning_effort,subagentPolicy:command.input.runtime?.swarm?.role==='worker'?'off':(command.input.runtime?.subagent_policy??'balanced')},abort.signal).catch(()=>false);
+        const configured=await runtime.configureTurn({model:command.input.model,reasoningEffort:command.input.runtime?.reasoning_effort,subagentPolicy:resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy,command.input.runtime?.swarm)},abort.signal).catch(()=>false);
         abort.signal.throwIfAborted();
         if (configured && runtime.alive) {
           const [after, afterEvidence] = await Promise.all([
@@ -1567,7 +1714,7 @@ async function execute(command: Command): Promise<void> {
         quotaReader = undefined;
         const configured = await runtime.configureTurn({ model: command.input.model,
           reasoningEffort: command.input.runtime?.reasoning_effort,
-          subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced') }, abort.signal).catch(() => false);
+          subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm) }, abort.signal).catch(() => false);
         abort.signal.throwIfAborted();
         const after = await runtimeConfigurationSnapshot(command.input);
         if (after.stamp !== nextStamp || after.claudeScope?.stamp !== scope) {
@@ -1588,7 +1735,7 @@ async function execute(command: Command): Promise<void> {
       const configured = await runtime.configureTurn({
         model: command.input.model,
         reasoningEffort: command.input.runtime?.reasoning_effort,
-        subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+        subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
         webSearch: command.input.runtime?.web_search === 'live' ? 'live' : 'disabled',
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
@@ -1611,7 +1758,7 @@ async function execute(command: Command): Promise<void> {
       const configured = await runtime.configureTurn({
         model: command.input.model,
         reasoningEffort: command.input.runtime?.reasoning_effort,
-        subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+        subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
@@ -1633,7 +1780,7 @@ async function execute(command: Command): Promise<void> {
       const configured = await runtime.configureTurn({
         model: command.input.model,
         reasoningEffort: command.input.runtime?.reasoning_effort,
-        subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+        subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
@@ -1655,7 +1802,7 @@ async function execute(command: Command): Promise<void> {
       const configured = await runtime.configureTurn({
         model: command.input.model,
         reasoningEffort: command.input.runtime?.reasoning_effort,
-        subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+        subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
@@ -1677,7 +1824,7 @@ async function execute(command: Command): Promise<void> {
       const configured = await runtime.configureTurn({
         model: command.input.model,
         reasoningEffort: command.input.runtime?.reasoning_effort,
-        subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+        subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
@@ -1698,7 +1845,7 @@ async function execute(command: Command): Promise<void> {
       const configured = await runtime.configureTurn({
         model: command.input.model,
         reasoningEffort: command.input.runtime?.reasoning_effort,
-        subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+        subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
       }, abort.signal).catch(() => false);
       abort.signal.throwIfAborted();
       const after = await runtimeConfigurationSnapshot(command.input);
@@ -1835,6 +1982,8 @@ async function execute(command: Command): Promise<void> {
     }
     if (adoptedPrewarm && reusedRuntime && beforeInitialization.claudeScope && !beforeInitialization.claudeScope.hasProjectSettings)
       bindCatalog(runtime, nextStamp, beforeInitialization.claudeScope.stamp);
+    if (adoptedPrewarm && reusedRuntime && command.input.provider === 'antigravity')
+      bindCatalog(runtime, nextStamp, 'antigravity');
     if (command.input.provider === 'claude' && runtime?.readUsage) {
       bindClaudeQuotaReader(runtime, nextStamp, runtimeLiveScope);
     } else {
@@ -1873,7 +2022,7 @@ async function execute(command: Command): Promise<void> {
     const runPrompt = () => runtime!.prompt({
           prompt: command.input.prompt,
           mode: command.input.mode,
-          subagentPolicy: command.input.runtime?.swarm?.role === 'worker' ? 'off' : (command.input.runtime?.subagent_policy ?? 'balanced'),
+          subagentPolicy: resolveEffectiveSubagentPolicy(command.input.runtime?.subagent_policy, command.input.runtime?.swarm),
           nativeControls: command.input.native_controls,
           nativeGoal: command.input.native_goal,
           nativeGoalId:command.input.native_goal_id,
@@ -2039,7 +2188,7 @@ const commandChanges = new RuntimeDirectorySignal(bootstrap.runtime_directory, [
 write({
   type: 'crossnode.runtime.ready',
   ...(bootstrap.protocol_version === 3
-    ? { protocol_version: 3, control_lease: bootstrap.control_lease, model_catalog: true, claude_live_settings: true, codex_live_settings:true, codex_thread_title: true, antigravity_live_settings: true, minimax_live_settings: true, zcode_live_settings: true, grok_live_settings: true, pi_live_settings: true, native_interrupt: true, native_mcp:true, native_metadata:true, claude_prewarm:true, runtime_prewarm:true, claude_initial_context:true, idle_retirement:true, idle_touch:!!bootstrap.durable, catalog_hint:true, image_refs:!!turnImages, quota_read: true }
+    ? { protocol_version: 3, control_lease: bootstrap.control_lease, model_catalog: true, claude_live_settings: true, codex_live_settings:true, codex_thread_title: true, antigravity_live_settings: true, antigravity_resident_fork: true, minimax_live_settings: true, zcode_live_settings: true, grok_live_settings: true, pi_live_settings: true, native_interrupt: true, native_mcp:true, native_metadata:true, claude_prewarm:true, runtime_prewarm:true, claude_initial_context:true, idle_retirement:true, idle_touch:!!bootstrap.durable, catalog_hint:true, image_refs:!!turnImages, quota_read: true }
     : {}),
 });
 controls?.start();

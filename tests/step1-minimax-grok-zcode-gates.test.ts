@@ -12,6 +12,7 @@ import {
   providerSubagentPolicyContext,
 } from '../packages/agent-host/src/subagent-policy.ts';
 import {
+  NATIVE_SUBAGENT_WAIT_LINE,
   SWARM_UNATTENDED_DENY_MESSAGE,
   grokSwarmPolicyContext,
   type SwarmRuntimeControls,
@@ -51,7 +52,7 @@ type GateEvaluator = (input: {
   subagentPolicy?: 'off' | 'balanced' | 'aggressive' | null;
   swarm?: SwarmRuntimeControls;
 }) =>
-  | { action: 'allow'; reason: 'CROSSNODE_BRIDGE' | 'FULL_ACCESS' }
+  | { action: 'allow'; reason: 'CROSSNODE_BRIDGE' | 'CHECKLIST_TOOL' | 'FULL_ACCESS' }
   | {
       action: 'deny';
       reason:
@@ -194,7 +195,7 @@ for (const provider of GATE_PROVIDERS) {
     }
 
     // 4a. subagentPolicy === 'off' denies native subagent tools even under full_access
-    for (const subagentTool of ['Agent', 'subagent', 'subagent_fork', 'Task', 'spawn_agent', 'invoke_subagent']) {
+    for (const subagentTool of ['Agent', 'subagent', 'subagent_fork', 'Task', 'spawn_agent', 'spawn_subagent', 'invoke_subagent']) {
       const offRes = provider.evaluate({
         toolName: subagentTool,
         isBridge: false,
@@ -208,7 +209,8 @@ for (const provider of GATE_PROVIDERS) {
       });
     }
 
-    // 4b. Swarm worker forces subagent denial even when subagentPolicy is balanced/aggressive and full_access is active
+    // 4b. Swarm worker follows user's subagentPolicy: balanced/aggressive allow under full_access,
+    // off denies with SUBAGENT_POLICY_OFF, and read_only still denies all native tools (including subagents).
     for (const policy of ['balanced', 'aggressive', undefined] as const) {
       const workerSubagent = provider.evaluate({
         toolName: 'subagent',
@@ -217,11 +219,30 @@ for (const provider of GATE_PROVIDERS) {
         subagentPolicy: policy,
         swarm: WORKER_SWARM,
       });
-      assert.deepEqual(workerSubagent, {
-        action: 'deny',
-        reason: 'SUBAGENT_POLICY_OFF',
-        message: SUBAGENT_POLICY_OFF_DENY_REASON,
-      });
+      assert.deepEqual(workerSubagent, { action: 'allow', reason: 'FULL_ACCESS' });
+    }
+    const workerSubagentOff = provider.evaluate({
+      toolName: 'subagent',
+      isBridge: false,
+      activePermission: 'full_access',
+      subagentPolicy: 'off',
+      swarm: WORKER_SWARM,
+    });
+    assert.deepEqual(workerSubagentOff, {
+      action: 'deny',
+      reason: 'SUBAGENT_POLICY_OFF',
+      message: SUBAGENT_POLICY_OFF_DENY_REASON,
+    });
+    const workerReadOnlySubagent = provider.evaluate({
+      toolName: 'subagent',
+      isBridge: false,
+      activePermission: 'read_only',
+      subagentPolicy: 'balanced',
+      swarm: WORKER_SWARM,
+    });
+    assert.equal(workerReadOnlySubagent.action, 'deny');
+    if (workerReadOnlySubagent.action === 'deny') {
+      assert.equal(workerReadOnlySubagent.reason, 'READ_ONLY');
     }
 
     // 5. CRITICAL FIX: full_access + swarm.unattended ALLOWS normal non-orchestration tools
@@ -340,20 +361,33 @@ test('ZCode computeToolDenylist preserves read_only baseline and extends for sub
   assert.ok(swarmWorker.includes('Bash'), 'worktree_jailed_writes must block native write/shell tools');
   assert.ok(swarmWorker.includes('EnterWorktree'));
   assert.ok(swarmWorker.includes('AskUserQuestion'));
-  assert.ok(swarmWorker.includes('Agent'));
-  assert.ok(swarmWorker.includes('subagent'));
+  assert.ok(!swarmWorker.includes('Agent'), 'balanced policy permits native subagent tools for worker');
+  assert.ok(!swarmWorker.includes('subagent'));
+
+  const swarmWorkerOff = computeToolDenylist('full_access', false, {
+    subagentPolicy: 'off',
+    swarm: WORKER_SWARM_DEPTH2,
+  }) ?? [];
+  assert.ok(swarmWorkerOff.includes('Agent'), 'off policy must block native subagent tools for worker');
+  assert.ok(swarmWorkerOff.includes('subagent'));
 });
 
 test('providerSubagentPolicyContext routes grok in Swarm mode to grokSwarmPolicyContext without MiniMax copy', () => {
   const grokWorkerDepth1 = providerSubagentPolicyContext('grok', 'balanced', WORKER_SWARM);
   assert.equal(grokWorkerDepth1, grokSwarmPolicyContext(WORKER_SWARM, 'balanced'));
-  assert.match(grokWorkerDepth1, /Do not use native Grok subagents in Crossnode Swarm mode/);
+  assert.match(grokWorkerDepth1, /"native_subagent_policy":"balanced"/);
+  assert.match(grokWorkerDepth1, /You may use native Grok subagents/);
   assert.doesNotMatch(grokWorkerDepth1, /MiniMax/i);
   assert.doesNotMatch(grokWorkerDepth1, /ZCode/i);
   assert.match(grokWorkerDepth1, /Unattended Swarm mode is active/);
 
+  const grokWorkerOff = providerSubagentPolicyContext('grok', 'off', WORKER_SWARM);
+  assert.match(grokWorkerOff, /"native_subagent_policy":"off"/);
+  assert.match(grokWorkerOff, /Native Grok subagents are disabled/);
+
   const grokWorkerDepth2 = providerSubagentPolicyContext('grok', 'aggressive', WORKER_SWARM_DEPTH2);
-  assert.match(grokWorkerDepth2, /Do not use native Grok subagents in Crossnode Swarm mode/);
+  assert.match(grokWorkerDepth2, /"native_subagent_policy":"aggressive"/);
+  assert.match(grokWorkerDepth2, /You may use native Grok subagents/);
   assert.match(grokWorkerDepth2, /isolated worktree/);
   assert.doesNotMatch(grokWorkerDepth2, /MiniMax/i);
 
@@ -362,14 +396,27 @@ test('providerSubagentPolicyContext routes grok in Swarm mode to grokSwarmPolicy
   assert.match(grokCoord, /swarm_spawn/);
   assert.doesNotMatch(grokCoord, /MiniMax/i);
 
-  // Verify minimax and zcode still route to their own provider wording
+  // Verify minimax, zcode, and pi still route to their own provider wording
   const minimaxWorker = providerSubagentPolicyContext('minimax', 'balanced', WORKER_SWARM);
-  assert.match(minimaxWorker, /Do not use native MiniMax subagents/);
+  assert.match(minimaxWorker, /You may use native MiniMax subagents/);
   const zcodeWorker = providerSubagentPolicyContext('zcode', 'balanced', WORKER_SWARM);
-  assert.match(zcodeWorker, /Do not use native ZCode subagents/);
+  assert.match(zcodeWorker, /You may use native ZCode subagents/);
   const piWorker = providerSubagentPolicyContext('pi', 'balanced', WORKER_SWARM);
-  assert.match(piWorker, /Do not use native Pi subagents/);
+  assert.match(piWorker, /Pi has no native subagents in Crossnode/);
+  assert.doesNotMatch(piWorker, /You may use native/);
   assert.doesNotMatch(piWorker, /MiniMax|ZCode|Grok/i);
+});
+
+test('Agents that can run subagents in the background are told to collect results before the turn ends', () => {
+  for (const swarm of [undefined, WORKER_SWARM, COORDINATOR_SWARM]) {
+    for (const provider of ['minimax', 'zcode', 'grok'] as const) {
+      for (const policy of ['balanced', 'aggressive'] as const) {
+        assert.ok(providerSubagentPolicyContext(provider, policy, swarm).includes(NATIVE_SUBAGENT_WAIT_LINE), provider);
+      }
+      assert.ok(!providerSubagentPolicyContext(provider, 'off', swarm).includes(NATIVE_SUBAGENT_WAIT_LINE), provider);
+    }
+    assert.ok(!providerSubagentPolicyContext('pi', 'balanced', swarm).includes(NATIVE_SUBAGENT_WAIT_LINE));
+  }
 });
 
 test('native-tool-redirects lookup, formatting, embedded map, and Claude cheat sheet contracts', () => {

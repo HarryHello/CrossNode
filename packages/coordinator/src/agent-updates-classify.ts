@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { AgentProvider } from '../../agent-host/src/profile.ts';
@@ -8,9 +9,107 @@ import { readBoundedRegularText } from '../../agent-host/src/bounded-regular-tex
 import { minimaxCurrentScriptForRelease } from '../../agent-host/src/minimax-launcher.ts';
 import { DISCOVERY_ADAPTERS } from './agent-discovery-adapters.ts';
 import type {
-  AgentUpdateLastKnownMeta, AgentUpdateOwner, InstallationClassification, UpdateCommandPlan,
+  AgentUpdateChannel, AgentUpdateLastKnownMeta, AgentUpdateOwner, InstallationClassification, UpdateCommandPlan,
 } from './agent-updates-types.ts';
 export type * from './agent-updates-types.ts';
+
+export const CLAUDE_NATIVE_RELEASE_BASE =
+  'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases';
+export const CLAUDE_NPM_DIST_TAGS_URL =
+  'https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags';
+
+export function claudeSettingsPath(options: {
+  configDir?: string | null;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+} = {}): string {
+  const platform = options.platform ?? process.platform;
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  const explicit = options.configDir?.trim();
+  if (explicit && paths.isAbsolute(explicit)) return paths.join(explicit, 'settings.json');
+  const home = options.homeDir ?? os.homedir();
+  return paths.join(home, '.claude', 'settings.json');
+}
+
+export async function readClaudeUpdateChannel(options: {
+  configDir?: string | null;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+} = {}): Promise<'stable' | 'latest'> {
+  const file = claudeSettingsPath(options);
+  try {
+    const raw = await readBoundedRegularText(file, 65536);
+    if (!raw) return 'latest';
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
+    return parsed?.autoUpdatesChannel === 'stable' ? 'stable' : 'latest';
+  } catch {
+    return 'latest';
+  }
+}
+
+export async function writeClaudeUpdateChannel(
+  channel: 'stable' | 'latest',
+  options: { configDir?: string | null; homeDir?: string; platform?: NodeJS.Platform } = {},
+): Promise<string> {
+  const file = claudeSettingsPath(options);
+  const paths = (options.platform ?? process.platform) === 'win32' ? path.win32 : path.posix;
+  let data: Record<string, unknown> = {};
+  const existing = await readBoundedRegularText(file, 262144).catch(() => null);
+  if (existing !== null && existing.trim()) {
+    const parsed = JSON.parse(existing.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Claude settings.json is not a JSON object.');
+    }
+    data = parsed as Record<string, unknown>;
+  }
+  data.autoUpdatesChannel = channel;
+  await fs.mkdir(paths.dirname(file), { recursive: true });
+  await fs.writeFile(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  return file;
+}
+
+export async function fetchClaudeReleaseChannels(options: {
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+} = {}): Promise<{ channels: Record<string, string>; error: string | null }> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 12000;
+  const fetchText = async (url: string): Promise<string | null> => {
+    try {
+      const res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) return null;
+      return await res.text();
+    } catch {
+      return null;
+    }
+  };
+  const [gcsLatestRaw, gcsStableRaw, npmTagsRaw] = await Promise.all([
+    fetchText(`${CLAUDE_NATIVE_RELEASE_BASE}/latest`),
+    fetchText(`${CLAUDE_NATIVE_RELEASE_BASE}/stable`),
+    fetchText(CLAUDE_NPM_DIST_TAGS_URL),
+  ]);
+  const channels: Record<string, string> = {};
+  const gcsLatest = extractSemver(gcsLatestRaw);
+  const gcsStable = extractSemver(gcsStableRaw);
+  let npmLatest: string | null = null;
+  let npmStable: string | null = null;
+  let npmNext: string | null = null;
+  if (npmTagsRaw) {
+    try {
+      const parsed = JSON.parse(npmTagsRaw) as Record<string, unknown>;
+      npmLatest = typeof parsed.latest === 'string' ? extractSemver(parsed.latest) : null;
+      npmStable = typeof parsed.stable === 'string' ? extractSemver(parsed.stable) : null;
+      npmNext = typeof parsed.next === 'string' ? extractSemver(parsed.next) : null;
+    } catch { /* Ignore invalid JSON from fallback source. */ }
+  }
+  if (gcsStable ?? npmStable) channels.stable = (gcsStable ?? npmStable)!;
+  if (gcsLatest ?? npmLatest) channels.latest = (gcsLatest ?? npmLatest)!;
+  if (npmNext) channels.next = npmNext;
+  if (!Object.keys(channels).length) {
+    return { channels, error: '无法获取 Claude 官方发布通道版本，请检查网络或代理后重试。' };
+  }
+  return { channels, error: null };
+}
 
 const ADAPTER_BY_PROVIDER = new Map(DISCOVERY_ADAPTERS.map((adapter) => [adapter.provider, adapter]));
 
@@ -180,6 +279,24 @@ async function inspectMinimaxInstallJson(entry: string, platform: NodeJS.Platfor
   return null;
 }
 
+async function isProviderSourceRepo(provider: AgentProvider, gitDir: string): Promise<boolean> {
+  const paths = pathApi(gitDir);
+  if (provider === 'dsh') {
+    if (await fileExists(paths.join(gitDir, 'apps', 'cli'))) return true;
+    const pkg = await readJsonFile(paths.join(gitDir, 'package.json'));
+    const name = typeof pkg?.name === 'string' ? pkg.name : '';
+    const scripts = pkg?.scripts as Record<string, unknown> | undefined;
+    return name.startsWith('@deepseek-ai/') || typeof scripts?.['build:artifacts'] === 'string';
+  }
+  if (provider === 'zcode') {
+    if (await fileExists(paths.join(gitDir, 'packages', 'cli'))) return true;
+    const pkg = await readJsonFile(paths.join(gitDir, 'package.json'));
+    const name = typeof pkg?.name === 'string' ? pkg.name : '';
+    return /zcode/i.test(name);
+  }
+  return true;
+}
+
 async function findGitRoot(startDir: string): Promise<string | null> {
   const paths = pathApi(startDir);
   let cursor = startDir;
@@ -296,12 +413,62 @@ export async function resolveReinstallMeta(
   return { ...meta, registry: publicRegistry(meta.registry), install_dir: layout.dir };
 }
 
+export function standaloneCodexToolsRoot(entry: string | null, platform: NodeJS.Platform = process.platform): string | null {
+  if (!entry) return null;
+  const normalized = entry.replaceAll('\\', '/');
+  if (!/\/Crossnode\/tools\/codex-cli-\d+\.\d+\.\d+(?:[-+][\w.-]+)?\/codex(?:\.exe)?$/i.test(normalized) || /\.partial\//i.test(normalized)) {
+    return null;
+  }
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  return paths.dirname(paths.dirname(entry));
+}
+
+const STANDARD_CHANNELS: readonly AgentUpdateChannel[] = ['stable', 'latest', 'next', 'alpha', 'beta'];
+
+export function computeInstallationCapabilities(
+  provider: AgentProvider,
+  classification: Pick<InstallationClassification, 'owner' | 'capability' | 'package_name'>,
+  channelVersions?: Record<string, string> | null,
+): { supported_channels: AgentUpdateChannel[]; supports_version_pin: boolean } {
+  if (classification.capability !== 'auto_update') {
+    return { supported_channels: [], supports_version_pin: false };
+  }
+  if (provider === 'claude' && classification.owner === 'native_self_updater') {
+    return { supported_channels: ['stable', 'latest', 'next'], supports_version_pin: true };
+  }
+  if (provider === 'grok' && classification.owner === 'native_self_updater') {
+    return { supported_channels: ['stable', 'alpha'], supports_version_pin: true };
+  }
+  if (provider === 'codex' && classification.owner === 'standalone_versioned') {
+    return { supported_channels: ['latest', 'alpha'], supports_version_pin: true };
+  }
+  if (provider === 'minimax' && classification.owner === 'npm_prefix') {
+    const discovered = STANDARD_CHANNELS.filter((ch) => Boolean(channelVersions?.[ch]));
+    return {
+      supported_channels: discovered.length ? discovered : ['latest'],
+      supports_version_pin: true,
+    };
+  }
+  if (isPackageOwner(classification.owner)) {
+    if (provider === 'claude') return { supported_channels: ['stable', 'latest', 'next'], supports_version_pin: true };
+    if (provider === 'codex') return { supported_channels: ['latest', 'alpha'], supports_version_pin: true };
+    const discovered = STANDARD_CHANNELS.filter((ch) => Boolean(channelVersions?.[ch]));
+    return {
+      supported_channels: discovered.length ? discovered : ['latest'],
+      supports_version_pin: true,
+    };
+  }
+  return { supported_channels: [], supports_version_pin: false };
+}
+
 export async function classifyLocalInstallation(options: {
   provider: AgentProvider;
   executable: string | null;
   executableArgs: readonly string[];
   resolvedPath: string | null;
   platform?: NodeJS.Platform;
+  configDir?: string | null;
+  homeDir?: string;
 }): Promise<InstallationClassification> {
   const { provider, executableArgs } = options;
   const platform = options.platform ?? process.platform;
@@ -318,17 +485,9 @@ export async function classifyLocalInstallation(options: {
   if (candidates.some((p) => /\/(?:\.vscode|\.vscode-insiders|\.cursor|\.windsurf|\.antigravity)\/extensions\//i.test(p))) {
     return { ...base, owner: 'vscode_extension', capability: 'managed_externally' };
   }
-  if (provider === 'codex' && /\/Crossnode\/tools\/codex-cli-\d+\.\d+\.\d+(?:[-+][\w.-]+)?\/codex\.exe$/i.test(normalized) && !/\.partial\//i.test(normalized)) {
-    return { ...base, owner: 'standalone_versioned', capability: 'check_only', check_mode: 'npm_registry',
-      package_name: '@openai/codex', install_dir: paths.dirname(real) };
-  }
-  if (!/\/node_modules\//i.test(normalized)) {
-    let git = await findGitRoot(paths.dirname(real));
-    if (!git && provider === 'zcode' && /\.cmd$/i.test(real)) {
-      const repo = paths.join(paths.dirname(real), 'repo');
-      if (await fileExists(paths.join(repo, '.git')) && /%~dp0repo[\\/]/i.test((await readBoundedRegularText(real, 32768).catch(() => null)) ?? '')) git = repo;
-    }
-    if (git) return { ...base, owner: 'source_checkout', capability: 'source_checkout', install_dir: git };
+  if (provider === 'codex' && /\/Crossnode\/tools\/codex-cli-\d+\.\d+\.\d+(?:[-+][\w.-]+)?\/codex(?:\.exe)?$/i.test(normalized) && !/\.partial\//i.test(normalized)) {
+    return { ...base, owner: 'standalone_versioned', capability: 'auto_update', check_mode: 'npm_registry',
+      package_name: '@openai/codex', install_dir: paths.dirname(real), dist_tag: 'latest' };
   }
   if (provider === 'minimax') {
     const prefix = await inspectMinimaxInstallJson(real, platform);
@@ -338,6 +497,23 @@ export async function classifyLocalInstallation(options: {
   if (/\/(?:opt\/homebrew|usr\/local)\/cellar\//i.test(normalized)) return { ...base, owner: 'homebrew', capability: 'managed_externally' };
   const pkg = await inspectPackage(provider, real, platform);
   if (pkg) return { ...base, ...pkg, capability: 'auto_update', check_mode: 'npm_registry' };
+  if (!/\/node_modules\//i.test(normalized)) {
+    let git = await findGitRoot(paths.dirname(real));
+    if (!git && provider === 'zcode' && /\.cmd$/i.test(real)) {
+      const repo = paths.join(paths.dirname(real), 'repo');
+      if (await fileExists(paths.join(repo, '.git')) && /%~dp0repo[\\/]/i.test((await readBoundedRegularText(real, 32768).catch(() => null)) ?? '')) git = repo;
+    }
+    if (git && await isProviderSourceRepo(provider, git)) {
+      const managedSource = provider === 'dsh' || provider === 'zcode';
+      return {
+        ...base,
+        owner: 'source_checkout',
+        capability: managedSource ? 'auto_update' : 'source_checkout',
+        check_mode: 'git_source',
+        install_dir: git,
+      };
+    }
+  }
   if (executableArgs.length || /\/node_modules\/|\/(?:pnpm|pnpm-home|npm)\/[^/]+$|\/\.bun\/bin\/|\.[cm]?js$/i.test(normalized)) return base;
   const managed = provider === 'claude' ? managedClaudeInstallation(entry, platform) : undefined;
   const updateExecutable = managed?.stableExecutable ?? entry;
@@ -345,8 +521,24 @@ export async function classifyLocalInstallation(options: {
   const plan = buildUpdateCommandPlan({ provider, owner: 'native_self_updater', executable: updateExecutable,
     packageName: null, installDir: null, registry: null, exactVersion: null, platform });
   if (!plan) return base;
+  const distTag = provider === 'claude'
+    ? await readClaudeUpdateChannel({ configDir: options.configDir, homeDir: options.homeDir, platform })
+    : provider === 'antigravity'
+      ? 'stable'
+      : base.dist_tag;
+  const checkMode = provider === 'grok'
+    ? 'grok_cli_json'
+    : provider === 'claude'
+      ? 'claude_native_release'
+      : provider === 'antigravity'
+        ? 'antigravity_release'
+        : provider === 'pi'
+          ? 'npm_registry'
+          : 'update_only';
   return { ...base, owner: 'native_self_updater', capability: 'auto_update',
-    check_mode: provider === 'grok' ? 'grok_cli_json' : 'update_only',
+    check_mode: checkMode,
+    package_name: provider === 'pi' ? '@earendil-works/pi-coding-agent' : base.package_name,
+    dist_tag: distTag,
     install_dir: managed?.installationRoot ?? paths.dirname(entry), update_executable: updateExecutable };
 }
 
@@ -377,6 +569,7 @@ export function buildUpdateCommandPlan(options: {
   installDir: string | null;
   registry: string | null;
   distTag?: string | null;
+  targetChannel?: AgentUpdateChannel | null;
   exactVersion: string | null;
   reinstall?: boolean;
   platform?: NodeJS.Platform;
@@ -395,28 +588,52 @@ export function buildUpdateCommandPlan(options: {
     if (owner === 'pnpm_global' && installDir) args.push('--global-dir', installDir);
     const displayCommand = `${executable} ${args.join(' ')}`;
     if (options.registry) args.push('--registry', options.registry);
+    const extraEnv = (owner === 'npm_global' || owner === 'npm_local_dir') && packageName === '@anthropic-ai/claude-code'
+      ? { npm_config_allow_scripts: packageName }
+      : undefined;
     return { executable, args, ...(owner === 'npm_local_dir' && installDir ? { cwd: installDir } : {}),
+      ...(extraEnv ? { extraEnv } : {}),
       displayCommand, targetVersion: exactVersion, inPlace: true };
   }
   const executable = options.updateExecutable ?? options.executable;
   if (!executable) return null;
   if (owner === 'npm_prefix' && provider === 'minimax') {
     if (!/^mcode(?:\.cmd)?$/i.test(pathApi(executable).basename(executable))) return null;
-    return { executable, args: ['update'], displayCommand: 'mcode update', targetVersion: null, inPlace: false };
+    return { executable, args: ['update'], displayCommand: 'mcode update', targetVersion: exactVersion, inPlace: false };
   }
   if (owner !== 'native_self_updater') return null;
   if (provider === 'grok') {
     const args = ['update'];
-    if (options.distTag === 'stable' || options.distTag === 'alpha') args.push(`--${options.distTag}`);
+    const ch = options.targetChannel === 'stable' || options.targetChannel === 'alpha'
+      ? options.targetChannel
+      : options.distTag === 'stable' || options.distTag === 'alpha'
+        ? options.distTag
+        : null;
+    if (ch) args.push(`--${ch}`);
     if (options.reinstall) args.push('--force-reinstall');
     if (exactVersion) args.push('--version', exactVersion);
     return { executable, args, displayCommand: `grok ${args.join(' ')}`, targetVersion: exactVersion, inPlace: true };
   }
-  if (provider === 'antigravity' || provider === 'claude') {
-    const agy = provider === 'antigravity';
-    return { executable, args: ['update'], stripEnvKeys: [agy ? 'AGY_CLI_DISABLE_AUTO_UPDATE' : 'DISABLE_AUTOUPDATER'],
-      displayCommand: agy ? 'agy update' : 'claude update', targetVersion: null,
-      inPlace: agy || !managedClaudeInstallation(executable, platform) };
+  if (provider === 'antigravity') {
+    return { executable, args: ['update'], stripEnvKeys: ['AGY_CLI_DISABLE_AUTO_UPDATE'],
+      displayCommand: 'agy update', targetVersion: null, inPlace: true };
+  }
+  if (provider === 'claude') {
+    const inPlace = !managedClaudeInstallation(executable, platform);
+    if (exactVersion) {
+      const args = options.reinstall ? ['install', '--force', exactVersion] : ['install', exactVersion];
+      return { executable, args, stripEnvKeys: ['DISABLE_AUTOUPDATER'],
+        displayCommand: `claude ${args.join(' ')}`, targetVersion: exactVersion, inPlace };
+    }
+    if (options.targetChannel === 'stable' || options.targetChannel === 'latest') {
+      const args = options.reinstall
+        ? ['install', '--force', options.targetChannel]
+        : ['install', options.targetChannel];
+      return { executable, args, stripEnvKeys: ['DISABLE_AUTOUPDATER'],
+        displayCommand: `claude ${args.join(' ')}`, targetVersion: null, inPlace };
+    }
+    return { executable, args: ['update'], stripEnvKeys: ['DISABLE_AUTOUPDATER'],
+      displayCommand: 'claude update', targetVersion: null, inPlace };
   }
   if (provider === 'pi') {
     return { executable, args: ['update', 'self', '--no-approve'], displayCommand: 'pi update self --no-approve',

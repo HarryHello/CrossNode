@@ -419,6 +419,12 @@
                     "$ref": "#/components/schemas/conversations.interjection.send_now"
                   },
                   {
+                    "$ref": "#/components/schemas/conversations.interjection.flush"
+                  },
+                  {
+                    "$ref": "#/components/schemas/conversations.interjection.take_back"
+                  },
+                  {
                     "$ref": "#/components/schemas/conversations.goal.get"
                   },
                   {
@@ -492,6 +498,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/conversations.unread_counts"
+                  },
+                  {
+                    "$ref": "#/components/schemas/conversations.activity"
                   },
                   {
                     "$ref": "#/components/schemas/conversations.list_archived"
@@ -774,6 +783,42 @@
                   },
                   {
                     "$ref": "#/components/schemas/extension_bindings.history"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.list"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.install"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.create"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.set_enabled"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.reload"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.update"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.remove"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.call"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.market.source.get"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.market.source.set"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.market.list"
+                  },
+                  {
+                    "$ref": "#/components/schemas/plugins.market.preview"
                   },
                   {
                     "$ref": "#/components/schemas/appearances.get"
@@ -1248,6 +1293,15 @@
                   },
                   {
                     "$ref": "#/components/schemas/subagents.list"
+                  },
+                  {
+                    "$ref": "#/components/schemas/subagents.swarm.get"
+                  },
+                  {
+                    "$ref": "#/components/schemas/subagents.turn.get"
+                  },
+                  {
+                    "$ref": "#/components/schemas/subagents.family.get"
                   },
                   {
                     "$ref": "#/components/schemas/subagents.get"
@@ -5442,6 +5496,90 @@
           }
         }
       },
+      "conversations.interjection.flush": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "conversations.interjection.flush"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "conversation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "interrupt": {
+                "type": "string",
+                "enum": [
+                  "always",
+                  "if_unsteerable"
+                ]
+              },
+              "session_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "conversation_id",
+              "interrupt"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "conversations.interjection.take_back": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "conversations.interjection.take_back"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "conversation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
       "conversations.goal.get": {
         "type": "object",
         "required": [
@@ -7350,6 +7488,47 @@
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {},
+            "additionalProperties": false
+          }
+        }
+      },
+      "conversations.activity": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "conversations.activity"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "session_ids": {
+                "minItems": 1,
+                "maxItems": 100,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                }
+              }
+            },
+            "required": [
+              "session_ids"
+            ],
             "additionalProperties": false
           }
         }
@@ -9521,10 +9700,16 @@
                 ]
               },
               "max_active_workers": {
-                "default": 6,
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 32
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "authorized_slots": {
                 "default": [],
@@ -9629,7 +9814,6 @@
               "attachments",
               "permission_ceiling",
               "base_mode",
-              "max_active_workers",
               "authorized_slots"
             ],
             "additionalProperties": false
@@ -14653,6 +14837,457 @@
             "required": [
               "id",
               "limit"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.list": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.list"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.install": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.install"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              }
+            },
+            "required": [
+              "source"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.create": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.create"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "directory": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.set_enabled": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.set_enabled"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "enabled"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.reload": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.reload"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.update": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.update"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.remove": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.remove"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.call": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.call"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "method": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "params": {}
+            },
+            "required": [
+              "id",
+              "method"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.market.source.get": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.market.source.get"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.market.source.set": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.market.source.set"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "source": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "source"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.market.list": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.market.list"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "refresh": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "plugins.market.preview": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "plugins.market.preview"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              }
+            },
+            "required": [
+              "id"
             ],
             "additionalProperties": false
           }
@@ -20308,6 +20943,20 @@
               "reinstall": {
                 "default": false,
                 "type": "boolean"
+              },
+              "target_channel": {
+                "type": "string",
+                "enum": [
+                  "stable",
+                  "latest",
+                  "next",
+                  "alpha",
+                  "beta"
+                ]
+              },
+              "target_version": {
+                "type": "string",
+                "pattern": "^\\d{1,4}\\.\\d{1,4}\\.\\d{1,4}(?:-[A-Za-z0-9.-]{1,60})?$"
               }
             },
             "required": [
@@ -22099,6 +22748,17 @@
                   }
                 ]
               },
+              "bootstrap_command": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "on_bootstrap_failure": {
                 "type": "string",
                 "enum": [
@@ -22458,7 +23118,8 @@
                 "type": "string",
                 "enum": [
                   "merge",
-                  "squash"
+                  "squash",
+                  "ff-only"
                 ]
               },
               "commit_message": {
@@ -24933,6 +25594,9 @@
                         "default": false,
                         "type": "boolean"
                       },
+                      "mcp_only_native_tools": {
+                        "type": "boolean"
+                      },
                       "ephemeral_dsh_home": {
                         "type": "string",
                         "minLength": 1,
@@ -24959,11 +25623,6 @@
                   "swarm_id": {
                     "type": "string",
                     "pattern": "^[a-zA-Z0-9_-]{1,100}$"
-                  },
-                  "swarm_max_active_workers": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 64
                   },
                   "agent_profile_id": {
                     "type": "string",
@@ -25615,6 +26274,9 @@
                         "default": false,
                         "type": "boolean"
                       },
+                      "mcp_only_native_tools": {
+                        "type": "boolean"
+                      },
                       "ephemeral_dsh_home": {
                         "type": "string",
                         "minLength": 1,
@@ -25641,11 +26303,6 @@
                   "swarm_id": {
                     "type": "string",
                     "pattern": "^[a-zA-Z0-9_-]{1,100}$"
-                  },
-                  "swarm_max_active_workers": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 64
                   }
                 },
                 "required": [
@@ -25950,6 +26607,16 @@
                   "minLength": 1,
                   "maxLength": 80
                 }
+              },
+              "stream_events": {
+                "type": "string",
+                "enum": [
+                  "all",
+                  "usage"
+                ]
+              },
+              "exclude_subagents": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -26653,6 +27320,9 @@
               "workspace_jailed": {
                 "type": "boolean"
               },
+              "allow_external_read": {
+                "type": "boolean"
+              },
               "swarm": {
                 "type": "object",
                 "properties": {
@@ -27109,6 +27779,146 @@
           }
         }
       },
+      "subagents.swarm.get": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "subagents.swarm.get"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "swarm_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "project_id",
+              "swarm_id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "subagents.turn.get": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "subagents.turn.get"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "session_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "filter": {
+                "default": "all",
+                "type": "string",
+                "enum": [
+                  "all",
+                  "running",
+                  "issue"
+                ]
+              },
+              "limit": {
+                "default": 5,
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000
+              }
+            },
+            "required": [
+              "project_id",
+              "session_id",
+              "filter",
+              "limit"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "subagents.family.get": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "subagents.family.get"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "subagent_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "project_id",
+              "subagent_id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
       "subagents.get": {
         "type": "object",
         "required": [
@@ -27502,6 +28312,7 @@
                       "memory_list",
                       "memory_read",
                       "memory_upsert",
+                      "memory_archive",
                       "memory_revert"
                     ]
                   },
@@ -28949,6 +29760,11 @@
                 "type": "string",
                 "maxLength": 400
               },
+              "expected_rev": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
               "source_kind": {
                 "type": "string",
                 "enum": [
@@ -29009,6 +29825,11 @@
               "entry_id": {
                 "type": "string",
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "expected_rev": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
               },
               "reason": {
                 "type": "string",
@@ -29115,6 +29936,11 @@
                 "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
               },
               "target_rev": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "expected_rev": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -29392,6 +30218,8 @@
     "conversations.interjection.pause",
     "conversations.interjection.edit",
     "conversations.interjection.send_now",
+    "conversations.interjection.flush",
+    "conversations.interjection.take_back",
     "conversations.goal.get",
     "conversations.goal.set",
     "conversations.goal.update",
@@ -29417,6 +30245,7 @@
     "conversations.fork",
     "conversations.list",
     "conversations.unread_counts",
+    "conversations.activity",
     "conversations.list_archived",
     "conversations.list_deleted",
     "conversations.update",
@@ -29511,6 +30340,18 @@
     "extension_bindings.update",
     "extension_bindings.archive",
     "extension_bindings.history",
+    "plugins.list",
+    "plugins.install",
+    "plugins.create",
+    "plugins.set_enabled",
+    "plugins.reload",
+    "plugins.update",
+    "plugins.remove",
+    "plugins.call",
+    "plugins.market.source.get",
+    "plugins.market.source.set",
+    "plugins.market.list",
+    "plugins.market.preview",
     "appearances.get",
     "appearances.list",
     "appearances.set",
@@ -29669,6 +30510,9 @@
     "questions.respond",
     "questions.cancel",
     "subagents.list",
+    "subagents.swarm.get",
+    "subagents.turn.get",
+    "subagents.family.get",
     "subagents.get",
     "subagents.stop",
     "pending.summary",

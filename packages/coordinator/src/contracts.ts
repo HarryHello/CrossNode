@@ -1,6 +1,7 @@
 import { nativePermissionAuthoritySchema } from '../../contracts/src/permissions.ts';
 import { z } from 'zod';
 import { attachmentTransportLimits } from '../../agent-host/src/image-input.ts';
+import { turnSubagentFilterSchema } from '../../contracts/src/native-subagents.ts';
 import { userAnswersSchema } from '../../contracts/src/user-input.ts';
 import { elicitationResponseSchema } from '../../contracts/src/elicitation.ts';
 import { dashboardProcedures } from './dashboard-contracts.ts';
@@ -64,6 +65,7 @@ import {
 } from '../../agent-host/src/profile.ts';
 import { connectionProcedures } from '../../connection-service/src/protocol.ts';
 import { extensionProcedures } from '../../extensions/src/contracts.ts';
+import { pluginProcedures } from './plugin-contracts.ts';
 import { teamProcedures } from '../../teams/src/contracts.ts';
 import { squadProcedures } from '../../squads/src/contracts.ts';
 import { feedbackProcedures } from '../../squads/src/feedback-contracts.ts';
@@ -147,6 +149,7 @@ export const procedures = {
     ),
   ...connectionProcedures,
   ...extensionProcedures,
+  ...pluginProcedures,
   ...teamProcedures,
   ...squadProcedures,
   ...feedbackProcedures,
@@ -241,6 +244,11 @@ export const procedures = {
       installation_keys: z.array(z.string().min(1).max(200)).min(1),
       skip_busy: z.boolean().default(true),
       reinstall: z.boolean().default(false),
+      target_channel: z.enum(['stable', 'latest', 'next', 'alpha', 'beta']).optional(),
+      target_version: z
+        .string()
+        .regex(/^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[A-Za-z0-9.-]{1,60})?$/)
+        .optional(),
     })
     .strict(),
   'agent_updates.get': z.object({ id }).strict(),
@@ -388,6 +396,7 @@ export const procedures = {
     subproject_checkout_mode: z.enum(['full', 'sparse_subproject']).optional(),
     auto_seed_ignored_paths: z.array(z.string().min(1).max(500)).max(50).optional(),
     bootstrap_command_profile_id: id.nullable().optional(),
+    bootstrap_command: z.string().max(4000).nullable().optional(),
     on_bootstrap_failure: z.enum(['degrade', 'fail']).optional(),
     primary_write_policy: z.enum(['parallel', 'exclusive']).optional(),
     default_work_location: z.enum(['primary', 'new_worktree']).optional(),
@@ -418,7 +427,7 @@ export const procedures = {
   }),
   'workspaces.merge': project.extend({
     workspace_id: id,
-    mode: z.enum(['merge', 'squash']).default('merge'),
+    mode: z.enum(['merge', 'squash', 'ff-only']).default('merge'),
     commit_message: z.string().trim().min(1).max(2000).optional(),
     delete_after: z.boolean().default(false),
     idempotency_key: id,
@@ -563,6 +572,10 @@ export const procedures = {
       limit: z.number().int().min(1).max(200).default(100),
       latest: z.boolean().default(false),
       exclude_kinds: z.array(z.string().min(1).max(80)).max(20).optional(),
+      /** 'usage' leaves out the text deltas of a stream and keeps the frames that carry token counts. */
+      stream_events: z.enum(['all', 'usage']).optional(),
+      /** Leaves out what subagents report about themselves; `native_subagents.*` serves that. */
+      exclude_subagents: z.boolean().optional(),
     })
     .strict(),
   'projects.list': z.object({}).strict(),
@@ -611,6 +624,7 @@ export const procedures = {
     checkout_id: id.optional(),
     lease_epoch: z.number().int().positive().optional(),
     workspace_jailed: z.boolean().optional(),
+    allow_external_read: z.boolean().optional(),
     swarm: swarmGrantSchema.optional(),
   }),
   'grants.revoke': project.extend({ grant_id: id }),
@@ -625,6 +639,13 @@ export const procedures = {
   'questions.respond': project.extend({ question_id: id, response: elicitationResponseSchema }),
   'questions.cancel': project.extend({ question_id: id }),
   'subagents.list': project.extend({ conversation_id: id.optional(), team_id: id.optional() }),
+  'subagents.swarm.get': project.extend({ swarm_id: id }),
+  'subagents.turn.get': project.extend({
+    session_id: id,
+    filter: turnSubagentFilterSchema.default('all'),
+    limit: z.number().int().min(1).max(1000).default(5),
+  }),
+  'subagents.family.get': project.extend({ subagent_id: id }),
   'subagents.get': project.extend({
     subagent_id: id,
     before: z.number().int().positive().optional(),

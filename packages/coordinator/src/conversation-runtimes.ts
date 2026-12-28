@@ -12,6 +12,7 @@ import { CrossnodeError, fail, publicError } from '../../contracts/src/index.ts'
 import { readRuntimeStopDiagnostic, type RuntimeStopDiagnostic, type RuntimeStopResult } from '../../contracts/src/runtime-stop-diagnostic.ts';
 import { RuntimeStopVerificationError } from './remote-runtime-stop-verification.ts';
 import { hash, canonical } from '../../p0-host/src/hash.ts';
+import { inside } from '../../p0-host/src/files.ts';
 import type { Host } from '../../p0-host/src/host.ts';
 import { localAgentExecution, localAgentSupervisorPath, linuxSupervisorIdentity, observePosixRuntime, type LocalProcessIdentity as ProcessIdentity } from './local-agent-execution.ts';
 import { hasWindowsSysHelper, sysHelperProcessIdentity } from '../../platform/src/windows-syshelper.ts';
@@ -28,7 +29,7 @@ import { releaseDshLease } from '../../agent-host/src/dsh.ts';
 import { runtimeBootIdentity } from '../../agent-host/src/runtime-lease.ts';
 import type { RuntimeBootIdentity } from '../../agent-host/src/runtime-lease.ts';
 import type { AgentRuntimeSnapshot } from './agent-runtime.ts';
-import { antigravityLiveRuntimeHash, claudeLiveRuntimeHash, codexLiveRuntimeHash, minimaxLiveRuntimeHash, zcodeLiveRuntimeHash, grokLiveRuntimeHash, piLiveRuntimeHash } from './agent-runtime.ts';
+import { antigravityLiveRuntimeHash, claudeLiveRuntimeHash, codexLiveRuntimeHash, historyLiveRuntimeHash, minimaxLiveRuntimeHash, zcodeLiveRuntimeHash, grokLiveRuntimeHash, piLiveRuntimeHash } from './agent-runtime.ts';
 import type { SessionInput } from './sessions.ts';
 import { onboardingCommand } from './onboarding-remote.ts';
 import { Nodes, durableNodeRuntimeMatches, nodeControlBinding, nodeRuntimeHash, remoteCommand, sameRemoteExecutionUser, shellQuote, windowsFramedNodeStdinCommand } from './nodes.ts';
@@ -145,14 +146,31 @@ function residentQuotaKey(
     }),
   );
 }
-type LocalRecoveryInput = { expected_lease_sha256?: string; node_id: string; provider: string; runtime_directory: string; dsh_home?: string };
-type ProcessObservation = { supervisor: ProcessIdentity | null; matching_workers: number };
+export interface OwnedRuntimeStopProof {
+  session_id: string;
+  node_id: string;
+  provider: string;
+  runtime_directory: string;
+  lease_sha256: string;
+}
+type LocalRecoveryInput = { expected_lease_sha256?: string; node_id: string; provider: string; runtime_directory: string; dsh_home?: string;
+  /** Legacy records have no owner identity, so their scan also covers the directory and unreadable processes. */
+  full_scan?: boolean };
+type ProcessObservation = {
+  supervisor: ProcessIdentity | null;
+  matching_workers: number;
+  incomplete?: boolean;
+  self_observed?: boolean;
+  incomplete_candidates?: number;
+};
 type LocalRuntimeOwner = { version: 1; directory: string; provider: string; lease: string;
   dsh_home?: string; boot: RuntimeBootIdentity; supervisor: ProcessIdentity };
 type RecoveryDependencies = {
   bootIdentity?: () => Promise<RuntimeBootIdentity | null>;
   observe?: (input: LocalRecoveryInput, pid?: number) => Promise<ProcessObservation>;
   expectedLease?: string;
+  allowCleanedLegacy?: boolean;
+  platform?: NodeJS.Platform;
 };
 
 const samePath = (left: unknown, right: string) => typeof left === 'string' &&
@@ -161,7 +179,7 @@ const samePath = (left: unknown, right: string) => typeof left === 'string' &&
 const sameMachine = (left: RuntimeBootIdentity | undefined, right: RuntimeBootIdentity) =>
   left?.source === right.source && left.machine_id === right.machine_id;
 
-async function recoveryJson(file: string, maxBytes = 8192): Promise<any | null> {
+async function recoveryJsonWithHash(file: string, maxBytes = 8192): Promise<{ value: any; sha256: string } | null> {
   const stat = await fs.lstat(file).catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
@@ -169,7 +187,13 @@ async function recoveryJson(file: string, maxBytes = 8192): Promise<any | null> 
   if (!stat) return null;
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > maxBytes)
     throw new Error('Invalid runtime recovery record.');
-  return JSON.parse(await fs.readFile(file, 'utf8'));
+  const text = await fs.readFile(file, 'utf8');
+  return { value: JSON.parse(text), sha256: createHash('sha256').update(text, 'utf8').digest('hex') };
+}
+
+async function recoveryJson(file: string, maxBytes = 8192): Promise<any | null> {
+  const read = await recoveryJsonWithHash(file, maxBytes);
+  return read ? read.value : null;
 }
 
 /** The home lease belongs to an earlier runtime, not necessarily the new
@@ -251,19 +275,29 @@ async function observeLocalRuntime(input: LocalRecoveryInput, pid?: number): Pro
   if (process.platform !== 'win32') throw new Error('Local runtime process evidence is unavailable.');
   // Query only: a reused PID never selects a process to stop. Arguments are data
   // in a private child environment, not interpolated PowerShell source.
+  // Do not name a variable $matches here: every successful -match overwrites it.
   const { stdout } = await execute('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; $ErrorActionPreference='Stop'; $q=$env:CROSSNODE_RUNTIME_RECOVERY_QUERY|ConvertFrom-Json; $all=@(Get-CimInstance Win32_Process -ErrorAction Stop); $owner=@($all|Where-Object {$_.ProcessId -eq $q.pid}); $identity=$null; if($owner.Count -eq 1){$p=$owner[0]; $identity=@{pid=[int]$p.ProcessId;created_at=$p.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture);executable=$p.ExecutablePath}}; $needles=@($q.bootstrap,$q.home)|Where-Object {$_}; $matches=@($all|Where-Object {$line=$_.CommandLine; if(!$line){return $false}; $line=$line.Replace('/','\\'); foreach($needle in $needles){if($line.IndexOf($needle.Replace('/','\\'),[StringComparison]::OrdinalIgnoreCase) -ge 0){return $true}}; return $false}); @{supervisor=$identity;matching_workers=$matches.Count}|ConvertTo-Json -Depth 4 -Compress",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; $ErrorActionPreference='Stop'; $q=$env:CROSSNODE_RUNTIME_RECOVERY_QUERY|ConvertFrom-Json; $all=@(Get-CimInstance Win32_Process -ErrorAction Stop); $self=@($all|Where-Object {$_.ProcessId -eq $q.selfPid}); $selfObserved=($self.Count -eq 1); $selfSession=if($selfObserved){[int]$self[0].SessionId}else{-1}; $owner=@($all|Where-Object {$_.ProcessId -eq $q.pid}); $identity=$null; if($owner.Count -eq 1){$p=$owner[0]; $identity=@{pid=[int]$p.ProcessId;created_at=$p.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture);executable=$p.ExecutablePath}}; $needles=@($q.bootstrap,$q.home)|Where-Object {$_}; $dir=if($q.full -and $q.directory){$q.directory.Replace('/','\\').TrimEnd('\\')}else{''}; $candidateRe='^(?:crossnode(?:-agent-process)?|node(?:js)?|codex|claude|dsh|deepseek|antigravity|agy|gemini|mcode|minimax|zcode|grok|pi)(?:\\.exe)?$|^(?:crossnode|node|codex|claude|dsh|deepseek|antigravity|agy|gemini|mcode|minimax|zcode|grok|pi)[-_.]'; $hits=0; $incomplete=0; foreach($proc in $all){if($q.full -and [int]$proc.ProcessId -eq [int]$q.selfPid){continue}; $line=$proc.CommandLine; if(!$line){if($q.full -and $selfObserved -and [int]$proc.SessionId -eq $selfSession){$name=[string]$proc.Name; if(!$name -and $proc.ExecutablePath){$name=[IO.Path]::GetFileName([string]$proc.ExecutablePath)}; if(!$name -or ($name -match $candidateRe)){$incomplete++}}; continue}; $norm=$line.Replace('/','\\'); $hit=$false; foreach($needle in $needles){if($norm.IndexOf($needle.Replace('/','\\'),[StringComparison]::OrdinalIgnoreCase) -ge 0){$hit=$true; break}}; if(!$hit -and $dir){$idx=$norm.IndexOf($dir,[StringComparison]::OrdinalIgnoreCase); while($idx -ge 0){$end=$idx+$dir.Length; if($end -eq $norm.Length -or $norm[$end] -in @('\\',' ','\"','''')){$hit=$true; break}; $idx=$norm.IndexOf($dir,$idx+1,[StringComparison]::OrdinalIgnoreCase)}}; if($hit){$hits++}}; @{supervisor=$identity;matching_workers=$hits;self_observed=$selfObserved;incomplete_candidates=$incomplete}|ConvertTo-Json -Depth 4 -Compress",
   ], { windowsHide: true, timeout: 5000, maxBuffer: 4096, encoding: 'utf8',
-    env: { ...process.env, CROSSNODE_RUNTIME_RECOVERY_QUERY: JSON.stringify({ pid: pid ?? -1,
-      bootstrap: path.join(input.runtime_directory, 'runtime-bootstrap.json'), home: input.dsh_home }) } });
+    env: { ...process.env, CROSSNODE_RUNTIME_RECOVERY_QUERY: JSON.stringify({ pid: pid ?? -1, selfPid: process.pid, full: input.full_scan === true,
+      bootstrap: path.join(input.runtime_directory, 'runtime-bootstrap.json'),
+      directory: path.resolve(input.runtime_directory), home: input.dsh_home }) } });
   const observation = JSON.parse(stdout.trim());
   if (!Number.isInteger(observation.matching_workers) || observation.matching_workers < 0 ||
+      typeof observation.self_observed !== 'boolean' ||
+      !Number.isInteger(observation.incomplete_candidates) || observation.incomplete_candidates < 0 ||
       (observation.supervisor !== null && (!Number.isInteger(observation.supervisor?.pid) ||
         typeof observation.supervisor?.created_at !== 'string' ||
         !Number.isFinite(Date.parse(observation.supervisor.created_at)))))
     throw new Error('Invalid process evidence.');
-  return observation;
+  return {
+    supervisor: observation.supervisor,
+    matching_workers: observation.matching_workers,
+    self_observed: observation.self_observed,
+    incomplete_candidates: observation.incomplete_candidates,
+    incomplete: !observation.self_observed || observation.incomplete_candidates > 0,
+  };
 }
 
 /** Called only for an explicit continuation/start, never a read request. No model
@@ -276,8 +310,11 @@ export async function verifyLocalRuntimeStopped(input: LocalRecoveryInput, deps:
   try {
     const boot = await (deps.bootIdentity ?? runtimeBootIdentity)();
     if (!boot) return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
-    const owner = await recoveryJson(path.join(input.runtime_directory, ownerFilename)) as LocalRuntimeOwner | null;
-    const bootstrap = await recoveryJson(path.join(input.runtime_directory, 'runtime-bootstrap.json'));
+    const ownerFile = path.join(input.runtime_directory, ownerFilename);
+    const bootstrapFile = path.join(input.runtime_directory, 'runtime-bootstrap.json');
+    const owner = await recoveryJson(ownerFile) as LocalRuntimeOwner | null;
+    const bootstrapRecord = await recoveryJsonWithHash(bootstrapFile);
+    const bootstrap = bootstrapRecord?.value ?? null;
     if (!bootstrap || bootstrap.parent_stdin !== (boot.source !== 'windows') || !samePath(bootstrap.runtime_directory, input.runtime_directory) ||
         !/^[a-f0-9]{48}$/.test(bootstrap.control_lease ?? '') ||
         (deps.expectedLease!==undefined && bootstrap.control_lease!==deps.expectedLease))
@@ -295,11 +332,11 @@ export async function verifyLocalRuntimeStopped(input: LocalRecoveryInput, deps:
         return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
       if (observed.matching_workers || (owner.boot.id === boot.id && sameProcessInstance(owner.supervisor, observed.supervisor)))
         return { stopped: false, reason: 'RUNTIME_STILL_RUNNING' };
-    } else {
+    } else if (input.provider === 'dsh') {
       // Older local DSH workers recorded the exact command/lease/home and boot,
       // but no process identity. Absence must cover both the owned bootstrap and
       // every worker using this adapter home, not a guessed/saved PID.
-      if (input.provider !== 'dsh' || !input.dsh_home || !sameMachine(bootstrap.local_boot_identity, boot))
+      if (!input.dsh_home || !sameMachine(bootstrap.local_boot_identity, boot))
         return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
       const command = await recoveryJson(path.join(input.runtime_directory, 'runtime-command-' + lease + '.json'), 64 * 1024 * 1024);
       if (command?.input?.provider !== 'dsh' || command.input.dsh_lease_id !== lease ||
@@ -307,6 +344,30 @@ export async function verifyLocalRuntimeStopped(input: LocalRecoveryInput, deps:
         return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
       if ((await (deps.observe ?? observeLocalRuntime)(input)).matching_workers)
         return { stopped: false, reason: 'RUNTIME_STILL_RUNNING' };
+    } else {
+      // Legacy cleaned local Windows non-DSH sessions had runtime-owner.json removed
+      // by drop() before stop proofs were persisted. Only allow when the coordinator
+      // explicitly proves session.cleaned_up with no newer/active sibling in this directory.
+      if (deps.allowCleanedLegacy !== true || (deps.platform ?? process.platform) !== 'win32')
+        return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
+      if (bootstrap.local_boot_identity !== undefined && !sameMachine(bootstrap.local_boot_identity, boot))
+        return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
+      const scan = () => (deps.observe ?? observeLocalRuntime)({ ...input, full_scan: true });
+      let observed = await scan();
+      if (!observed.matching_workers && observed.incomplete !== false) {
+        // An unrelated process that is just exiting has no readable command line. Look once more.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        observed = await scan();
+      }
+      if (observed.matching_workers)
+        return { stopped: false, reason: 'RUNTIME_STILL_RUNNING' };
+      if (observed.incomplete !== false)
+        return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
+      const ownerAfter = await recoveryJson(ownerFile);
+      const bootstrapAfter = await recoveryJsonWithHash(bootstrapFile);
+      if (ownerAfter || !bootstrapAfter || bootstrapAfter.sha256 !== bootstrapRecord?.sha256 ||
+          bootstrapAfter.value?.control_lease !== lease)
+        return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
     }
     const released = input.provider === 'dsh' && input.dsh_home
       ? await releaseDshLease(input.dsh_home, lease) : false;
@@ -561,6 +622,10 @@ interface Transport {
 }
 type NativeMcpReceipt=NativeMcpStatusResult|NativeMcpReconnectResult|NativeMcpReloadResult|NativeMcpOAuthResult;
 interface Entry {
+  /** Diagnostics only: why this process ended, and hashes of what it was launched with. */
+  retireReason?: string;
+  retireChanged?: string[];
+  bindingParts?: Record<string, string>;
   idleRetirement?: Promise<boolean>;
   observerConnected?: boolean;
   idleRetirementSupported?: boolean;
@@ -601,6 +666,15 @@ interface Entry {
   quotaSupported?: boolean;
   quotaBindingKey?: string;
   quotaRequests?: Map<string, { sessionId: string; resolve: (value: QuotaReaderResult | null) => void; finish: (value: QuotaReaderResult | null) => void; timer: NodeJS.Timeout }>;
+  residentForkSupported?: boolean;
+  forkRequests?: Map<
+    string,
+    {
+      sessionId: string;
+      nativeId: string;
+      finish: (value: { ok: true; native_session_id: string } | { ok: false; code: string; message: string } | null) => void;
+    }
+  >;
   durable?: boolean;
   durableTurn?: DurableTurnRecord;
   key: string;
@@ -664,19 +738,21 @@ async function waitForWorkerReady(entry: Entry) {
   try { await entry.ready; } finally { clearTimeout(timer); }
 }
 
-type ClaudeHistoryTarget = {source:string; native:string; directory:string};
+type HistoryTarget = {source:string; native:string; directory:string};
 interface FreshPreparation {
   provider: string;
   reservedBy?: string;
-  codexThread?: 'new' | ClaudeHistoryTarget;
+  codexThread?: 'new' | HistoryTarget;
   codexRevision?: number;
-  history?: ClaudeHistoryTarget;
+  history?: HistoryTarget;
   codexProfileId?: string;
   codexRoute?: string;
   node: string;
   mode: 'fresh' | 'resume';
   directory: string;
   profile: string;
+  /** Resumed history only: the launch key without choices that switch at send. */
+  liveProfile?: string;
   controls: string;
   claimed: boolean;
   expiresAt: number;
@@ -714,6 +790,16 @@ export function defaultResidentCapacity(totalMemoryBytes = os.totalmem()): numbe
   return 8;
 }
 
+/** Each node keeps its most recently used chats resident without a time limit: the open one plus three.
+ * Up to four more idle chats may stay until their idle timeout. Running processes use neither allowance. */
+export const CORE_RESIDENTS = 4;
+export const EXTRA_IDLE_RESIDENTS = 4;
+/** Remote workers exit on their own idle deadline (10 minutes at the shortest), so a Host that
+ * disappears cannot leak them. Core ones are touched well inside it. */
+const CORE_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
+export type ResidentRetirement = { conversation_id: string; node_id: string; provider: string; reason: string;
+  idle_ms: number; unused: boolean; changed?: string[] };
+
 /** Owns resident conversation processes; grants and scheduler slots remain per turn. */
 export class ConversationRuntimes {
   /** Only a system route has a key. This lookup never starts or awaits network work. */
@@ -737,6 +823,7 @@ export class ConversationRuntimes {
   retainedDurableRuntime?: (conversationId: string, nodeId: string, directory: string) => RetainedDurableRuntime | undefined;
   onDurableRuntimeRetired?: (record: DurableTurnRecord) => void;
   onOwnedDurableRuntimeStopped?: (record: DurableTurnRecord) => void;
+  onOwnedRuntimeStopped?: (proof: OwnedRuntimeStopProof) => boolean;
   nodeMemoryBytes?: (nodeId: string) => { total_bytes: number; available_bytes: number } | undefined;
   isSidecarConversation?: (conversationId: string) => boolean;
   /** Lower score is evicted first on warm-pool capacity overflow; 0 is default for ordinary chats. */
@@ -749,6 +836,8 @@ export class ConversationRuntimes {
   /** Persisted local DSH directories supplied by the owning coordinator. */
   localDshRecoveryDirectories?: (home:string)=>string[];
   onDashboard?: (sessionId: string, payload: unknown) => void;
+  /** Explains later cold starts. Never carries prompts, paths or environment values. */
+  onResidentRetired?: (retirement: ResidentRetirement) => void;
   onNativeTitle?: (sessionId: string, payload: { title: string; native_session_id: string; native_title_source?: 'provider' }) => void;
   onElicitationCompleted?: (scope:{projectId:string;nodeId:string;directory:string;leaseDigest:string},frame:unknown)=>void;
   onControlTiming?: (conversationId: string, timing: Parameters<RemoteControlTimingListener>[0]) => void;
@@ -794,6 +883,10 @@ export class ConversationRuntimes {
   private closed = false;
   private nodes: Nodes;
   private capacity: number;
+  /** Local RAM says nothing about a remote node; those are bounded by their own memory. */
+  private remoteCapacity: number;
+  private coreResidents: number;
+  private coreTimer: ReturnType<typeof setInterval>;
   private configuredLocalIdleTimeoutMs: number | null;
   private compactJobs:RemoteCompactJobs;
   private verifyRemoteStop(input: LocalRecoveryInput, signal?: AbortSignal) { return verifyRemoteRuntimeStopped(this.nodes, input, signal); }
@@ -839,12 +932,43 @@ export class ConversationRuntimes {
   nodeResidentCapacity(nodeId: string): number {
     if (nodeId === 'local') return this.capacity;
     const mem = this.nodeMemoryBytes?.(nodeId);
-    if (!mem || mem.total_bytes <= 0) return this.capacity;
+    if (!mem || mem.total_bytes <= 0) return this.remoteCapacity;
     const gib = mem.total_bytes / (1024 * 1024 * 1024);
-    if (gib <= 2.5) return Math.min(this.capacity, 2);
-    if (gib <= 4.5) return Math.min(this.capacity, 3);
-    if (gib <= 8.5) return Math.min(this.capacity, 5);
-    return this.capacity;
+    if (gib <= 2.5) return Math.min(this.remoteCapacity, 2);
+    if (gib <= 4.5) return Math.min(this.remoteCapacity, 3);
+    if (gib <= 8.5) return Math.min(this.remoteCapacity, 5);
+    return this.remoteCapacity;
+  }
+  /** A small remote is bounded by all of its processes, running ones included. */
+  private memoryBound(nodeId: string): boolean {
+    return nodeId !== 'local' && this.nodeResidentCapacity(nodeId) < this.remoteCapacity;
+  }
+  /** Idle chats that are not reclaimed by time. Standby Swarm members and side chats never qualify. */
+  private coreKeys(nodeId: string): Set<string> {
+    const capacity = this.nodeResidentCapacity(nodeId);
+    const limit = Math.min(this.coreResidents, this.memoryBound(nodeId) ? Math.max(1, capacity - 1) : capacity);
+    const lastUsed = (entry: Entry) => Math.max(entry.idleAt, entry.selectedAt ?? 0);
+    return new Set([...this.entries.values()]
+      .filter(entry => entry.node === nodeId && entry.alive && !entry.closing && !entry.active && !entry.preparing &&
+        !entry.transportLost && !!entry.lastSessionId && this.evictionScore(entry.key) >= 0)
+      .sort((a, b) => Number(b.key === this.lastSelected) - Number(a.key === this.lastSelected) || lastUsed(b) - lastUsed(a))
+      .slice(0, limit).map(entry => entry.key));
+  }
+  private keepCoreResidents(now = Date.now()) {
+    if (this.closed) return;
+    for (const node of new Set([...this.entries.values()].filter(entry => entry.durable).map(entry => entry.node)))
+      for (const key of this.coreKeys(node)) {
+        const entry = this.entries.get(key);
+        if (entry) this.touchIdle(entry, now, CORE_TOUCH_INTERVAL_MS);
+      }
+  }
+  private reportRetired(entry: Entry) {
+    try {
+      this.onResidentRetired?.({ conversation_id: entry.key, node_id: entry.node, provider: entry.provider,
+        reason: entry.retireReason ?? (this.closed ? 'host_closing' : 'other'),
+        idle_ms: Math.max(0, Date.now() - entry.idleAt), unused: !entry.lastSessionId,
+        ...(entry.retireChanged?.length ? { changed: entry.retireChanged } : {}) });
+    } catch { /* Observability must not affect the runtime or its authority. */ }
   }
   durableIdleTimeoutMs(nodeId: string, conversationId: string): number {
     if (this.isSidecarConversation?.(conversationId)) return 3 * 60 * 1000;
@@ -929,7 +1053,7 @@ export class ConversationRuntimes {
   constructor(
     nodes: Nodes,
     capacity?: number,
-    options?: { localIdleTimeoutMs?: number | null },
+    options?: { localIdleTimeoutMs?: number | null; coreResidents?: number },
   ) {
     this.nodes = nodes;
     nodes.validateRuntimeReadiness=(nodeId,value)=>{
@@ -938,6 +1062,10 @@ export class ConversationRuntimes {
       return client.connected&&client.currentHello?.epoch===value.service_epoch;
     };
     this.capacity = capacity ?? defaultResidentCapacity();
+    this.remoteCapacity = capacity ?? CORE_RESIDENTS + EXTRA_IDLE_RESIDENTS;
+    this.coreResidents = options?.coreResidents ?? CORE_RESIDENTS;
+    this.coreTimer = setInterval(() => this.keepCoreResidents(), 60_000);
+    this.coreTimer.unref();
     this.configuredLocalIdleTimeoutMs =
       options?.localIdleTimeoutMs === undefined
         ? DEFAULT_LOCAL_IDLE_TIMEOUT_MS
@@ -1542,11 +1670,11 @@ export class ConversationRuntimes {
       entry.observerConnected!==false&&this.nodes.live.has(entry.node)&&!this.admissions.has(entry.key)&&
       !this.capacityReservations.has(entry.key)&&!this.freshPreparations.get(entry.key)?.claimed&&
       !entry.mcpOAuthPending?.size&&!entry.accountRequests?.size&&!this.hasPendingControl(entry)&&
-      !entry.mcpMaintenance&&!entry.mcpRequests?.size&&!entry.metadataRequests?.size&&!entry.catalogRequests?.size&&!entry.quotaRequests?.size&&
+      !entry.mcpMaintenance&&!entry.mcpRequests?.size&&!entry.metadataRequests?.size&&!entry.catalogRequests?.size&&!entry.quotaRequests?.size&&!entry.forkRequests?.size&&
       entry.idleRetirementSupported===true&&!!entry.transport?.closeIfIdle&&
       (!entry.lastSessionId||!!entry.completedNativeId);
   }
-  private retireIdle(entry:Entry):Promise<boolean> {
+  private retireIdle(entry:Entry,reason='idle_timeout'):Promise<boolean> {
     if(entry.idleRetirement)return entry.idleRetirement;
     const task=(async()=>{
       // Yield so the reservation is visible to competing input before checking.
@@ -1567,7 +1695,9 @@ export class ConversationRuntimes {
       if(preparation?.directory===entry.directory){clearTimeout(preparation.timer);preparation.abort.abort();this.freshPreparations.delete(entry.key);}
       if(record&&record.session_id===sessionId&&record.conversation_id===entry.key&&
           record.lease_sha256===createHash('sha256').update(entry.lease).digest('hex'))this.onOwnedDurableRuntimeStopped?.(record);
-      if(this.entries.get(entry.key)===entry)this.entries.delete(entry.key);
+      if(this.entries.get(entry.key)===entry){
+        this.entries.delete(entry.key);entry.retireReason=reason;this.reportRetired(entry);
+      }
       if(entry.node!=='local')this.retireSupersededControlClients(entry.node);
       return true;
     })().catch(()=>false).finally(()=>{if(entry.idleRetirement===task)entry.idleRetirement=undefined;});
@@ -1608,11 +1738,12 @@ export class ConversationRuntimes {
       !entry.catalogRequests?.size &&
       !entry.accountRequests?.size &&
       !entry.quotaRequests?.size &&
+      !entry.forkRequests?.size &&
       !this.hasPendingControl(entry) &&
       (!entry.lastSessionId || entry.provider === 'dsh' || !!entry.completedNativeId)
     );
   }
-  private retireLocalIdle(entry: Entry): Promise<boolean> {
+  private retireLocalIdle(entry: Entry, reason = 'idle_timeout'): Promise<boolean> {
     if (entry.idleRetirement) return entry.idleRetirement;
     const task = (async () => {
       // Yield so the reservation is visible to competing input before checking.
@@ -1621,7 +1752,7 @@ export class ConversationRuntimes {
       const permitted = this.canHibernateRuntime?.(this.retirementInput(entry));
       if (!permitted?.allowed || !this.localIdleRetirementEligible(entry)) return false;
       this.clearLocalIdleTimer(entry);
-      await this.drop(entry, true);
+      await this.drop(entry, true, reason);
       return this.entries.get(entry.key) !== entry;
     })()
       .catch(() => false)
@@ -1666,6 +1797,11 @@ export class ConversationRuntimes {
       this.scheduleLocalIdleRetirement(entry, Math.max(10, baseTimeoutMs - elapsed));
       return;
     }
+    const recheckMs = Math.min(60_000, Math.max(50, Math.trunc(baseTimeoutMs / 4)));
+    if (this.coreKeys('local').has(entry.key)) {
+      this.scheduleLocalIdleRetirement(entry, recheckMs);
+      return;
+    }
     const retired = await this.retireLocalIdle(entry);
     if (retired) return;
     if (
@@ -1678,11 +1814,16 @@ export class ConversationRuntimes {
       !this.admissions.has(entry.key) &&
       !entry.idleTimer
     ) {
-      const retryMs = Math.min(60_000, Math.max(50, Math.trunc(baseTimeoutMs / 4)));
-      this.scheduleLocalIdleRetirement(entry, retryMs);
+      this.scheduleLocalIdleRetirement(entry, recheckMs);
     }
   }
-  private effectiveResidentCount(nodeId?: string):number{
+  private effectiveResidentCount(nodeId?: string, idleOnly = false):number{
+    if (idleOnly) {
+      let idle=0;
+      for(const entry of this.entries.values())
+        if((nodeId===undefined||entry.node===nodeId)&&!entry.active&&!entry.preparing)idle++;
+      return idle;
+    }
     if (nodeId === undefined) {
       let reserved=0;
       for(const key of this.capacityReservations)if(!this.entries.has(key))reserved++;
@@ -1730,10 +1871,17 @@ export class ConversationRuntimes {
     );
     this.failedEvictionBackoff.set(entry, { until: now + cooldownMs, failures });
   }
+  private async trimIdleResidents(nodeId:string){
+    const capacity=this.nodeResidentCapacity(nodeId);
+    if(this.memoryBound(nodeId))return this.trimResidentCapacity(capacity,nodeId);
+    // Hosts too small for the core allowance keep their own lower limit.
+    await this.trimResidentCapacity(capacity<CORE_RESIDENTS?capacity:CORE_RESIDENTS+EXTRA_IDLE_RESIDENTS,nodeId,true);
+  }
   /** Retire idle runtimes with bounded parallelism (up to 3) while respecting
    * active capacity reservations so concurrent starts neither over-trim nor
    * collide on the same idle victim. Failed retirements retain recoverable state. */
-  private async trimResidentCapacity(target:number, nodeId?:string){
+  private async trimResidentCapacity(target:number, nodeId?:string, idleOnly=false){
+    const reason=idleOnly||nodeId===undefined?'capacity':'node_memory';
     const TRIM_CONCURRENCY=3;
     const attempted=new WeakSet<Entry>();
     while(!this.closed){
@@ -1746,7 +1894,7 @@ export class ConversationRuntimes {
           inFlightPromises.push(pending);
         }
       }
-      const rawExcess=this.effectiveResidentCount(nodeId)-target;
+      const rawExcess=this.effectiveResidentCount(nodeId,idleOnly)-target;
       if(rawExcess<=0)break;
       const remainingExcess=rawExcess-inFlight;
       if(remainingExcess<=0){
@@ -1755,10 +1903,13 @@ export class ConversationRuntimes {
         continue;
       }
       const batch:Entry[]=[];
+      const core=new Set([...new Set([...this.entries.values()].map(entry=>entry.node))]
+        .filter(node=>nodeId===undefined||node===nodeId).flatMap(node=>[...this.coreKeys(node)]));
       const candidates=[...this.entries.values()]
         .filter(entry=>nodeId===undefined||entry.node===nodeId)
         .map(entry=>({entry,score:this.evictionScore(entry.key),keep:this.retention(entry,now)}))
-        .sort((a,b)=>a.score-b.score || a.keep-b.keep || a.entry.idleAt-b.entry.idleAt)
+        .sort((a,b)=>a.score-b.score || Number(core.has(a.entry.key))-Number(core.has(b.entry.key)) ||
+          a.keep-b.keep || a.entry.idleAt-b.entry.idleAt)
         .map(item=>item.entry);
       for(const entry of candidates){
         if(batch.length>=Math.min(remainingExcess,TRIM_CONCURRENCY))break;
@@ -1784,19 +1935,19 @@ export class ConversationRuntimes {
             if (entry.durable && ((entry.prewarm && !entry.lastSessionId) ||
                 ((entry.idleRetirementSupported === true || entry.provider === 'claude') &&
                   providerCapabilitiesFor(entry.provider)?.idle_retirement === true))) {
-              await this.retireIdle(entry);
+              await this.retireIdle(entry,reason);
             }else if(this.canHibernateRuntime){
               if(entry.node==='local'&&!entry.durable&&providerCapabilitiesFor(entry.provider)?.idle_retirement===true){
-                await this.retireLocalIdle(entry);
+                await this.retireLocalIdle(entry,reason);
               }else{
                 const permitted=this.canHibernateRuntime(this.retirementInput(entry));
                 if(permitted.allowed&&this.entries.get(entry.key)===entry&&!entry.active&&!entry.preparing&&!entry.closing&&
                     !entry.mcpMaintenance&&!this.admissions.has(entry.key)&&!this.capacityReservations.has(entry.key)){
-                  await this.drop(entry);
+                  await this.drop(entry,false,reason);
                 }
               }
             }else{
-              await this.drop(entry);
+              await this.drop(entry,false,reason);
             }
             if(this.entries.get(entry.key)!==entry){
               this.failedEvictionBackoff.delete(entry);
@@ -1826,7 +1977,7 @@ export class ConversationRuntimes {
   private async expireFreshPreparation(conversationId:string,candidate:FreshPreparation){
     if(this.closed||this.freshPreparations.get(conversationId)!==candidate||candidate.claimed||this.admissions.has(conversationId))return;
     const entry=this.entries.get(conversationId);
-    if(entry&&(entry.durable?await this.retireIdle(entry):await this.retireLocalIdle(entry)))return;
+    if(entry&&(entry.durable?await this.retireIdle(entry,'spare_expired'):await this.retireLocalIdle(entry,'spare_expired')))return;
     if(this.closed||this.freshPreparations.get(conversationId)!==candidate||this.admissions.has(conversationId))return;
     // Expiry does not authorize killing a SessionStart hook or native child.
     // Keep the original candidate with staged backoff until its worker acknowledges idle exit.
@@ -1873,11 +2024,14 @@ export class ConversationRuntimes {
     entry.selectedAt = now;
     if (entry.node === 'local') { entry.idleAt = now; return; }
     if (entry.transport?.wakeObserver && this.nodes.live?.has(entry.node)) entry.transport.wakeObserver();
-    // Tell the same idle worker about real foreground interest. Do not acquire
-    // a new transport or prolong an unclaimed spare or background sidecar.
+    this.touchIdle(entry, now, 60_000);
+  }
+  /** Restart one idle worker's own exit timer. Do not acquire a new transport
+   * or prolong an unclaimed spare or background sidecar. */
+  private touchIdle(entry: Entry, now: number, minIntervalMs: number) {
     if (!entry.idleTouchSupported || !entry.transport || !entry.completedNativeId ||
         this.isSidecarConversation?.(entry.key) || !this.idleRetirementEligible(entry) ||
-        now - (entry.lastIdleTouch ?? entry.idleAt) < 60_000) return;
+        now - Math.max(entry.lastIdleTouch ?? 0, entry.idleAt) < minIntervalMs) return;
     const id = 'focus-' + randomBytes(12).toString('hex');
     const filename = controlFilename(entry.lease,id);
     entry.lastIdleTouch = now;
@@ -1923,8 +2077,10 @@ export class ConversationRuntimes {
     profile: AgentRuntimeSnapshot;
     nativeControls?: NativeControls;
     mode?: 'fresh' | 'resume';
-    history?: ClaudeHistoryTarget;
-    codexThread?: 'new' | ClaudeHistoryTarget;
+    history?: HistoryTarget;
+    codexThread?: 'new' | HistoryTarget;
+    /** Antigravity history only: what a cold resume would also be told. */
+    knownSubagents?: SeededSubagent[];
     nativeCwd?: string;
     checkout?: CheckoutIdentity;
     valid: () => boolean;
@@ -1943,7 +2099,7 @@ export class ConversationRuntimes {
     }
     if (profile.provider === 'claude') {
       if (mode==='resume'
-        ? !options.history || profile.node_id==='local' || !options.history.source || !options.history.native ||
+        ? !options.history || !options.history.source || !options.history.native ||
           (!!options.nativeControls && options.nativeControls.provider!=='claude')
         : !!options.history || options.nativeControls?.provider !== 'claude' ||
           options.nativeControls.permission_mode === 'crossnode_read_only') {
@@ -2004,7 +2160,7 @@ export class ConversationRuntimes {
     if (
       existing &&
       existing.node === profile.node_id &&
-      existing.profile === profile.runtime_hash && existing.codexRoute === codexRoute &&
+      this.spareServesProfile(existing, profile) && existing.codexRoute === codexRoute &&
       existing.controls === controls && canonical(existing.history)===canonical(options.history) &&
       canonical(existing.codexThread)===canonical(codexThread) &&
       (!codexThread || (existing.codexRevision===profile.profile_revision && existing.codexProfileId===profile.profile_id)) &&
@@ -2036,9 +2192,13 @@ export class ConversationRuntimes {
     }
     if (this.closed || this.admissions.has(conversationId) || !options.valid()||
         this.freshSelectionSequence.get(profile.node_id)!==selection) { observe('selection_changed'); return; }
-    const history=profile.provider==='claude' ? options.history : undefined;
-    const original = history ?? (!isLocal && codexThread!=='new' ? codexThread : undefined);
-    if (original && (!remoteConfig || !original.directory.startsWith(remoteConfig.remote_root+'/') ||
+    const history=profile.provider==='claude'||(profile.provider==='antigravity'&&mode==='resume') ? options.history : undefined;
+    // Antigravity finds a history by its ID alone, so its spare gets a directory of its own.
+    const original = (profile.provider==='claude' ? history : undefined) ?? (!isLocal && codexThread!=='new' ? codexThread : undefined);
+    if (isLocal && original && !inside(path.join(host.config.state_dir, 'agent-runs'), original.directory)) {
+      observe('history_not_confirmed'); return;
+    }
+    if (!isLocal && original && (!remoteConfig || !original.directory.startsWith(remoteConfig.remote_root+'/') ||
         original.directory.split('/').includes('..') || original.directory.includes('\\') ||
         this.retainedDurableRuntime?.(conversationId,profile.node_id,original.directory))) {
       observe('history_not_confirmed'); return;
@@ -2052,6 +2212,7 @@ export class ConversationRuntimes {
     const candidate: FreshPreparation = { codexRoute, history, codexThread, codexRevision:profile.profile_revision,
       codexProfileId: profile.provider === 'codex' ? profile.profile_id : undefined,
       node: profile.node_id, provider: profile.provider, mode, directory, profile: profile.runtime_hash,
+      ...(history ? { liveProfile: historyLiveRuntimeHash(profile) } : {}),
       controls, claimed: false, expiresAt: Date.now() + 300_000, abort: new AbortController(), done: Promise.resolve(),valid:options.valid };
     this.freshPreparations.set(conversationId, candidate);
     observe('started');
@@ -2073,7 +2234,9 @@ export class ConversationRuntimes {
         const currentRemoteConfig = isLocal ? null : this.nodes.config(profile.node_id);
         const nodeBinding = currentRemoteConfig ? nodeRuntimeHash(currentRemoteConfig) : null;
         if (codexThread && (profile.node_runtime_hash??null)!==nodeBinding) return;
-        if (original && ((profile.node_runtime_hash && profile.node_runtime_hash!==nodeBinding) ||
+        if (isLocal && original && this.admissions.has(conversationId) && !candidate.claimed) return;
+        if (!isLocal && history && this.retainedDurableRuntime?.(conversationId,profile.node_id,history.directory)) return;
+        if (!isLocal && original && ((profile.node_runtime_hash && profile.node_runtime_hash!==nodeBinding) ||
             this.retainedDurableRuntime?.(conversationId,profile.node_id,directory) ||
             this.admissions.has(conversationId) && !candidate.claimed)) return;
         const checkoutBinding =
@@ -2085,7 +2248,7 @@ export class ConversationRuntimes {
                 ...(isLocal ? { native_cwd: options.checkout.code_root } : {}),
               }
             : {};
-        const binding = hash(canonical({
+        const runtimeBinding = {
           directory,
           runtime: profile.runtime_hash,
           ...(codexRoute ? {codexRoute} : {}),
@@ -2093,8 +2256,9 @@ export class ConversationRuntimes {
           environment,
           bundleVersion,
           ...checkoutBinding,
-        }));
-        const nativeCwd = original ? original.directory : isLocal
+        };
+        const binding = hash(canonical(runtimeBinding));
+        const nativeCwd = original && !isLocal ? original.directory : isLocal
           ? (options.nativeCwd ?? options.checkout?.code_root ?? host.files?.root ?? host.config?.workspace?.root)
           : (options.nativeCwd ?? directory);
         const mcpConfig = profile.provider === 'claude'
@@ -2111,6 +2275,8 @@ export class ConversationRuntimes {
           host,
           directory,
           binding,
+          ...(candidate.liveProfile
+            ? { liveSettingsBinding: hash(canonical({ ...runtimeBinding, runtime: candidate.liveProfile })) } : {}),
           nodeBinding,
           lease: randomBytes(24).toString('hex'),
           ready,
@@ -2127,6 +2293,8 @@ export class ConversationRuntimes {
             input: {
               provider: profile.provider as PrewarmProvider,
               ...(history ? {history_native_id:history.native} : {}),
+              ...(history && profile.provider==='antigravity' && options.knownSubagents?.length
+                ? {known_subagents:options.knownSubagents} : {}),
               ...(codexThread ? {codex_thread:codexThread==='new'?{kind:'fresh' as const}:
                 {kind:'resume' as const,thread_id:codexThread.native}} : {}),
               executable: profile.executable,
@@ -2166,13 +2334,24 @@ export class ConversationRuntimes {
     return candidate.done;
   }
 
+  private spareServesProfile(candidate: FreshPreparation, profile: AgentRuntimeSnapshot): boolean {
+    return candidate.profile === profile.runtime_hash ||
+      (candidate.liveProfile !== undefined && candidate.liveProfile === historyLiveRuntimeHash(profile));
+  }
+
+  /** Whether this conversation's spare stays usable when only its model or effort changes. */
+  sparesInferenceChange(conversationId: string): boolean {
+    const candidate = this.freshPreparations.get(conversationId);
+    return candidate?.liveProfile !== undefined && !candidate.abort.signal.aborted && candidate.expiresAt > Date.now();
+  }
+
   /** Called before recording a session's directory for fresh or idle-resume prewarm adoption. */
   freshConversationDirectory(
     conversationId: string,
     profile: AgentRuntimeSnapshot,
     controls?: NativeControls,
     mode: 'fresh' | 'resume' = 'fresh',
-    history?: ClaudeHistoryTarget,
+    history?: HistoryTarget,
     turnId?:string,
   ): string | undefined {
     const caps = providerCapabilitiesFor(profile.provider);
@@ -2184,14 +2363,14 @@ export class ConversationRuntimes {
     const reason = !candidate ? 'not_prepared' : candidate.abort.signal.aborted ? 'cancelled' :
       candidate.reservedBy && candidate.reservedBy!==turnId ? 'already_reserved' :
       candidate.expiresAt <= Date.now() ? 'expired' : candidate.node !== profile.node_id ? 'node_changed' :
-      candidate.profile !== profile.runtime_hash ? 'profile_changed' : candidate.controls !== canonical(controls ?? null) ? 'controls_changed' :
+      !this.spareServesProfile(candidate, profile) ? 'profile_changed' : candidate.controls !== canonical(controls ?? null) ? 'controls_changed' :
       candidate.codexRoute !== this.codexRoute?.(profile) ? 'route_changed' :
       !modeMatches ? 'mode_changed' :
       candidate.codexThread && (candidate.codexProfileId!==profile.profile_id || candidate.codexRevision!==profile.profile_revision ||
         (candidate.codexThread==='new' ? mode!=='fresh' : mode!=='resume'||canonical(candidate.codexThread)!==canonical(history)))
         ? 'context_changed' :
-      profile.provider==='claude' && mode==='resume' && (!candidate.history ||
-        canonical(candidate.history)!==canonical(history)) ? 'context_changed' :
+      mode==='resume' && (candidate.history ? canonical(candidate.history)!==canonical(history)
+        : profile.provider==='claude') ? 'context_changed' :
       this.admissions.has(conversationId) ? 'input_admitted' : undefined;
     if (reason || !candidate) { this.prewarmDiagnostic(conversationId, profile.node_id, 'reserve', reason ?? 'not_prepared'); return; }
     const entry = this.entries.get(conversationId);
@@ -2225,7 +2404,7 @@ export class ConversationRuntimes {
     // a lost ready frame must not make cancellation wait on itself forever.
     let stopError: unknown;
     if (entry && this.entries.get(conversationId) === entry)
-      try { await this.drop(entry); } catch (error) { stopError = error; }
+      try { await this.drop(entry, false, 'spare_replaced'); } catch (error) { stopError = error; }
     await candidate.done.catch(() => {});
     if (stopError) throw stopError;
   }
@@ -2288,6 +2467,116 @@ export class ConversationRuntimes {
     }).catch(cancel);
     entry.controlPublication = Promise.race([publication, result.then(() => {})]);
     return result;
+  }
+
+  async forkAntigravitySession(
+    input: {
+      conversationId: string;
+      sourceSessionId: string;
+      sourceNativeSessionId: string;
+      forkCwd: string;
+      nodeBinding: string | null;
+      timeoutMs?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ native_session_id: string } | null> {
+    const entry = this.entries.get(input.conversationId);
+    if (
+      !entry ||
+      entry.provider !== 'antigravity' ||
+      !entry.alive ||
+      entry.closing ||
+      entry.preparing ||
+      entry.active ||
+      entry.transportLost ||
+      entry.mcpMaintenance ||
+      entry.controlVersion !== 3 ||
+      !entry.residentForkSupported ||
+      !entry.transport ||
+      entry.lastSessionId !== input.sourceSessionId ||
+      entry.completedNativeId !== input.sourceNativeSessionId ||
+      (entry.nodeBinding ?? null) !== input.nodeBinding
+    ) {
+      return null;
+    }
+    const transport = entry.transport;
+    const timeoutMs = Math.max(1000, Math.min(25000, input.timeoutMs ?? 25000));
+    const id = 'fork-' + randomBytes(16).toString('hex');
+    const filename = controlFilename(entry.lease, id);
+    const expires = Date.now() + timeoutMs;
+    let settled = false;
+    type ForkReply = { ok: true; native_session_id: string } | { ok: false; code: string; message: string } | null;
+    let resolve!: (reply: ForkReply) => void;
+    const result = new Promise<ForkReply>((done) => { resolve = done; });
+    const finish = (reply: ForkReply) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      entry.forkRequests?.delete(id);
+      void transport.remove(filename).catch(() => {});
+      resolve(reply);
+    };
+    const cancel = () => finish(null);
+    const timer = setTimeout(cancel, timeoutMs);
+    (entry.forkRequests ??= new Map()).set(id, {
+      sessionId: input.sourceSessionId,
+      nativeId: input.sourceNativeSessionId,
+      finish,
+    });
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (signal?.aborted) cancel();
+    const sequence = (entry.controlSequence = (entry.controlSequence ?? 0) + 1);
+    const publication = (entry.controlPublication ?? Promise.resolve())
+      .then(async () => {
+        if (settled) return;
+        await transport.write(
+          filename,
+          JSON.stringify({
+            lease: entry.lease,
+            session_id: input.sourceSessionId,
+            id,
+            text: '',
+            action: 'fork_session',
+            expected_native_session_id: input.sourceNativeSessionId,
+            fork_cwd: input.forkCwd,
+            expires_at: expires,
+            sequence,
+          }),
+          true,
+          () => {
+            if (
+              settled ||
+              signal?.aborted ||
+              Date.now() >= expires ||
+              !entry.alive ||
+              entry.closing ||
+              entry.active ||
+              entry.lastSessionId !== input.sourceSessionId ||
+              entry.completedNativeId !== input.sourceNativeSessionId
+            ) {
+              fail('CANCELLED', 'Resident fork request expired.');
+            }
+          },
+        );
+      })
+      .catch(cancel);
+    entry.controlPublication = Promise.race([publication, result.then(() => {})]);
+    const reply = await result;
+    if (!reply) {
+      signal?.throwIfAborted();
+      return null;
+    }
+    if (reply.ok) {
+      if (!reply.native_session_id || reply.native_session_id === input.sourceNativeSessionId) {
+        throw new CrossnodeError('NATIVE_SESSION_MISMATCH', 'Antigravity did not confirm a distinct forked native session.');
+      }
+      return { native_session_id: reply.native_session_id };
+    }
+    if (reply.code === 'NATIVE_FORK_UNAVAILABLE' || reply.code === 'NATIVE_SESSION_MISMATCH') {
+      throw new CrossnodeError(reply.code, reply.message);
+    }
+    return null;
   }
 
   async readNativeMetadata(conversationId:string,sessionId:string,nativeId:string,title=false,signal=AbortSignal.timeout(5000)):Promise<NativeMetadata|null>{
@@ -2863,7 +3152,7 @@ export class ConversationRuntimes {
         // idle resident CLI has been confirmed closed.
         const previous=this.entries.get(options.conversationId);
         if(previous?.active||previous?.preparing)fail('BUSY','This conversation runtime is still executing.');
-        if(previous)await this.drop(previous);
+        if(previous)await this.drop(previous,false,'compact');
         else await this.retireSavedRuntime(options);
         await this.compactJobs.run(options,record=>this.onCompactJobRegistered!(record));
         return;
@@ -2960,6 +3249,7 @@ export class ConversationRuntimes {
         ...checkoutBinding,
     };
     const binding = hash(canonical({ ...runtimeBinding, ...(options.fork ? { fork: options.fork } : {}) }));
+    const bindingParts = Object.fromEntries(Object.entries(runtimeBinding).map(([name, value]) => [name, hash(canonical(value ?? null))]));
     const inferenceIndependent = claudeLiveRuntimeHash(profile) ?? codexLiveRuntimeHash(profile) ?? antigravityLiveRuntimeHash(profile) ?? minimaxLiveRuntimeHash(profile) ?? zcodeLiveRuntimeHash(profile) ?? grokLiveRuntimeHash(profile) ?? piLiveRuntimeHash(profile);
     const liveSettingsBinding = inferenceIndependent
       ? hash(canonical({ ...runtimeBinding, runtime: inferenceIndependent })) : undefined;
@@ -2983,19 +3273,26 @@ export class ConversationRuntimes {
       fail('BUSY', 'This conversation runtime is still executing.');
     const liveSettingsReuse = entry?.liveSettingsSupported && !!liveSettingsBinding &&
       entry.liveSettingsBinding === liveSettingsBinding && !options.fork &&
-      !!options.resume && entry.completedNativeId === options.resume;
+      !!options.resume && options.resume ===
+        (unclaimedPrewarm ? entry.prewarm?.input.history_native_id : entry.completedNativeId);
     if (entry && (!entry.alive || !!entry.closing || (unclaimedPrewarm && entry.preparing) || entry.mcpUncertain || (entry.binding !== binding && !liveSettingsReuse) ||
         (entry.forkedNativeSessionId !== undefined && options.resume !== entry.forkedNativeSessionId))) {
       const cleanupStarted = performance.now();
       options.onPreparation?.('checking_previous_runtime', 0);
       const closingLive = entry.alive;
+      const previousParts = entry.bindingParts;
+      const replaceReason = !entry.alive || entry.closing ? undefined : unclaimedPrewarm ? 'spare_unusable' :
+        entry.mcpUncertain ? 'mcp_uncertain' : entry.binding !== binding && !liveSettingsReuse ? 'launch_settings_changed' : 'fork_changed';
+      if (replaceReason === 'launch_settings_changed' && previousParts)
+        entry.retireChanged = [...new Set([...Object.keys(previousParts), ...Object.keys(bindingParts)])]
+          .filter(name => previousParts[name] !== bindingParts[name]);
       let closeStarted = cleanupStarted;
       if(closingLive){
         options.onPreparation?.('previous_runtime_checked', performance.now() - cleanupStarted);
         closeStarted = performance.now();
         options.onPreparation?.('replacing_runtime', 0);
       }
-      await this.drop(entry);
+      await this.drop(entry, false, replaceReason);
       // Closing a prewarm spare in another directory says nothing about the saved owner.
       targetRuntimeStopped = entry.node === args.node_id && entry.directory === options.directory &&
         entry.transport?.verifiesStop === true && entry.stopConfirmed === true;
@@ -3014,11 +3311,10 @@ export class ConversationRuntimes {
             await this.drop(other);
           }
         }
-        await this.trimResidentCapacity(this.capacity);
-        if (args.node_id !== 'local') {
-          const nodeCap = this.nodeResidentCapacity(args.node_id);
-          if (nodeCap < this.capacity) await this.trimResidentCapacity(Math.max(1, nodeCap - 1), args.node_id);
-        }
+        // A running process takes no idle allowance, so starting one displaces nobody
+        // unless the remote node itself is short of memory.
+        if (this.memoryBound(args.node_id))
+          await this.trimResidentCapacity(Math.max(1, this.nodeResidentCapacity(args.node_id) - 1), args.node_id);
         let readyResolve!: () => void, readyReject!: (error: Error) => void;
         const ready = new Promise<void>((resolve, reject) => {
           readyResolve = resolve;
@@ -3093,6 +3389,7 @@ export class ConversationRuntimes {
       fail('CANCELLED', 'Runtime closed before this message was dispatched.');
     }
     const transport = current.transport;
+    current.bindingParts = bindingParts;
     current.interrupt = undefined;
     const { swarm: _swarm, ...catalogRuntime } = profile.runtime as typeof profile.runtime & {
       swarm?: unknown;
@@ -3146,7 +3443,7 @@ export class ConversationRuntimes {
     this.retainTurnControls(current);
     current.lastSessionId = args.id;
     const stop = () => {
-      void this.drop(current, options.confirmedStop()).catch(() => {});
+      void this.drop(current, options.confirmedStop(), 'turn_stopped').catch(() => {});
     };
     options.signal.addEventListener('abort', stop, { once: true });
     try {
@@ -3271,11 +3568,7 @@ export class ConversationRuntimes {
         transport.remove(args.id + '.mcp.json'),
         transport.remove('runtime-command-' + current.lease + '.json'),
       ]);
-      await this.trimResidentCapacity(this.capacity);
-      if (args.node_id !== 'local') {
-        const nodeCap = this.nodeResidentCapacity(args.node_id);
-        if (nodeCap < this.capacity) await this.trimResidentCapacity(nodeCap, args.node_id);
-      }
+      await this.trimIdleResidents(args.node_id);
     }
   }
 
@@ -3317,6 +3610,7 @@ export class ConversationRuntimes {
           entry.catalogSupported = entry.controlVersion === 3 && frame.model_catalog === true;
           entry.threadTitleSupported = entry.controlVersion === 3 && frame.codex_thread_title === true;
           entry.quotaSupported = entry.controlVersion === 3 && frame.quota_read === true;
+          entry.residentForkSupported = entry.controlVersion === 3 && frame.antigravity_resident_fork === true;
           entry.liveSettingsSupported = entry.controlVersion === 3 &&
             (entry.provider==='claude' ? frame.claude_live_settings===true
               : entry.provider==='codex' ? frame.codex_live_settings===true
@@ -3458,6 +3752,40 @@ export class ConversationRuntimes {
               request.finish(
                 parsed.success && parsed.data.update.provider === entry.provider ? parsed.data : null,
               );
+            }
+          }
+          continue;
+        }
+        if (frame.type === 'crossnode.runtime.fork_session') {
+          const request = typeof frame.id === 'string' ? entry.forkRequests?.get(frame.id) : undefined;
+          if (
+            request &&
+            entry.alive &&
+            !entry.closing &&
+            entry.controlVersion === 3 &&
+            frame.lease === entry.lease &&
+            request.sessionId === frame.session_id
+          ) {
+            const raw = frame.result;
+            if (
+              raw &&
+              typeof raw === 'object' &&
+              raw.ok === true &&
+              typeof raw.native_session_id === 'string' &&
+              raw.native_session_id.length > 0 &&
+              raw.native_session_id.length <= 200
+            ) {
+              request.finish({ ok: true, native_session_id: raw.native_session_id });
+            } else if (
+              raw &&
+              typeof raw === 'object' &&
+              raw.ok === false &&
+              typeof raw.code === 'string' &&
+              typeof raw.message === 'string'
+            ) {
+              request.finish({ ok: false, code: raw.code, message: raw.message });
+            } else {
+              request.finish(null);
             }
           }
           continue;
@@ -3801,9 +4129,9 @@ export class ConversationRuntimes {
           entry.active = undefined;
           turn.resolve();
           if (frame.reusable !== true || (frame.status === 'cancelled' && !cancelledReusable&&!goalSettledReusable)||turn.expectedGoalId&&!goalSettledReusable)
-            void this.drop(entry).catch(() => {});
+            void this.drop(entry, false, 'turn_not_reusable').catch(() => {});
         } else {
-          void this.drop(entry).catch(() => {});
+          void this.drop(entry, false, 'turn_not_reusable').catch(() => {});
           return;
         }
       }
@@ -3846,7 +4174,11 @@ export class ConversationRuntimes {
           ),
         );
       }
-      void this.drop(entry).catch(() => {});
+      // A remote worker reaching its own idle deadline looks like any other exit from here.
+      const quietMs = Date.now() - Math.max(entry.idleAt, entry.lastIdleTouch ?? 0);
+      const idledOut = entry.durable && !entry.active && !entry.preparing &&
+        quietMs >= this.durableIdleTimeoutMs(entry.node, entry.key) - 30_000;
+      void this.drop(entry, false, idledOut ? 'idle_timeout' : 'worker_exited').catch(() => {});
     };
     const commandFile = entry.directory + '/runtime-command-' + entry.lease + '.json';
     const localMcpCommand = isProtectedRuntime() ? protectedLauncherPath() : process.execPath;
@@ -3869,7 +4201,8 @@ export class ConversationRuntimes {
             safe_prewarm_expiry: true,
             prewarm: {
               ...entry.prewarm,
-              ...(entry.provider === 'claude' ? { mcp: { command: localMcpCommand, args: [localMcpScript] } } : {}),
+              ...(entry.provider === 'claude' || entry.prewarm.input.history_native_id
+                ? { mcp: { command: localMcpCommand, args: [localMcpScript] } } : {}),
             },
           }
         : {}),
@@ -4367,7 +4700,7 @@ export class ConversationRuntimes {
               safe_prewarm_expiry: true,
               prewarm: {
                 ...entry.prewarm,
-                ...(entry.provider === 'claude'
+                ...(entry.provider === 'claude' || entry.prewarm.input.history_native_id
                   ? { mcp: { command: config.remote_node, args: [record.mcpScript] } }
                   : {}),
               },
@@ -4444,9 +4777,10 @@ export class ConversationRuntimes {
     if(turn.forkReuse)turn.forkReuse.nativeId=anchor.native_session_id;
   }
 
-  private drop(entry: Entry, confirmedStop = false): Promise<void> {
+  private drop(entry: Entry, confirmedStop = false, reason?: string): Promise<void> {
     this.clearLocalIdleTimer(entry);
     if (entry.closing) return entry.closing;
+    entry.retireReason ??= reason;
     const preparation = this.freshPreparations.get(entry.key);
     if (preparation?.directory === entry.directory) {
       this.freshPreparations.delete(entry.key);
@@ -4460,6 +4794,7 @@ export class ConversationRuntimes {
     for (const request of entry.catalogRequests?.values() ?? []) request.finish(null);
     for(const request of entry.accountRequests?.values()??[])request.finish(null);
     for (const request of entry.quotaRequests?.values() ?? []) request.finish(null);
+    for (const request of entry.forkRequests?.values() ?? []) request.finish(null);
     for(const request of entry.mcpRequests?.values()??[])request.finish(request.action==='mcp_status'?this.unavailableMcp(request.nativeId,'RUNTIME_CLOSED'):
       {status:'unknown',native_session_id:request.nativeId,server_name:request.serverName!,reason:'RUNTIME_CLOSED'});
     for(const [id,binding]of entry.mcpOAuthBindings??[]) {
@@ -4555,7 +4890,24 @@ export class ConversationRuntimes {
           );
         }
         if (terminated && entry.node === 'local' && entry.dshHome) await releaseDshLease(entry.dshHome, entry.lease);
-        if (terminated && entry.node === 'local') {
+        let ownerRemovalAllowed = true;
+        if (entry.transport && terminated && (entry.node === 'local' || entry.transport.verifiesStop === true)) {
+          const stoppedSessionId = turn?.id ?? entry.lastSessionId;
+          if (stoppedSessionId && this.onOwnedRuntimeStopped) {
+            try {
+              ownerRemovalAllowed = this.onOwnedRuntimeStopped({
+                session_id: stoppedSessionId,
+                node_id: entry.node,
+                provider: entry.provider,
+                runtime_directory: entry.directory,
+                lease_sha256: createHash('sha256').update(entry.lease).digest('hex'),
+              }) === true;
+            } catch {
+              ownerRemovalAllowed = false;
+            }
+          }
+        }
+        if (terminated && entry.node === 'local' && ownerRemovalAllowed) {
           const filename = path.join(entry.directory, ownerFilename);
           const owner = await recoveryJson(filename).catch(() => null);
           if (owner?.lease === entry.lease && samePath(owner.directory, entry.directory))
@@ -4563,7 +4915,7 @@ export class ConversationRuntimes {
         }
         // A resumed worker can reuse this directory. Keep closing joinable until the old
         // gate scan and owner removal can no longer race the next bootstrap.
-        if (detached && this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
+        if (detached && this.entries.get(entry.key) === entry) { this.entries.delete(entry.key); this.reportRetired(entry); }
         if (detached && entry.node !== 'local') this.retireSupersededControlClients(entry.node);
       }
     })();
@@ -4580,7 +4932,7 @@ export class ConversationRuntimes {
     await Promise.allSettled(
       [...this.entries.values()]
         .filter((entry) => entry.node === nodeId && !(options.preserveDurableRuntimes && entry.durable && entry.alive))
-        .map((entry) => this.drop(entry)),
+        .map((entry) => this.drop(entry, false, 'node_closed')),
     );
     // A failed owned stop keeps its Entry for retryInterruptedCleanup. Its
     // transport must retain a reconnectable client after the node reconnects;
@@ -4620,7 +4972,7 @@ export class ConversationRuntimes {
     }
     for (const entry of this.entries.values()) {
       if (entry.node === nodeId && entry.provider === provider && this.idleRetirementEligible(entry))
-        draining.push(this.retireIdle(entry));
+        draining.push(this.retireIdle(entry,'provider_update'));
     }
     await Promise.allSettled(draining);
   }
@@ -4655,7 +5007,7 @@ export class ConversationRuntimes {
         !entry.mcpMaintenance &&
         !this.admissions.has(entry.key),
     );
-    await Promise.allSettled(idleEntries.map((entry) => this.drop(entry, true)));
+    await Promise.allSettled(idleEntries.map((entry) => this.drop(entry, true, 'provider_update')));
   }
   /** A deleted, idle chat no longer needs a resident CLI. Never stop an active turn. */
   async closeConversation(conversationId: string) {
@@ -4664,10 +5016,11 @@ export class ConversationRuntimes {
     const entry = this.entries.get(conversationId);
     if (this.admissions.has(conversationId) || entry?.active || entry?.preparing || entry?.mcpMaintenance)
       fail('BUSY', 'This conversation runtime is still executing.');
-    if (entry) await this.drop(entry, true);
+    if (entry) await this.drop(entry, true, 'conversation_closed');
   }
   async close() {
     this.closed = true;
+    clearInterval(this.coreTimer);
     for (const check of this.historyChecks.values()) check.controller.abort();
     await Promise.allSettled([...this.historyChecks.values()].map(c=>c.done));
     for (const entry of this.entries.values()) this.clearLocalIdleTimer(entry);

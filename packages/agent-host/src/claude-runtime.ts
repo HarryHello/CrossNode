@@ -3,6 +3,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import { randomUUID } from 'node:crypto';
 import { NativeLineBuffer } from './native-line-buffer.ts';
+import { isClaudeChecklistTool } from '../../contracts/src/plan.ts';
 import { assertClaudeExecutionPermission, claudeLaunchSpec, claudePermissionMode, claudeUsesNativeControls, type ClaudeNativePermissionMode } from './claude.ts';
 import { claudeArgsDisableUserSettings, mergeClaudeSettingsSafeEnvFromDisk, restrictedClaudeEnvironment } from './claude-settings-env.ts';
 import type { NativeControls } from './native-controls.ts';
@@ -14,7 +15,7 @@ import {ElicitationCompletions} from '../../contracts/src/elicitation-completion
 import { claudeImageMessage, imageLimitsForProvider } from './image-input.ts';
 import type { AgentImageInput } from './image-input.ts';
 import type { NativeConfig, SubagentPolicy } from './profile.ts';
-import { SUBAGENT_POLICY_OFF_DENY_REASON, normalizeSubagentPolicy } from './subagent-policy.ts';
+import { SUBAGENT_POLICY_OFF_DENY_REASON } from './subagent-policy.ts';
 import { inspectNativeConfiguration } from './native-config.ts';
 import { sanitizeToolEvent } from '../../mcp-bridge/src/content.ts';
 import { OutputImageCollector } from './output-images.ts';
@@ -32,7 +33,12 @@ import { ClaudeLiveSettings, type ClaudeTurnSettings } from './claude-live-setti
 import { ClaudeMcpControl, unavailableMcpStatus } from './claude-mcp-control.ts';
 import type { NativeMcpStatusResult, NativeMcpReconnectResult } from '../../contracts/src/native-mcp.ts';
 import {claudeAccountMetadata,readClaudeSessionTitle,type ClaudeAccountMetadata,type ClaudeNativeMetadata} from './claude-metadata.ts';
-import { SWARM_UNATTENDED_DENY_MESSAGE, type SwarmRuntimeControls } from './swarm-controls.ts';
+import {
+  SWARM_SUBAGENT_MESSAGE_DENY_REASON,
+  SWARM_UNATTENDED_DENY_MESSAGE,
+  resolveEffectiveSubagentPolicy,
+  type SwarmRuntimeControls,
+} from './swarm-controls.ts';
 import { formatNativeToolRedirectMessage } from './native-tool-redirects.ts';
 import { classifyClaudeUsageError, claudeAccountKey, projectClaudeQuota } from './quota-native.ts';
 import { quotaReaderResultSchema, type QuotaReaderResult } from './quota-reader-contract.ts';
@@ -265,15 +271,19 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
   const launchEnvironment = { ...effectiveEnvironment, CLAUDE_CODE_STARTUP_FAILURE_RESULTS: effectiveEnvironment.CLAUDE_CODE_STARTUP_FAILURE_RESULTS ?? '1',
     // Both stream-json and SDK prewarm can expose the native background-loop boundary.
     CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: effectiveEnvironment.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS ?? '1',
-    // Print mode hides the checklist tools by default (verified on CLI 2.1.311). TodoWrite sends
-    // the whole list on every update, which the workbench shows as the agent's plan; the Task*
-    // tools that replace it when tasks are enabled only send increments.
+    // Print mode hides the checklist tools by default (verified on CLI 2.1.311 & 2.1.347).
+    // Enable the native structured TaskCreate/TaskUpdate/TaskList/TaskGet suite so tasks persist
+    // across --resume turns and support explicit deletion; explicit user overrides (e.g.
+    // CLAUDE_CODE_ENABLE_TASKS=0 for legacy TodoWrite) remain respected.
     CLAUDE_CODE_ENABLE_TODO_TOOLS: effectiveEnvironment.CLAUDE_CODE_ENABLE_TODO_TOOLS ?? '1',
-    CLAUDE_CODE_ENABLE_TASKS: effectiveEnvironment.CLAUDE_CODE_ENABLE_TASKS ?? '0',
+    CLAUDE_CODE_ENABLE_TASKS: effectiveEnvironment.CLAUDE_CODE_ENABLE_TASKS ?? '1',
     // Align direct CLI sessions with @anthropic-ai/claude-agent-sdk (which defaults
     // CLAUDE_CODE_ENTRYPOINT to "sdk-ts"): leaving it unset causes `claude -p` to fall back
     // to "sdk-cli" and suppress automatic ai-title generation (verified on CLI 2.1.328).
     CLAUDE_CODE_ENTRYPOINT: effectiveEnvironment.CLAUDE_CODE_ENTRYPOINT || 'sdk-ts',
+    // Crossnode owns long-term memory. Native auto memory is keyed by cwd, which is a private
+    // per-session directory here, so whatever it saved was never read again.
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: effectiveEnvironment.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? '1',
     // Keep Claude CLI version upgrades centrally managed by Crossnode.
     DISABLE_AUTOUPDATER: effectiveEnvironment.DISABLE_AUTOUPDATER ?? '1' };
   const child:ClaudeRuntimeTransport = transportFactory ? await transportFactory({executable:resolved.executable,
@@ -436,11 +446,12 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
     else { onSubmissionStarted?.(); child.stdin.write(line); }
   };
   const liveSettings = new ClaudeLiveSettings({ model: options.model, reasoningEffort: options.reasoningEffort }, send);
-  let activeSubagentPolicy: SubagentPolicy =
-    options.swarm?.role === 'worker' ? 'off' : normalizeSubagentPolicy(options.subagentPolicy);
+  let activeSubagentPolicy: SubagentPolicy = resolveEffectiveSubagentPolicy(
+    options.subagentPolicy,
+    options.swarm,
+  );
   const syncSubagentPolicy = (next?: SubagentPolicy) => {
-    const resolved: SubagentPolicy =
-      options.swarm?.role === 'worker' ? 'off' : normalizeSubagentPolicy(next);
+    const resolved: SubagentPolicy = resolveEffectiveSubagentPolicy(next, options.swarm);
     activeSubagentPolicy = resolved;
     if ('setSubagentPolicy' in child && child.setSubagentPolicy) child.setSubagentPolicy(resolved);
   };
@@ -872,6 +883,34 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
         });
         return;
       }
+      if (request?.subtype === 'hook_callback' && request.callback_id === 'crossnode_subagent_message') {
+        const input = request.input;
+        const to = typeof input?.tool_input?.to === 'string' ? input.tool_input.to.trim() : '';
+        // A subagent reports to the conversation that launched it as "main"; that is never a new delegation.
+        const reportsToParent = to === 'main' && typeof input?.agent_id === 'string' && input.agent_id !== '';
+        const reason = reportsToParent
+          ? undefined
+          : !to || !subagents.ownsClaudeRecipient(to)
+            ? SWARM_SUBAGENT_MESSAGE_DENY_REASON
+            : activeSubagentPolicy === 'off'
+              ? SUBAGENT_POLICY_OFF_DENY_REASON
+              : undefined;
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: value.request_id,
+            response: {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: reason ? 'deny' : 'allow',
+                ...(reason ? { permissionDecisionReason: reason } : {}),
+              },
+            },
+          },
+        });
+        return;
+      }
       if (request?.subtype === 'request_user_dialog') {
         if (options.swarm?.unattended === true) {
           if (userDialogIds.has(value.request_id)) return;
@@ -989,8 +1028,8 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
       if (
         request?.subtype === 'can_use_tool' &&
         ((options.swarm?.unattended === true &&
-          (toolName.startsWith('mcp__crossnode__') || toolName === 'TodoWrite' || toolName === 'ToolSearch')) ||
-          (!claudeUsesNativeControls(native) && toolName === 'ToolSearch'))
+          (toolName.startsWith('mcp__crossnode__') || isClaudeChecklistTool(toolName) || toolName === 'ToolSearch')) ||
+          (!claudeUsesNativeControls(native) && (toolName === 'ToolSearch' || isClaudeChecklistTool(toolName))))
       ) {
         // Crossnode's P0 Host & Swarm MCP server strictly enforce the worker's grant,
         // permission_ceiling, and workspace_jailed_writes; never block Crossnode MCP tools
@@ -1038,7 +1077,7 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
         toolName.length > 0 &&
         !toolName.startsWith('mcp__') &&
         toolName !== 'AskUserQuestion' &&
-        toolName !== 'TodoWrite' &&
+        !isClaudeChecklistTool(toolName) &&
         toolName !== 'ToolSearch';
       let response: { behavior: 'allow'; updatedInput?: unknown } | { behavior: 'deny'; message: string } = {
         behavior: 'deny',
@@ -1207,7 +1246,11 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
         await finishResult(turn, turn.pendingResult);
         return;
       }
-      if (childEvent) return;
+      if (childEvent) {
+        if (value.type === 'assistant' && (value.parent_tool_use_id || value.agent_id))
+          dashboard?.observe(value);
+        return;
+      }
     }
     if (value.type === 'command_lifecycle') {
       if (turn.dialogExit && value.command_uuid === turn.id && value.state === 'cancelled') {
@@ -1509,17 +1552,17 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
   try {
     if (options.signal?.aborted) throw new Error('Cancelled before Claude initialization.');
     options.progress?.('initializing_agent');
-    const initializeHooks =
-      options.swarm?.role === 'worker'
-        ? {}
-        : {
-            PreToolUse: [
-              {
-                matcher: '^Agent$',
-                hookCallbackIds: ['crossnode_subagent_policy'],
-              },
-            ],
-          };
+    const initializeHooks = {
+      PreToolUse: [
+        {
+          matcher: '^Agent$',
+          hookCallbackIds: ['crossnode_subagent_policy'],
+        },
+        ...(options.swarm
+          ? [{ matcher: '^SendMessage$', hookCallbackIds: ['crossnode_subagent_message'] }]
+          : []),
+      ],
+    };
     send({
       type: 'control_request',
       request_id: initializeId,
@@ -1887,7 +1930,7 @@ export function isClaudeNativeImageReadTool(name: unknown, rawInput: unknown): b
     filePath.length <= 4096 &&
     !filePath.includes('\0') &&
     !/^(?:https?:|data:|file:|blob:)/i.test(filePath) &&
-    /\.(png|jpe?g|webp)$/i.test(filePath)
+    /\.(png|jpe?g|webp|gif)$/i.test(filePath)
   );
 }
 

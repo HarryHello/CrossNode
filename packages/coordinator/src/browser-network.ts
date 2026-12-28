@@ -11,10 +11,43 @@ import { CrossnodeError, fail } from '../../contracts/src/index.ts';
 
 export type BrowserNavigationMode = 'service' | 'public_web';
 
+export function normalizeHostname(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const name = normalizeHostname(hostname);
+  return name === 'localhost' || name === '::1' || (net.isIP(name) === 4 && /^127\./.test(name));
+}
+
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return ['http:', 'https:'].includes(url.protocol) && isLoopbackHostname(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export const SERVICE_LOCAL_PORT_DENIED_MESSAGE =
+  'This local port does not belong to a running command or registered service of this project. Start the service through Crossnode or register it as a project service.';
+
+/**
+ * Positive allowlist verifier for same-project loopback companion ports (e.g. a dev frontend on
+ * :5173 calling a project-owned API/WebSocket on :8000). Returns true only when the target is
+ * proven to belong to a running service or command of the same project and is not a control port.
+ */
+export type ServiceSubresourceAuthorizer = (target: URL) => Promise<boolean>;
+
 /** WebSockets use the selected service's HTTP(S) origin, including its exact host and port. */
-export function serviceBrowserTarget(value: string, origin: string, websocket = false): URL {
+export function serviceBrowserTarget(
+  value: string,
+  origin: string,
+  websocket = false,
+  base?: string,
+): URL {
   let target: URL;
-  try { target = new URL(value); } catch { fail('INVALID_REQUEST', 'Invalid development service URL.'); }
+  try { target = new URL(value, base); } catch { fail('INVALID_REQUEST', 'Invalid development service URL.'); }
   if (!(websocket ? ['http:', 'https:', 'ws:', 'wss:'] : ['http:', 'https:']).includes(target.protocol) ||
       target.username || target.password)
     fail('SCOPE_DENIED', 'Development previews require an HTTP or HTTPS service without embedded credentials.');
@@ -24,6 +57,84 @@ export function serviceBrowserTarget(value: string, origin: string, websocket = 
   if (comparable.origin !== origin)
     fail('SCOPE_DENIED', 'Development preview requests are limited to the selected service origin.');
   return target;
+}
+
+/**
+ * Authorizes a service-mode subresource or WebSocket target. Exact service origin always passes;
+ * when the service origin is loopback and an authorizer is supplied, another loopback HTTP(S)/WS(S)
+ * port without credentials may pass only if the authorizer positively confirms project ownership.
+ */
+export async function authorizeServiceSubresource(
+  value: string,
+  origin: string,
+  websocket = false,
+  authorizer?: ServiceSubresourceAuthorizer,
+): Promise<{ target: URL; exactOrigin: boolean }> {
+  try {
+    return { target: serviceBrowserTarget(value, origin, websocket), exactOrigin: true };
+  } catch (exactError) {
+    if (!authorizer || !isLoopbackOrigin(origin)) throw exactError;
+    let target: URL;
+    try {
+      target = new URL(value);
+    } catch {
+      fail('INVALID_REQUEST', 'Invalid development service URL.');
+    }
+    const allowedProtocols = websocket ? ['http:', 'https:', 'ws:', 'wss:'] : ['http:', 'https:'];
+    if (
+      !allowedProtocols.includes(target.protocol) ||
+      target.username ||
+      target.password ||
+      !isLoopbackHostname(target.hostname)
+    ) {
+      throw exactError;
+    }
+    let permitted = false;
+    try {
+      permitted = Boolean(await authorizer(target));
+    } catch (authError) {
+      if (authError instanceof CrossnodeError && authError.code === 'SCOPE_DENIED') throw authError;
+      fail('SCOPE_DENIED', SERVICE_LOCAL_PORT_DENIED_MESSAGE);
+    }
+    if (!permitted) fail('SCOPE_DENIED', SERVICE_LOCAL_PORT_DENIED_MESSAGE);
+    return { target, exactOrigin: false };
+  }
+}
+
+/** Shared synchronous URL admission helper for top-level/document navigation and exact-origin checks. */
+export function isBrowserUrlAllowed(
+  value: string,
+  mode: BrowserNavigationMode,
+  origin: string,
+  websocket = false,
+): boolean {
+  try {
+    if (mode === 'public_web') publicBrowserTarget(value, undefined, websocket);
+    else serviceBrowserTarget(value, origin, websocket);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Shared async URL admission helper for subresources and WebSockets. */
+export async function isBrowserSubresourceAllowed(
+  value: string,
+  mode: BrowserNavigationMode,
+  origin: string,
+  websocket = false,
+  authorizer?: ServiceSubresourceAuthorizer,
+): Promise<boolean> {
+  try {
+    if (mode === 'public_web') {
+      publicBrowserTarget(value, undefined, websocket);
+      return true;
+    }
+    await authorizeServiceSubresource(value, origin, websocket, authorizer);
+    return true;
+  } catch {
+    return false;
+  }
 }
 export type BrowserResolver = (
   hostname: string,
@@ -44,9 +155,12 @@ type ProxyOptions = {
   upstream?: BrowserUpstream;
   /**
    * Opt-in remote domain resolution via an explicit upstream proxy when local DNS
-   * returns only synthetic VPN Fake-IP addresses (198.18.0.0/15). Default false.
+   * returns only synthetic VPN Fake-IP addresses (198.18.0.0/15). When omitted,
+   * public fake-IP domains follow the upstream proxy default routing.
    */
   remoteDns?: boolean | (() => boolean);
+  /** Optional positive verifier for same-project loopback companion ports in service mode. */
+  authorizeServiceSubresource?: ServiceSubresourceAuthorizer;
   /** Test-only transport injection, after the public-IP policy has been applied. */
   dial?: (address: string, port: number, signal: AbortSignal) => Promise<Socket>;
 };
@@ -140,6 +254,38 @@ export function publicBrowserTarget(value: string, base?: string, websocket = fa
     );
   return target;
 }
+
+const INTERNAL_HOSTNAME_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.localdomain',
+  '.internal',
+  '.intranet',
+  '.lan',
+  '.home',
+  '.home.arpa',
+  '.corp',
+  '.private',
+  '.arpa',
+];
+
+const PUBLIC_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/** Hostnames safe to pass by name to an upstream proxy when local DNS returns 198.18.0.0/15 fake-IPs. */
+export function isFakeIpForwardablePublicHostname(hostname: string): boolean {
+  if (!hostname || hostname.length > 253 || net.isIP(hostname) !== 0) return false;
+  if (!hostname.includes('.')) return false;
+  if (!PUBLIC_HOSTNAME_RE.test(hostname)) return false;
+  if (hostname === 'localhost') return false;
+  return !INTERNAL_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+}
+
+const FAKE_IP_NO_UPSTREAM_MESSAGE =
+  'The VPN returned synthetic DNS addresses (198.18.0.0/15) with no upstream HTTP/SOCKS proxy configured for this host. Configure an HTTP/SOCKS system or environment proxy (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY), or switch the VPN away from fake-IP DNS mode.';
+
+const FAKE_IP_REMOTE_DNS_DISABLED_MESSAGE =
+  'The VPN returned synthetic DNS addresses (198.18.0.0/15). Enable upstream proxy remote DNS resolution in Settings or use a non-fake-IP DNS mode before public browsing; no direct-network fallback was attempted.';
 
 /** Conservative global-unicast policy, including mapped IP and transition ranges. */
 export function publicBrowserAddress(address: string): boolean {
@@ -479,7 +625,11 @@ export class PublicBrowserProxy {
   private endpoint = '';
   private cache = new Map<
     string,
-    { until: number; addresses: Array<{ address: string; family: number }> }
+    {
+      until: number;
+      addresses: Array<{ address: string; family: number }>;
+      upstreamHostname?: string;
+    }
   >();
   private lastFailure: { code: string; message: string } | null = null;
   private readonly serviceOrigin?: string;
@@ -516,11 +666,18 @@ export class PublicBrowserProxy {
     return proxy.listen();
   }
 
-  static async openService(url: string, options: Pick<ProxyOptions, 'resolver' | 'dial'> = {}) {
+  static async openService(
+    url: string,
+    options: Pick<ProxyOptions, 'resolver' | 'dial' | 'authorizeServiceSubresource'> = {},
+  ) {
     let origin: string;
     try { origin = new URL(url).origin; } catch { fail('INVALID_REQUEST', 'Invalid development service URL.'); }
     serviceBrowserTarget(url, origin);
     return new PublicBrowserProxy({ source: 'direct', forTarget: () => null }, options, origin).listen();
+  }
+
+  setServiceSubresourceAuthorizer(authorizer?: ServiceSubresourceAuthorizer) {
+    this.options = { ...this.options, authorizeServiceSubresource: authorizer };
   }
 
   private async listen() {
@@ -549,18 +706,27 @@ export class PublicBrowserProxy {
     return this.lastFailure;
   }
   private failed(error: unknown) {
-    const candidate = error as { code?: string };
+    const candidate = error as { code?: string; message?: string };
     if (candidate.code === 'BROWSER_PROXY_DNS_UNSUPPORTED')
       this.lastFailure = {
         code: candidate.code,
         message:
-          'The VPN returned synthetic DNS addresses (198.18.0.0/15). Enable upstream proxy remote DNS resolution in Settings or use a non-fake-IP DNS mode before public browsing; no direct-network fallback was attempted.',
+          typeof candidate.message === 'string' &&
+          /synthetic|fake-IP|198\.18\.0\.0\/15/i.test(candidate.message)
+            ? candidate.message
+            : FAKE_IP_NO_UPSTREAM_MESSAGE,
       };
     else if (candidate.code === 'SCOPE_DENIED')
       this.lastFailure = {
         code: 'SCOPE_DENIED',
-        message: this.serviceOrigin ? 'A development preview request was outside its selected service origin.' :
-          'A public browser request resolved to a local, private or reserved address.',
+        message:
+          typeof candidate.message === 'string' &&
+          (candidate.message === SERVICE_LOCAL_PORT_DENIED_MESSAGE ||
+            candidate.message.startsWith('Crossnode control endpoints'))
+            ? candidate.message
+            : this.serviceOrigin
+              ? 'A development preview request was outside its selected service origin.'
+              : 'A public browser request resolved to a local, private or reserved address.',
       };
     else
       this.lastFailure = {
@@ -594,35 +760,39 @@ export class PublicBrowserProxy {
 
   private isRemoteDnsEnabled(): boolean {
     const option = this.options.remoteDns;
+    if (option === undefined) return true;
     return typeof option === 'function' ? Boolean(option()) : Boolean(option);
   }
 
-  private hasUpstreamForRemoteDns(hostname: string, target?: URL): boolean {
-    if (this.upstream.source === 'direct') return false;
-    if (target) return Boolean(this.upstream.forTarget(target));
-    const host = net.isIP(hostname) === 6 ? '[' + hostname + ']' : hostname;
-    return Boolean(
-      this.upstream.forTarget(new URL('https://' + host)) ||
-        this.upstream.forTarget(new URL('http://' + host)),
+  private upstreamForFakeIp(hostname: string, target?: URL): ProxyAddress | null {
+    if (this.upstream.source === 'direct') return null;
+    if (target) return this.upstream.forTarget(target);
+    return (
+      this.upstream.forTarget(new URL('https://' + hostname + '/')) ??
+      this.upstream.forTarget(new URL('http://' + hostname + '/'))
     );
   }
 
-  private async resolveDestination(
+  private async resolveHost(
     hostname: string,
     target?: URL,
-  ): Promise<
-    | { kind: 'pinned'; addresses: Array<{ address: string; family: number }> }
-    | { kind: 'remote_domain'; hostname: string; addresses: Array<{ address: string; family: number }> }
-  > {
+    companionLoopback = false,
+  ): Promise<{ addresses: Array<{ address: string; family: number }>; upstreamHostname?: string }> {
     this.checkOpen();
     const rawHost = hostname
       .replace(/^\[|\]$/g, '')
       .replace(/\.+$/, '')
       .toLowerCase();
     if (this.serviceOrigin) {
-      const selected = new URL(this.serviceOrigin).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
       hostname = rawHost;
-      if (hostname !== selected) fail('SCOPE_DENIED', 'Development preview DNS is bound to its selected host.');
+      if (companionLoopback) {
+        if (!isLoopbackOrigin(this.serviceOrigin) || !isLoopbackHostname(hostname)) {
+          fail('SCOPE_DENIED', 'Development preview DNS is bound to its selected host.');
+        }
+      } else {
+        const selected = new URL(this.serviceOrigin).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+        if (hostname !== selected) fail('SCOPE_DENIED', 'Development preview DNS is bound to its selected host.');
+      }
     } else {
       const canonical = publicBrowserTarget('https://' + (net.isIP(rawHost) === 6 ? '[' + rawHost + ']' : rawHost));
       hostname = canonical.hostname
@@ -631,46 +801,85 @@ export class PublicBrowserProxy {
         .toLowerCase();
     }
     const cached = this.cache.get(hostname);
-    if (cached && cached.until > Date.now()) return { kind: 'pinned', addresses: cached.addresses };
+    if (cached && cached.until > Date.now()) {
+      if (cached.upstreamHostname) {
+        if (!this.isRemoteDnsEnabled())
+          fail('BROWSER_PROXY_DNS_UNSUPPORTED', FAKE_IP_REMOTE_DNS_DISABLED_MESSAGE);
+        if (!this.upstreamForFakeIp(hostname, target))
+          fail('BROWSER_PROXY_DNS_UNSUPPORTED', FAKE_IP_NO_UPSTREAM_MESSAGE);
+        if (!isFakeIpForwardablePublicHostname(hostname))
+          fail(
+            'SCOPE_DENIED',
+            'Public browser cannot forward IP literals, single-label, local, or internal hostnames through a fake-IP proxy route.',
+          );
+      }
+      return { addresses: cached.addresses, upstreamHostname: cached.upstreamHostname };
+    }
     const addresses = net.isIP(hostname)
       ? [{ address: hostname, family: net.isIP(hostname) }]
       : await resolveBrowserHost(hostname, this.options.resolver);
     this.checkOpen();
-    if (!this.serviceOrigin && addresses.some(({ address }) => isFakeIpAddress(address))) {
-      const domainBytes = Buffer.byteLength(hostname, 'utf8');
-      const allowRemoteDomain =
-        !net.isIP(hostname) &&
-        addresses.length > 0 &&
-        addresses.length <= 32 &&
-        addresses.every(({ address }) => isFakeIpAddress(address)) &&
-        this.isRemoteDnsEnabled() &&
-        this.hasUpstreamForRemoteDns(hostname, target) &&
-        domainBytes >= 1 &&
-        domainBytes <= 255;
-      if (allowRemoteDomain) {
-        const sorted = [...addresses].sort((a, b) => a.family - b.family);
-        // Intentionally not cached so turning remoteDns off takes effect immediately.
-        return { kind: 'remote_domain', hostname, addresses: sorted };
+    if (this.serviceOrigin) {
+      const requireLoopbackAddress = companionLoopback || hostname === 'localhost';
+      if (
+        !addresses.length ||
+        addresses.length > 32 ||
+        addresses.some(
+          ({ address }) =>
+            !net.isIP(address) || (requireLoopbackAddress && !(address === '::1' || /^127\./.test(address))),
+        )
+      ) {
+        fail('SCOPE_DENIED', 'The selected development host returned an invalid address.');
       }
-      fail('BROWSER_PROXY_DNS_UNSUPPORTED', 'The VPN returned synthetic private DNS addresses.');
+      const sorted = [...addresses].sort((a, b) => a.family - b.family);
+      if (this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!);
+      this.cache.set(hostname, { until: Date.now() + 30000, addresses: sorted });
+      return { addresses: sorted };
+    }
+    const mixedFakeIpMessage =
+      'DNS returned a mix of synthetic fake-IP (198.18.0.0/15) and regular addresses. Switch the VPN away from fake-IP DNS mode or ensure consistent proxy routing before public browsing.';
+    const hasFakeIp = addresses.some(({ address }) => isFakeIpAddress(address));
+    const allFakeIp = addresses.length > 0 && addresses.every(({ address }) => isFakeIpAddress(address));
+    if (this.options.remoteDns !== undefined && hasFakeIp && !allFakeIp) {
+      fail('BROWSER_PROXY_DNS_UNSUPPORTED', mixedFakeIpMessage);
     }
     if (
       !addresses.length ||
       addresses.length > 32 ||
-      addresses.some(({ address }) => this.serviceOrigin
-        ? !net.isIP(address) || hostname === 'localhost' && !(address === '::1' || /^127\./.test(address))
-        : !publicBrowserAddress(address))
-    )
-      fail('SCOPE_DENIED', this.serviceOrigin ? 'The selected development host returned an invalid address.' :
-        'Public browser DNS must resolve only to public addresses.');
+      addresses.some(({ address }) => !publicBrowserAddress(address) && !isFakeIpAddress(address))
+    ) {
+      fail('SCOPE_DENIED', 'Public browser DNS must resolve only to public addresses.');
+    }
+    if (hasFakeIp) {
+      if (!allFakeIp) {
+        fail('BROWSER_PROXY_DNS_UNSUPPORTED', mixedFakeIpMessage);
+      }
+      const upstream = this.upstreamForFakeIp(hostname, target);
+      if (!upstream) {
+        fail('BROWSER_PROXY_DNS_UNSUPPORTED', FAKE_IP_NO_UPSTREAM_MESSAGE);
+      }
+      if (!isFakeIpForwardablePublicHostname(hostname)) {
+        fail(
+          'SCOPE_DENIED',
+          'Public browser cannot forward IP literals, single-label, local, or internal hostnames through a fake-IP proxy route.',
+        );
+      }
+      if (!this.isRemoteDnsEnabled()) {
+        fail('BROWSER_PROXY_DNS_UNSUPPORTED', FAKE_IP_REMOTE_DNS_DISABLED_MESSAGE);
+      }
+      const sorted = [...addresses].sort((a, b) => a.family - b.family);
+      if (this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!);
+      this.cache.set(hostname, { until: Date.now() + 30000, addresses: sorted, upstreamHostname: hostname });
+      return { addresses: sorted, upstreamHostname: hostname };
+    }
     const sorted = [...addresses].sort((a, b) => a.family - b.family);
     if (this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(hostname, { until: Date.now() + 30000, addresses: sorted });
-    return { kind: 'pinned', addresses: sorted };
+    return { addresses: sorted };
   }
 
   async resolve(hostname: string, target?: URL) {
-    return (await this.resolveDestination(hostname, target)).addresses;
+    return (await this.resolveHost(hostname, target)).addresses;
   }
 
   private async socket(host: string, port: number, secure = false): Promise<Socket> {
@@ -750,17 +959,27 @@ export class PublicBrowserProxy {
     }
   }
 
-  private async connectTarget(target: URL): Promise<Socket> {
-    const resolution = await this.resolveDestination(target.hostname, target);
+  private async connectTarget(target: URL, companionLoopback = false): Promise<Socket> {
+    const resolved = await this.resolveHost(target.hostname, target, companionLoopback);
     const port = Number(target.port || (['https:', 'wss:'].includes(target.protocol) ? 443 : 80));
     const upstream = this.upstream.forTarget(target);
-    if (resolution.kind === 'remote_domain') {
+    if (resolved.upstreamHostname) {
       if (!upstream || this.upstream.source === 'direct')
-        fail('BROWSER_PROXY_DNS_UNSUPPORTED', 'The VPN returned synthetic private DNS addresses.');
-      return this.connectViaUpstream(upstream, resolution.hostname, port, true);
+        fail('BROWSER_PROXY_DNS_UNSUPPORTED', FAKE_IP_NO_UPSTREAM_MESSAGE);
+      const hostname = resolved.upstreamHostname;
+      if (!isFakeIpForwardablePublicHostname(hostname)) {
+        fail(
+          'SCOPE_DENIED',
+          'Public browser cannot forward IP literals, single-label, local, or internal hostnames through a fake-IP proxy route.',
+        );
+      }
+      if (!this.isRemoteDnsEnabled()) {
+        fail('BROWSER_PROXY_DNS_UNSUPPORTED', FAKE_IP_REMOTE_DNS_DISABLED_MESSAGE);
+      }
+      return this.connectViaUpstream(upstream, hostname, port, true);
     }
     let lastError: unknown;
-    for (const { address } of resolution.addresses.slice(0, 3)) {
+    for (const { address } of resolved.addresses.slice(0, 3)) {
       let socket: Socket | undefined;
       try {
         this.checkOpen();
@@ -779,9 +998,58 @@ export class PublicBrowserProxy {
     throw lastError ?? new Error('No usable public browser destination.');
   }
 
-  private target(value: string, websocket = false) {
-    return this.serviceOrigin ? serviceBrowserTarget(value, this.serviceOrigin, websocket) :
-      publicBrowserTarget(value, undefined, websocket);
+  private async authorizeRequestTarget(
+    value: string,
+    websocket = false,
+  ): Promise<{ target: URL; companionLoopback: boolean }> {
+    if (!this.serviceOrigin) {
+      return { target: publicBrowserTarget(value, undefined, websocket), companionLoopback: false };
+    }
+    const authorized = await authorizeServiceSubresource(
+      value,
+      this.serviceOrigin,
+      websocket,
+      this.options.authorizeServiceSubresource,
+    );
+    return { target: authorized.target, companionLoopback: !authorized.exactOrigin };
+  }
+
+  private async authorizeConnectTarget(
+    authority: string,
+    defaultScheme: string,
+  ): Promise<{ target: URL; companionLoopback: boolean }> {
+    if (!this.serviceOrigin) {
+      return { target: publicBrowserTarget('https://' + authority), companionLoopback: false };
+    }
+    try {
+      const authorized = await authorizeServiceSubresource(
+        defaultScheme + '//' + authority,
+        this.serviceOrigin,
+        true,
+        this.options.authorizeServiceSubresource,
+      );
+      return { target: authorized.target, companionLoopback: !authorized.exactOrigin };
+    } catch (firstError) {
+      if (
+        !this.options.authorizeServiceSubresource ||
+        !isLoopbackOrigin(this.serviceOrigin) ||
+        (firstError instanceof CrossnodeError && firstError.message.startsWith('Crossnode control endpoints'))
+      ) {
+        throw firstError;
+      }
+      const altScheme = defaultScheme === 'http:' ? 'https:' : 'http:';
+      try {
+        const authorized = await authorizeServiceSubresource(
+          altScheme + '//' + authority,
+          this.serviceOrigin,
+          true,
+          this.options.authorizeServiceSubresource,
+        );
+        return { target: authorized.target, companionLoopback: !authorized.exactOrigin };
+      } catch {
+        throw firstError;
+      }
+    }
   }
 
   private async socksConnect(
@@ -823,6 +1091,7 @@ export class PublicBrowserProxy {
       host = Buffer.concat([Buffer.from([domain.length]), domain]);
       addressType = 3;
     } else if (net.isIP(address) === 4) {
+      // Numeric IP is passed explicitly; the upstream must not resolve the hostname again.
       host = Buffer.from(address.split('.').map(Number));
       addressType = 1;
     } else {
@@ -869,8 +1138,8 @@ export class PublicBrowserProxy {
       // Chromium also tunnels plain ws:// through CONNECT. The service's selected
       // scheme supplies its default port; the tunnel still reaches only that exact authority.
       const scheme = this.serviceOrigin ? new URL(this.serviceOrigin).protocol : 'https:';
-      const target = this.target(scheme + '//' + req.url);
-      const upstream = await this.connectTarget(target);
+      const { target, companionLoopback } = await this.authorizeConnectTarget(req.url, scheme);
+      const upstream = await this.connectTarget(target, companionLoopback);
       if (client.destroyed) {
         upstream.destroy();
         return;
@@ -898,10 +1167,15 @@ export class PublicBrowserProxy {
     }
     let upstream: Socket | undefined;
     try {
-      const target = this.target(req.url ?? '');
+      const { target, companionLoopback } = await this.authorizeRequestTarget(req.url ?? '');
+      // Page route guards do not see redirects, so a same-origin document could be redirected
+      // to a companion port. Fetch metadata is set by the browser; page scripts cannot change it.
+      if (companionLoopback && (req.headers['sec-fetch-mode'] === 'navigate' ||
+          ['document', 'iframe', 'frame'].includes(String(req.headers['sec-fetch-dest']))))
+        fail('SCOPE_DENIED', 'Development preview navigation is limited to the selected service origin.');
       if (target.protocol !== 'http:')
         fail('SCOPE_DENIED', 'HTTPS requires an authenticated CONNECT tunnel.');
-      upstream = await this.connectTarget(target);
+      upstream = await this.connectTarget(target, companionLoopback);
       if (req.destroyed || res.destroyed) {
         upstream.destroy();
         return;
@@ -948,10 +1222,10 @@ export class PublicBrowserProxy {
     }
     let upstream: Socket | undefined;
     try {
-      const target = this.target(req.url ?? '', true);
+      const { target, companionLoopback } = await this.authorizeRequestTarget(req.url ?? '', true);
       if (!['http:', 'ws:'].includes(target.protocol))
         fail('SCOPE_DENIED', 'Secure WebSockets require a CONNECT tunnel.');
-      upstream = await this.connectTarget(target);
+      upstream = await this.connectTarget(target, companionLoopback);
       if (client.destroyed) {
         upstream.destroy();
         return;

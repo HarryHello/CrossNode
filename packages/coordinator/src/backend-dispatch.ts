@@ -24,6 +24,7 @@ import {
   probeAgentProfile,
   prospectiveDirectory,
   diagnoseAgentProfile,
+  withoutLiveInference,
 } from './agent-runtime.ts';
 import { autoRefreshNativeConfig, type AgentProfile, type AgentProfileRecord } from '../../agent-host/src/profile.ts';
 import {
@@ -417,6 +418,18 @@ export async function dispatchManagementProcedure(
   if (method === 'skills.install_cancel') return backend.skillInstalls.cancel(p.install_id);
   if (method === 'skills.open_login') return backend.skillInstalls.openLogin(p.install_id);
   if (method === 'skills.installs') return backend.skillInstalls.list();
+  if (method === 'plugins.list') return backend.plugins.list();
+  if (method === 'plugins.install') return backend.plugins.install(p.source);
+  if (method === 'plugins.create') return backend.plugins.create(p);
+  if (method === 'plugins.set_enabled') return backend.plugins.setEnabled(p.id, p.enabled);
+  if (method === 'plugins.reload') return backend.plugins.reload(p.id);
+  if (method === 'plugins.update') return backend.plugins.update(p.id);
+  if (method === 'plugins.remove') return backend.plugins.remove(p.id);
+  if (method === 'plugins.call') return backend.plugins.call(p.id, p.method, p.params);
+  if (method === 'plugins.market.source.get') return backend.plugins.market.getSource();
+  if (method === 'plugins.market.source.set') return backend.plugins.market.setSource(p.source);
+  if (method === 'plugins.market.list') return backend.plugins.market.list(p);
+  if (method === 'plugins.market.preview') return backend.plugins.market.preview(p);
   if (method === 'extensions.create') {
     backend.validateExtension(p);
     return backend.extensionRegistry.create(p);
@@ -605,8 +618,6 @@ export async function dispatchManagementProcedure(
       if (p.permission_id !== null) {
         const option = resolveProfileDefaultPermission(profile.provider, p.permission_id);
         if (!option) fail('INVALID_REQUEST', 'This permission option is not available for the selected Agent.');
-        if (option.legacy_mode === 'full_access' && !p.full_access_confirmed)
-          fail('INVALID_REQUEST', 'Confirm full access before making it the default for new conversations.');
       }
       const permission_id = backend.agentProfiles.setDefaultPermission(profile.id, p.permission_id);
       return { agent_profile_id: profile.id, permission_id };
@@ -888,6 +899,13 @@ export async function dispatchManagementProcedure(
     backend.conversationGoals.pauseForUser(p.conversation_id);
     return backend.conversations.interjections.sendNow(p);
   }
+  if (method === 'conversations.interjection.flush') {
+    backend.assertConversationInput(p.conversation_id);
+    backend.conversationGoals.pauseForUser(p.conversation_id);
+    return backend.conversations.interjections.flush(p);
+  }
+  if (method === 'conversations.interjection.take_back')
+    return backend.conversations.interjections.takeBack(p);
   if (method === 'conversations.goal.get') return backend.conversationGoals.visible(p.conversation_id);
   if (method === 'conversations.goal.set') {
     const chat = backend.conversations.get(p.conversation_id);
@@ -938,6 +956,12 @@ export async function dispatchManagementProcedure(
   }
   if (method === 'conversations.unread_counts') {
     return backend.conversations.unreadCountsInBatches();
+  }
+  if (method === 'conversations.activity') {
+    return (p.session_ids as string[]).flatMap((id) => {
+      const work = backend.sessionLiveWork.read(id, backend.sessions.currentActivity(id));
+      return work ? [{ session_id: id, ...work }] : [];
+    });
   }
   if (method === 'conversations.mark_read') return backend.conversations.markRead(p);
   if (method === 'conversations.pin') return backend.conversations.pin(p);
@@ -1013,9 +1037,27 @@ export async function dispatchManagementProcedure(
           .catch(() => {});
       }
       if (
+        p.settings !== undefined &&
+        canonical(previous.settings.authorization) !== canonical(updated.settings.authorization)
+      ) {
+        backend.swarmService.syncHostConversationPermission?.(
+          p.conversation_id,
+          updated.settings.authorization,
+          previous.settings.authorization,
+        );
+      }
+      if (
         canonical(updated.runtime_options) === canonical(previous.runtime_options) &&
         canonical(updated.settings.native_controls) === canonical(previous.settings.native_controls) &&
         (updated.agent_profile?.provider!=='codex' || updated.settings.work_mode===previous.settings.work_mode)
+      )
+        return updated;
+      // A resumed spare switches model and effort when the message arrives.
+      if (
+        canonical(withoutLiveInference(updated.runtime_options)) ===
+          canonical(withoutLiveInference(previous.runtime_options)) &&
+        canonical(updated.settings.native_controls) === canonical(previous.settings.native_controls) &&
+        backend.sessions.conversationRuntimes.sparesInferenceChange(p.conversation_id)
       )
         return updated;
       // The conversation update is already durable; speculative prewarm teardown must not block
@@ -1033,10 +1075,45 @@ export async function dispatchManagementProcedure(
         void backend.prepareFreshClaudeConversation(updated, 'updated').catch(() => {});
       return updated;
     };
-    if (
+    const applyExtensionCleanup = async (updated: Conversation) => {
+      if (
+        p.settings &&
+        (canonical(updated.settings.disabled_extension_ids) !==
+          canonical(previous.settings.disabled_extension_ids) ||
+          canonical(updated.settings.extension_ids ?? null) !==
+            canonical(previous.settings.extension_ids ?? null))
+      ) {
+        const turnIds = backend.db
+          .prepare('SELECT id FROM conversation_turns WHERE conversation_id=?')
+          .all(p.conversation_id)
+          .map((row) => String(row.id));
+        let swarmSessionIds: string[] = [];
+        try {
+          swarmSessionIds = backend.db
+            .prepare(
+              `SELECT sms.session_id
+               FROM swarm_member_sessions sms
+               JOIN swarms s ON s.id = sms.swarm_id
+               WHERE s.host_conversation_id = ?`,
+            )
+            .all(p.conversation_id)
+            .map((row) => String(row.session_id));
+        } catch {
+          swarmSessionIds = [];
+        }
+        await backend.extensions.closeIdleExcluded([...new Set([...turnIds, ...swarmSessionIds])], {
+          extensionIds: updated.settings.extension_ids,
+          disabledExtensionIds: updated.settings.disabled_extension_ids,
+        });
+      }
+    };
+    // native_controls changes can recalculate authorization.permission_mode inside conversations.update.
+    const mightChangeAuthorization = Boolean(
       p.settings &&
-      canonical(p.settings.authorization) !== canonical(previous.settings.authorization)
-    ) {
+        (canonical(p.settings.authorization) !== canonical(previous.settings.authorization) ||
+          canonical(p.settings.native_controls) !== canonical(previous.settings.native_controls)),
+    );
+    if (mightChangeAuthorization) {
       backend.conversationPermissionChanges.add(p.conversation_id);
       try {
         try {
@@ -1047,39 +1124,74 @@ export async function dispatchManagementProcedure(
         }
         backend.conversationGoals.pauseForUser(p.conversation_id);
         const host = backend.requireOpen(previous.project_id);
-        for (const row of backend.db
-          .prepare(
-            'SELECT grant_id FROM conversation_turns WHERE conversation_id=? AND grant_id IS NOT NULL',
-          )
-          .all(p.conversation_id)) {
-          await host.revokeGrant(String(row.grant_id), 'permission_changed');
-          const session = backend.db
-            .prepare('SELECT id FROM agent_sessions WHERE grant_id=?')
-            .get(row.grant_id);
-          if (session) await backend.extensions.closeSession(String(session.id), true);
+        // Commit the updated conversation settings FIRST (synchronous SQLite update) so any
+        // Swarm member reading host permissions immediately sees the committed mode rather
+        // than the pre-update mode during async command/extension cleanup.
+        const updated = backend.conversations.update(p);
+        const cleanupErrors: unknown[] = [];
+        if (canonical(updated.settings.authorization) !== canonical(previous.settings.authorization)) {
+          const turnGrantRows = backend.db
+            .prepare(
+              'SELECT grant_id FROM conversation_turns WHERE conversation_id=? AND grant_id IS NOT NULL',
+            )
+            .all(p.conversation_id);
+          for (const row of turnGrantRows) {
+            host.store?.revoke?.(String(row.grant_id), 'permission_changed');
+          }
+          // Invoke Swarm narrowing before any await so its synchronous prefix revokes all
+          // affected active & historical Swarm grants and stops active turns immediately.
+          // Attach error capture immediately so a rejection during turn-grant awaits cannot
+          // become an unhandled Promise rejection.
+          const swarmNarrowing = Promise.resolve(
+            backend.swarmService.enforceHostPermissionNarrowing?.(
+              p.conversation_id,
+              previous.settings.authorization,
+              updated.settings.authorization,
+              async (sessionId) => {
+                await backend.extensions.closeSession(sessionId, true);
+              },
+            ),
+          ).catch((error) => {
+            cleanupErrors.push(error);
+          });
+          for (const row of turnGrantRows) {
+            try {
+              await host.revokeGrant(String(row.grant_id), 'permission_changed');
+            } catch (error) {
+              cleanupErrors.push(error);
+            }
+            const session = backend.db
+              .prepare('SELECT id FROM agent_sessions WHERE grant_id=?')
+              .get(row.grant_id);
+            if (session) {
+              try {
+                await backend.extensions.closeSession(String(session.id), true);
+              } catch (error) {
+                cleanupErrors.push(error);
+              }
+            }
+          }
+          await swarmNarrowing;
         }
-        return await refreshFreshPreparation(backend.conversations.update(p));
+        try {
+          await applyExtensionCleanup(updated);
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+        let prepared: Conversation = updated;
+        try {
+          prepared = await refreshFreshPreparation(updated);
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+        if (cleanupErrors.length > 0) throw cleanupErrors[0];
+        return prepared;
       } finally {
         backend.conversationPermissionChanges.delete(p.conversation_id);
       }
     }
     const updated = backend.conversations.update(p);
-    if (
-      p.settings &&
-      (canonical(updated.settings.disabled_extension_ids) !==
-        canonical(previous.settings.disabled_extension_ids) ||
-        canonical(updated.settings.extension_ids ?? null) !==
-          canonical(previous.settings.extension_ids ?? null))
-    ) {
-      const turnIds = backend.db
-        .prepare('SELECT id FROM conversation_turns WHERE conversation_id=?')
-        .all(p.conversation_id)
-        .map((row) => String(row.id));
-      await backend.extensions.closeIdleExcluded(turnIds, {
-        extensionIds: updated.settings.extension_ids,
-        disabledExtensionIds: updated.settings.disabled_extension_ids,
-      });
-    }
+    await applyExtensionCleanup(updated);
     backend.conversationGoals.pauseForUser(p.conversation_id);
     return await refreshFreshPreparation(updated);
   }
@@ -1154,7 +1266,9 @@ export async function dispatchManagementProcedure(
       fail('BUSY', '正在为当前会话创建分支，请稍候。');
     backend.conversationForksInFlight.add(p.conversation_id);
     try {
-      return await backend.conversations.forkConversation(p);
+      const created = await backend.conversations.forkConversation(p);
+      void backend.prepareFreshClaudeConversation(created, 'created').catch(() => {});
+      return created;
     } finally {
       backend.conversationForksInFlight.delete(p.conversation_id);
     }
@@ -1207,7 +1321,7 @@ export async function dispatchManagementProcedure(
     return backend.sessions.setOptions(p.session_id, p.expected_revision, p.options);
   if (method === 'sessions.cancel') return backend.sessions.cancel(p.session_id, 'session_cancelled', { nativeInterrupt: true });
   if (method === 'sessions.events')
-    return backend.sessions.events(p.session_id, p.after, p.limit, p.latest, p.exclude_kinds);
+    return backend.sessions.events(p.session_id, p.after, p.limit, p.latest, p.exclude_kinds, p.stream_events, p.exclude_subagents);
   if (method === 'sessions.create') {
     const sourceId = p.resume_from ?? p.fork_from?.session_id ?? p.materialized_fork?.source_session_id;
     if (sourceId) {

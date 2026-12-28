@@ -18,6 +18,7 @@ export interface DshControlModules {
   llm?: string;
   nativeToolExecutor?: string;
   toolRegistryNative?: string;
+  toolTodo?: string;
   sessionStore?: string;
   sessionDataPersisted?: string;
   nativeState?: {plan:string;permission:string;goal:string;goalDriver:string;goalCommand:string;goalTool:string};
@@ -74,6 +75,9 @@ export function resolveDshControlModules(executable: string, args: string[] = []
       let toolRegistryNative: string | undefined;
       try { toolRegistryNative = resolve('@deepseek-ai/dsh-tool-registry-native'); }
       catch { /* DSH <0.2.3-alpha.4 uses dsh-tool-executor-native or tools mode. */ }
+      let toolTodo: string | undefined;
+      try { toolTodo = resolve('@deepseek-ai/dsh-tool-todo'); }
+      catch { /* Older DSH installations may omit the native todo tool plugin. */ }
       let sessionStore: string | undefined;
       try { sessionStore = resolve('@deepseek-ai/dsh-session-store'); }
       catch { /* DSH <0.2.3-alpha.4 provides ctx.sessions from dsh-session. */ }
@@ -99,6 +103,7 @@ export function resolveDshControlModules(executable: string, args: string[] = []
         userQuestions,
         nativeToolExecutor,
         toolRegistryNative,
+        toolTodo,
         sessionStore,
         sessionDataPersisted,
         nativeState,
@@ -176,8 +181,13 @@ export function apply(ctx, config = {}) {
   const lifetime = new AbortController();
   let active, mode = 'default', closing;
   let subagentPolicy = ${JSON.stringify(options.disableSubagents ? 'off' : (options.subagentPolicy ?? 'balanced'))};
+  let subagentsDegradedReason = null;
+  const isSubagentTool = name => name === 'subagent' || name === 'subagent_fork' || (typeof name === 'string' && name.startsWith('subagent_'));
   ctx.provide?.('crossnodeSubagentPolicy', {
-    isBlocked: name => subagentPolicy === 'off' && (name === 'subagent' || name === 'subagent_fork'),
+    isBlocked: name => (subagentPolicy === 'off' || subagentsDegradedReason !== null || !supportedSubagents()) && isSubagentTool(name),
+    reason: () => subagentsDegradedReason
+      ? 'Native subagents are disabled in this DSH runtime because lifecycle controls (wait/interrupt) are unavailable; complete the task directly.'
+      : undefined,
   });
 ${dshSubagentControlsSource()}
 ${modules.nativeState ? dshNativeStateSource(nativePermissions) : 'const stateCommands=false; function publishState(){};'}
@@ -253,7 +263,8 @@ ${modules.nativeState ? dshNativeStateSource(nativePermissions) : 'const stateCo
   const promptIds = new Map(), steering = new Map();
   ctx.on('session/event', (session, event) => { if(event.type === 'turn/end') promptIds.delete(String(session.id)); });
   ctx.systemPrompt.section({ name:'crossnode:planning', order:90, interpolate:false,
-    text:() => !stateCommands && mode === 'plan' ? ${JSON.stringify(dshPlanInstructions)} : '' });
+    text:() => [!stateCommands && mode === 'plan' ? ${JSON.stringify(dshPlanInstructions)} : '',
+      subagentsDegradedReason ? 'Native subagent tools are disabled in this DSH runtime because lifecycle controls (wait/interrupt) are unavailable; complete tasks directly without calling subagent or subagent_fork.' : ''].filter(Boolean).join('\\n\\n') });
   const stop = () => closing ??= (async () => {
     lifetime.abort();
     await Promise.allSettled([transport.flush()]);
@@ -265,8 +276,15 @@ ${modules.nativeState ? dshNativeStateSource(nativePermissions) : 'const stateCo
       await ctx.get('loader')?.await();
       const result = await server.handleRequest(method, params);
       const query = typeof server.query === 'function' && !!ctx.get('commands');
-      if(${nativePermissions && !!modules.subagents && !options.disableSubagents} && !supportedSubagents()) throw new Error('DSH_SUBAGENT_LIFECYCLE_UNSUPPORTED');
-      return {...result, capabilities:{...result.capabilities,sessionSteer:typeof createUserMessage === 'function'}, crossnodeControls:{version:1, query, query_compact:query && ${!!modules.queryCommands}, state_commands:stateCommands,goal:stateCommands,compact:typeof ctx.compaction?.compactNow === 'function', plan:true,native_permissions:${nativePermissions},subagents:supportedSubagents()}};
+      const subagentLifecycleSupported = supportedSubagents();
+      const subagentsEnabled = !${!!options.disableSubagents} && subagentLifecycleSupported;
+      if (${nativePermissions && !!modules.subagents && !options.disableSubagents} && !subagentLifecycleSupported) {
+        subagentPolicy = 'off';
+        subagentsDegradedReason = 'DSH_SUBAGENT_LIFECYCLE_UNSUPPORTED';
+      } else if (!subagentsEnabled) {
+        subagentPolicy = 'off';
+      }
+      return {...result, capabilities:{...result.capabilities,sessionSteer:typeof createUserMessage === 'function'}, crossnodeControls:{version:1, query, query_compact:query && ${!!modules.queryCommands}, state_commands:stateCommands,goal:stateCommands,compact:typeof ctx.compaction?.compactNow === 'function', plan:true,native_permissions:${nativePermissions},subagents:subagentsEnabled,...(subagentsDegradedReason?{subagents_degraded_reason:subagentsDegradedReason}:{})}};
     }
     ${modules.nativeState ? `if(method==='crossnode/syncControls') return syncNativeControls(params);` : ''}
     ${nativePermissions ? `if(method === 'crossnode/setPermissions') {
@@ -315,7 +333,7 @@ ${modules.nativeState ? dshNativeStateSource(nativePermissions) : 'const stateCo
     if (method === 'crossnode/setSubagentPolicy') {
       if (closing || active) throw new Error('CROSSNODE_CONTROL_BUSY');
       if (!params || !['off', 'balanced', 'aggressive'].includes(params.policy)) throw new Error('CROSSNODE_CONTROL_INVALID');
-      subagentPolicy = ${options.disableSubagents ? "'off'" : 'params.policy'};
+      subagentPolicy = (${!!options.disableSubagents} || subagentsDegradedReason !== null || !supportedSubagents()) ? 'off' : params.policy;
       return { policy: subagentPolicy };
     }
     if (method === 'crossnode/setMode' || method === 'crossnode/compact') {

@@ -309,6 +309,33 @@ if (argv.includes('--input-format')) {
   };
 }
 
+test('every turn announces its end once, after which the conversation accepts the next message', execution, async t => {
+  const f = await setup(t), chat = await f.create('chat-turn-end');
+  const project_id = f.config.workspace.id;
+  const ends = () => f.backend.managementEvents(0, 200).filter((event) => event.kind === 'conversation.turn_finished').map((event) => event.payload as any);
+  const end = (id: string): Promise<any> => until(async () => ends().find((payload) => payload.session_id === id), Boolean, 'end of ' + id);
+
+  await f.send(chat.id, 'turn-ends-well');
+  assert.deepEqual(await end('turn-ends-well'), { project_id, conversation_id: chat.id, session_id: 'turn-ends-well', status: 'succeeded' });
+  // Whoever waited for the event can go on at once.
+  await f.send(chat.id, 'turn-is-stopped', 'wait synthetic');
+  await f.started('turn-is-stopped');
+  await f.call('conversations.cancel', { conversation_id: chat.id });
+  assert.equal((await end('turn-is-stopped')).status, 'cancelled');
+  await f.finished('turn-is-stopped');
+
+  // Fails before there is a session to report anything.
+  const service = f.backend.conversations as any, issue = service.ports.issueGrant;
+  service.ports.issueGrant = async () => fail('INVALID_REQUEST', 'no grant');
+  await f.send(chat.id, 'turn-never-starts');
+  service.ports.issueGrant = issue;
+  assert.equal((await end('turn-never-starts')).status, 'failed');
+
+  await delay(300);
+  assert.deepEqual(ends().map((payload) => payload.session_id), ['turn-ends-well', 'turn-is-stopped', 'turn-never-starts']);
+  assert.equal(f.host.store.localEvents(0, 200).some((event) => event.kind === 'conversation.turn_finished'), false);
+});
+
 test(
   'Completed response is visible and timed before slow owned-turn cleanup; sending stays blocked until release',
   execution,
@@ -520,7 +547,7 @@ test('a conversation creation failure after insertion remains unknown and never 
   assert.equal(f.backend.db.prepare('SELECT COUNT(*) n FROM conversations').get()!.n, 1);
 });
 
-test('Recovery of an unconfirmed preparing message keeps an unknown barrier even when no execution row exists', async (t) => {
+test('A message interrupted before launch stays unknown until the owner sends again and is never submitted itself', async (t) => {
   const f = await setup(t);
   const conversation = await f.create('chat-unaccepted-recovery');
   const request = {
@@ -557,9 +584,15 @@ test('Recovery of an unconfirmed preparing message keeps an unknown barrier even
   const grantsBefore = f.host.config.grants.length;
   const replay = await f.call('conversations.send', request);
   assert.equal(replay.turn.status, 'unknown');
-  await assert.rejects(f.send(conversation.id, 'conversation-no-unknown-bypass'), {
-    code: 'SESSION_RECOVERY_REQUIRES_REVIEW',
-  });
+  assert.deepEqual(recovered.context_recovery, { available: true, reason: 'interruption_unclassified' });
+  (f.backend as any).conversations.ports.validate = async () =>
+    fail('INVALID_CONFIG', 'Synthetic stop after recovery and before a grant.');
+  const next = await f.send(conversation.id, 'conversation-after-unlaunched');
+  assert.equal(next.turn.error.code, 'INVALID_CONFIG');
+  const turns = await f.call('conversations.messages', { conversation_id: conversation.id });
+  const interrupted = turns.find((turn: any) => turn.id === request.id);
+  assert.equal(interrupted.status, 'failed');
+  assert.equal(interrupted.error.code, 'SESSION_INTERRUPTED_RECOVERED');
   assert.equal(f.host.config.grants.length, grantsBefore);
   assert.equal(f.backend.sessions.live.size, 0);
   assert.deepEqual(await f.call('sessions.list'), []);
@@ -574,7 +607,7 @@ test(
     const conversation = await f.create('chat-reset-unknown-barrier');
     await f.reopen((db) => {
       const now = new Date().toISOString();
-      // An interrupted intent has no execution evidence or native process.
+      // No execution row and no restart record: whether an Agent ever ran is undecidable.
       db.prepare(
         'INSERT INTO conversation_turns(id,conversation_id,key,request_hash,text,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
       ).run(
@@ -583,7 +616,7 @@ test(
         'conversation-old-unknown-once',
         'synthetic-interrupted-intent',
         'An old interrupted message.',
-        'preparing',
+        'unknown',
         now,
         now,
       );
@@ -1517,6 +1550,24 @@ test('conversations.update preserves fresh prewarm on non-runtime edits and re-p
  assert.equal(prepares.length, 4);
  assert.deepEqual(prepares[3], { trigger: 'updated', effort: 'medium', mode: 'acceptEdits' });
  assert.equal(modeUpdated.settings.native_controls?.permission_mode, 'acceptEdits');
+
+ // A resumed Claude spare switches model and effort itself; any other choice still replaces it.
+ t.mock.method(f.backend.sessions.conversationRuntimes, 'sparesInferenceChange', () => true);
+ const kept = await f.call('conversations.update', {
+  conversation_id: chat.id,
+  expected_revision: modeUpdated.revision,
+  runtime_options: { ...modeUpdated.runtime_options, model: 'sonnet', reasoning_effort: 'high' },
+ });
+ assert.equal(kept.runtime_options.reasoning_effort, 'high');
+ assert.equal(discards.length, 3);
+ assert.equal(prepares.length, 4);
+ await f.call('conversations.update', {
+  conversation_id: chat.id,
+  expected_revision: kept.revision,
+  runtime_options: { ...kept.runtime_options, reasoning_effort: 'low', web_search: 'live' },
+ });
+ assert.equal(discards.length, 4);
+ assert.equal(prepares.length, 5);
 });
 
 test('conversations.update marks pre-commit rejections as rejected and keeps committed updates succeeded when prewarm discard throws', async t => {

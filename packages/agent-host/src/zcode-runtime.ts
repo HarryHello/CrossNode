@@ -4,8 +4,9 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { DashboardUpdate } from '../../contracts/src/dashboard.ts';
+import { isZcodeChecklistTool } from '../../contracts/src/plan.ts';
 import type { UserQuestion } from '../../contracts/src/user-input.ts';
-import { ZcodeDashboardCollector } from './dashboard-zcode.ts';
+import { ZcodeDashboardCollector, zcodeUsageEntry } from './dashboard-zcode.ts';
 import type { AgentImageInput } from './image-input.ts';
 import { attachmentTransportLimits, isCanonicalBase64, rasterMediaTypes } from './image-input.ts';
 import type { NativeApprovalHandler } from './native-controls.ts';
@@ -23,6 +24,7 @@ import {
   isNativeInteractivePromptTool,
   isNativeSubagentTool,
   isNativeSwarmOrchestrationTool,
+  resolveEffectiveSubagentPolicy,
   type SwarmRuntimeControls,
 } from './swarm-controls.ts';
 import {
@@ -344,7 +346,7 @@ export interface ZcodePermissionGateInput {
 }
 
 export type ZcodePermissionGateDecision =
-  | { action: 'allow'; reason: 'CROSSNODE_BRIDGE' | 'FULL_ACCESS' }
+  | { action: 'allow'; reason: 'CROSSNODE_BRIDGE' | 'CHECKLIST_TOOL' | 'FULL_ACCESS' }
   | {
       action: 'deny';
       reason:
@@ -360,9 +362,10 @@ export type ZcodePermissionGateDecision =
  * Pure permission gate for ZCode `interaction/requestPermission` requests.
  * Priority order:
  *   1. Crossnode bridge MCP tools -> allow (`CROSSNODE_BRIDGE`)
+ *   1b. ZCode's own checklist tools (`TodoWrite`/`TodoRead`, unless `disableTools`) -> allow (`CHECKLIST_TOOL`)
  *   2. `read_only` / `crossnode_read_only` / `disableTools` -> deny (`READ_ONLY`) with MCP redirect
  *   3. Swarm orchestration / worktree / schedule / unattended interactive-prompt tools -> deny (`SWARM_NATIVE_ORCHESTRATION_DENIED`)
- *   4. `subagentPolicy === 'off'` or Swarm worker + native subagent tool -> deny (`SUBAGENT_POLICY_OFF`)
+ *   4. effective `subagentPolicy === 'off'` + native subagent tool -> deny (`SUBAGENT_POLICY_OFF`)
  *   5. `full_access` -> allow (`FULL_ACCESS`) — checked BEFORE `swarm.unattended`
  *   6. `swarm.unattended` without `full_access` -> fail-closed deny (`SWARM_UNATTENDED`) with MCP redirect
  *   7. Otherwise -> delegate to Crossnode's `nativeApproval` handler
@@ -372,6 +375,10 @@ export function evaluateZcodePermissionGate(
 ): ZcodePermissionGateDecision {
   if (input.isBridge) {
     return { action: 'allow', reason: 'CROSSNODE_BRIDGE' };
+  }
+
+  if (!input.disableTools && isZcodeChecklistTool(input.toolName)) {
+    return { action: 'allow', reason: 'CHECKLIST_TOOL' };
   }
 
   const toolLabel = input.toolName?.trim() || 'zcode_tool';
@@ -412,7 +419,7 @@ export function evaluateZcodePermissionGate(
   }
 
   if (
-    (input.subagentPolicy === 'off' || input.swarm?.role === 'worker') &&
+    resolveEffectiveSubagentPolicy(input.subagentPolicy, input.swarm) === 'off' &&
     isNativeSubagentTool(input.toolName)
   ) {
     return {
@@ -467,7 +474,7 @@ export function computeToolDenylist(
       for (const tool of ZCODE_SWARM_UNATTENDED_DENYLIST) add(tool);
     }
   }
-  if (controls?.subagentPolicy === 'off' || controls?.swarm?.role === 'worker') {
+  if (resolveEffectiveSubagentPolicy(controls?.subagentPolicy, controls?.swarm) === 'off') {
     for (const tool of ZCODE_NATIVE_SUBAGENT_DENYLIST) add(tool);
   }
   return denied.length > 0 ? denied : undefined;
@@ -614,6 +621,9 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
   let sessionId: string | undefined;
   let currentMode: string | undefined;
   let currentSubagentPolicy = options.subagentPolicy;
+  // ZCode otherwise launches every subagent in the background, and its result then arrives after
+  // `turn.completed` has already closed the Crossnode turn.
+  let foregroundSubagents = true;
   let observedSessionTitle: string | null = null;
   let stderrTail = '';
   const nativeSession: Record<string, unknown> = {};
@@ -690,6 +700,25 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
   };
 
   let dashboard: ZcodeDashboardCollector | undefined;
+  let requestUsageReported = false;
+
+  /** Counts one model request, and tells the live status line about it. */
+  const observeModelUsage = (payload: ObjectValue) => {
+    dashboard?.observeModelRequestCompleted(payload);
+    // A title is written beside the turn; its tokens are not part of the reply.
+    if (!active || ['session_title', 'goal_summary_title'].includes(String(payload.querySource))) return;
+    const entry = zcodeUsageEntry(payload, 'live');
+    if (!entry) return;
+    lifecycle('message_usage', {
+      counts: {
+        // Without the cached part, which ZCode includes in its own input count.
+        inputTokens: entry.input_tokens,
+        outputTokens: entry.output_tokens,
+        cacheReadTokens: entry.cache_read_tokens,
+        cacheWriteTokens: entry.cache_write_tokens,
+      },
+    });
+  };
 
   const updateNativeSessionFromSnapshot = (snapshot: unknown) => {
     if (!record(snapshot)) return;
@@ -896,6 +925,7 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
     if (method === 'session/requestRuntimePreferences') {
       sendResponse(requestId, {
         nativeSearchEnhancementsEnabled: options.webSearchEnabled === true,
+        ...(foregroundSubagents ? { agentAlwaysBackgroundEnabled: false } : {}),
       });
       return;
     }
@@ -1343,13 +1373,21 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
     }
 
     if (type === 'model_request_completed' || type === 'model.completed') {
-      dashboard?.observeModelRequestCompleted(payload);
+      observeModelUsage(payload);
       return;
     }
 
     if (type === 'session.updated') {
       if (record(payload.usage) || typeof payload.outputTokens === 'number') {
-        dashboard?.observeModelRequestCompleted(payload);
+        // ZCode reports a request twice: a status event, which has a `type`, when the provider answers,
+        // then the finished model step, which has a `stopReason`, with the same usage. The step counts
+        // only for a CLI that sends no usage in its status events.
+        if (typeof payload.type === 'string') requestUsageReported = true;
+        else if (requestUsageReported && payload.stopReason !== undefined) {
+          dashboard?.observe({ sessionUpdate: 'usage_update', contextWindow: payload.contextWindow });
+          return;
+        }
+        observeModelUsage(payload);
       } else if (record(payload.contextUsage)) {
         emitSessionUpdate({
           sessionUpdate: 'usage_update',
@@ -1735,10 +1773,23 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
       const workspace = { workspacePath: options.cwd, workspaceKey: options.cwd };
       currentMode = undefined;
 
+      // ZCode validates the preferences reply strictly while opening a session, so a version that
+      // predates this field rejects the open. Ask again without it.
+      const openSession = async (method: string, params: ObjectValue) => {
+        try {
+          return await request(method, params);
+        } catch (cause) {
+          if (!foregroundSubagents || !(cause instanceof Error) || !cause.message.includes('agentAlwaysBackgroundEnabled'))
+            throw cause;
+          foregroundSubagents = false;
+          return await request(method, params);
+        }
+      };
+
       let snapshot: unknown;
       if (options.fork) {
         options.progress?.('forking_session');
-        const forked = await request('session/fork', {
+        const forked = await openSession('session/fork', {
           sessionId: options.fork.source_native_session_id,
           target: { kind: 'latestCheckpoint' },
         });
@@ -1748,7 +1799,7 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
         snapshot = record(forked) && record(forked.snapshot) ? forked.snapshot : forked;
       } else if (options.resume) {
         options.progress?.('restoring_session');
-        snapshot = await request('session/resume', {
+        snapshot = await openSession('session/resume', {
           sessionId: options.resume,
           workspace,
           ...(initialThoughtLevel ? { thoughtLevel: initialThoughtLevel } : {}),
@@ -1757,7 +1808,7 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
         });
       } else {
         const createModelSelection = resolveModelSelection(options.model, options.reasoningEffort);
-        snapshot = await request('session/create', {
+        snapshot = await openSession('session/create', {
           workspace,
           mode: initialSessionMode,
           ...(createModelSelection ? { model: createModelSelection } : {}),

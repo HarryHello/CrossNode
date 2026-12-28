@@ -49,14 +49,12 @@
 - 正例：加一个每 2 秒运行一次的 sweeper。
 - 例外：结果为 `unknown` 的会话不自动释放。这是有意保留的保护，见第 3 节。
 
-### CC-5 并发判定的宽严跟着权限等级走
+### CC-5 并发判定按命令语义与目标路径区分
 
 - 读命令可以和无关的受控写入并行。
-- full_access 下，无法证明写入范围的命令不再被整个 workspace 的锁挡住，而是走 `optimistic:true` 的哈希保护路径，并在事件里记录 “command writes are not bounded”。
-- 非 full_access 下，下面这些写命令仍然阻断：
-  - unknown、lifecycle、shell-control-flow 类的写命令；
-  - 涉及 package metadata、lockfile、依赖目录的命令。
-- 出处：`docs/RESTRICTIONS_REVIEW.md` §1.3。
+- 依赖安装命令（`dependency_install`）会阻断对 package manifest、lockfile 与依赖目录的受控写入。
+- 普通源码写入在有未知范围或 lifecycle 命令并行时，不论 `auto`/`ask`/`full_access` 一律走 `optimistic:true` 的哈希保护路径（见 `command-conflicts.ts` 与 `tests/host-command-concurrency.test.ts`），并在事件里记录并发上下文，不锁死整个工作区。
+- 出处：`docs/RESTRICTIONS_REVIEW.md` §1.3、2026-12-27 代码与文档核对。
 
 ### CC-6 失败只隔离到最小的一片
 
@@ -89,11 +87,25 @@
 - 互相独立的会话共用同一份档案并发运行，已经放开。出处：`docs/RESTRICTIONS_REVIEW.md`。
 - 例外：只有能力表里声明了 `requires_exclusive_home` 的 provider，才对同一个 home 做互斥。
 
+### CC-11 合并工作树：会丢东西且找不回来的才拦
+
+- Git 自己会拦的、事后能还原的，不再加一层。用户于 2026-12-23 确认了这条标准。
+- 不拦：
+  - 主目录里无关的未暂存改动。Git 只在会覆盖它们时拒绝，我们把文件名转告用户。
+  - 主目录里正在运行的命令，例如 dev server。
+  - 工作树里正在运行的会话。合并只读取已提交的内容；只有合并后要删除工作树时才拦。
+- 仍然拦：
+  - 普通合并和 squash 遇到主目录有已暂存的改动。squash 会把它们一起提交，撤销失败的合并会丢掉它们。
+  - 主目录不在任何分支上。合并结果不属于任何分支，之后删掉工作树就找不回来了。
+- 用户删除工作树时，如果分支上有别处没有的提交，就保留分支并告诉用户，不多弹一次确认。
+- 合并用的租约随进程结束，重启时自动释放，不需要人工核对。
+- 测试：`tests/primary-parallel-worktree.test.ts`、`tests/worktree-ui-browser.test.ts`。
+
 ## 3. 必须保留的防线
 
 - **结果为 `unknown` 的会话不自动释放租约。** 文档明确写了“这个保护是故意的，不要去掉”。
 - **`expected_hash` 和 `expected_revision` 的写前校验。** 这是主目录能并行的前提。
-- **非 full_access 下未知写命令的阻断。** 包括 lockfile 和依赖目录相关的命令。
+- **依赖安装对 manifest/lockfile/依赖目录的写入阻断**，以及 **worktree worker 禁止通过 `changes_apply` 绕过合入流程直接修改本项目其他 checkout**（2026-12-27 新增；命令层不受此校验，如实不宣称命令级隔离）。
 - **`require_landed`。** 另外，`OUT_OF_SUBPROJECT_STAGED_FILES` 实现以后也属于必须保留的防线。
 - **执行排他锁或停止对方会话前先确认。**
 
@@ -106,13 +118,15 @@
 | 已经收尾的锁卡在 `draining` | 释放只调用一次；“安静”要求所有后台命令结束 | 加 sweeper；只看写操作（CC-3、CC-4） | 同上 §2.2、§5.1 |
 | 一个运行中的命令让所有文件写入失败 | workspace 级别的锁 | 按权限分级（CC-5） | `docs/RESTRICTIONS_REVIEW.md` §1.3 |
 | Git filter 或复制超限导致建树失败 | 硬拒绝 | 改为 warning（CC-8） | `docs/CHECKOUT_LEASE_QUEUE_HANDOFF_20261124.md` §5.1 |
+| 主目录有任何改动、开着 dev server 或工作树里有会话时，都不能合并 | 每种情况各加一道拦截 | 只拦会丢东西的情况（CC-11） | 2026-12-23，`tests/primary-parallel-worktree.test.ts` |
 | 同一档案不能同时开两个会话 | 档案级互斥 | 允许并发（CC-10） | `docs/RESTRICTIONS_REVIEW.md` |
+| Swarm 最多同时运行 6 个 worker，第 7 个排队 | `SWARM_DEFAULT_MAX_ACTIVE_WORKERS = 6` + `SWARM_WORKER_CAP` | 取消每 Swarm 并发 worker 上限，仅保留用户手动设置的全局上限、control-plane 预留位与节点 CPU 窗口 | 2026-12-27，`tests/execution-scheduler.test.ts` |
 
 ## 5. 现存疑点和已知缺口
 
 1. **（欠防御，不属于过度防御）** 重启后恢复的 durable turn 不带写锁，`restoreRecovered()` 没有调用方。出处：`docs/CHECKOUT_LEASE_QUEUE_HANDOFF_20261124.md` §3.4。修复时不要顺手把主目录的默认值改回排他锁。
 2. **（欠防御）** 子目录提交护栏 `OUT_OF_SUBPROJECT_STAGED_FILES` 还没有实现，见 CC-9。
-3. Swarm worker 的 `workspace_jailed` 是否偏紧。见 [04](04-permissions-tool-gates.md) 第 5 节第 3 条。
+3. Swarm worker 的 `workspace_jailed`（2026-12-27 更新：写 worker 在主会话 `ask`/`auto`/`full_access` 下继承主会话模式且不强加 `workspace_jailed`，非 `full_access` 收紧原生工具走 MCP；只读 worker 支持显式 `allow_external_read` 开关）。见 [04](04-permissions-tool-gates.md) 第 5 节第 3 条。
 
 ## 6. 测试要求
 

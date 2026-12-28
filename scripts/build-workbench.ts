@@ -12,6 +12,8 @@ const output = process.env.CROSSNODE_BUILD_OUTPUT
   : new URL('../dist/workbench/', import.meta.url);
 const outputDir = fileURLToPath(output);
 const htmlSource = new URL('../packages/workbench/src/index.html', import.meta.url);
+// Applies the saved appearance before the first paint; index.html loads it ahead of app.css.
+const bootSource = new URL('../packages/workbench/src/boot.js', import.meta.url);
 const watch = process.argv.includes('--watch');
 const prune = !process.argv.includes('--no-prune');
 
@@ -21,6 +23,7 @@ const buildOptions: BuildOptions = {
   entryPoints: ['packages/workbench/src/app.tsx'],
   outdir: outputDir,
   bundle: true,
+  preserveSymlinks: true, // A worktree links node_modules; keep its paths inside the checkout.
   write: false,
   splitting: true,
   chunkNames: 'chunks/[name]-[hash]',
@@ -96,6 +99,7 @@ async function publish(result: Awaited<ReturnType<typeof build>>) {
   }
   extraFiles.push({path:path.join(outdir,'mobile.html'),contents:await fs.readFile(path.join(mobileSource,'mobile.html'))});
   extraFiles.push(...await mobileAppFiles(outdir));
+  extraFiles.push({path:path.join(outputDir,'boot.js'),contents:await fs.readFile(bootSource)});
   // Bundle pdf.js worker and offline CJK/font/WASM/ICC assets into dist/workbench so PDF previews work offline in dev, macOS .dmg, and Windows installers.
   const pdfjsRoot = path.resolve('node_modules/pdfjs-dist');
   extraFiles.push({
@@ -115,7 +119,13 @@ async function publish(result: Awaited<ReturnType<typeof build>>) {
       });
     }
   }
-  await publishWorkbench(result, outputDir, await fs.readFile(htmlSource), { extraFiles });
+  // Keep enough recent hashed chunk generations in local dist/workbench so open windows
+  // do not 404 on lazy routes (e.g. Settings) when parallel sessions land builds.
+  // Release packaging via copyWorkbenchBuild still copies only the current manifest.
+  await publishWorkbench(result, outputDir, await fs.readFile(htmlSource), {
+    extraFiles,
+    maxRetained: 10,
+  });
 }
 
 if (watch) {

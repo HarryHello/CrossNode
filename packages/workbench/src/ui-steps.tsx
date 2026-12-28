@@ -1,6 +1,6 @@
 // Operation rows read in English regardless of the app language; see `opT`.
 import { t, opT as tr, useLocale, getLocale } from './lib-i18n.ts';
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type Ref } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type Ref } from "react";
 import { client } from "./lib-api.ts";
 import { read, toApiError, type ApiError } from "./lib-api.ts";
 import { pretty } from "./lib-format.ts";
@@ -9,6 +9,7 @@ import { isPowerPaused, subscribePowerState } from "./lib-power.ts";
 import {
   getSharedSessionStreamLastSequence,
   getSharedSessionStreamStatus,
+  isSubagentEvent,
   subscribeSharedSessionStream,
   useHasSharedSessionStream,
 } from "./lib-live-stream.ts";
@@ -29,12 +30,17 @@ import { parseToolResultJson } from './lib-browser-tool-error.ts';
 import { StepImages } from './ui-step-images.tsx';
 import { stepImageIdentity } from './lib-media-tools.ts';
 import { SmoothHeight } from './ui-smooth-height.tsx';
-import { applyClaudeStreamUsage, type ClaudeStreamUsageEntry } from './lib-claude-spinner.ts';
+import {
+  captureClaudeLiveStreamUsage,
+  getClaudeLiveStreamUsage,
+  isClaudeThinkingTokensEvent,
+} from './lib-claude-spinner.ts';
 import { captureDshUsage, captureGrokUsage, captureMinimaxUsage } from './lib-provider-spinner.ts';
 import { ambiguousNames, conciseStep, objectText, type StepObject } from './lib-step-presentation.ts';
-import { copyText, useReplyActions } from './ui-file-refs.tsx';
-import { menuAnchor, selectionAt, useContextMenuState, type ContextMenuItem } from './ui-context-menu.tsx';
-import { toast } from './lib-store.ts';
+import { useReplyActions } from './ui-file-refs.tsx';
+import { useContextMenuState, type ContextMenuItem } from './ui-context-menu.tsx';
+import { copyItem, copyPathItem, menuIcon, openFileItem, openSubagentItem } from './ui-menu-items.tsx';
+import { SubagentLinkContext } from './ui-subagent-link.tsx';
 import { RuntimeDiagnosticDetail } from './ui-runtime-diagnostic.tsx';
 
 const MENU_FILES = 8;
@@ -46,7 +52,7 @@ const fileBase = (path: string) => path.split(/[\\/]/).pop() || path;
  * rows show each call as recorded (verb, full path or script, status and reason).
  */
 export type StepPresentation = 'detailed' | 'concise';
-const PresentationContext = createContext<{ mode: StepPresentation; ambiguous: ReadonlySet<string> }>({
+export const PresentationContext = createContext<{ mode: StepPresentation; ambiguous: ReadonlySet<string> }>({
   mode: 'concise',
   ambiguous: new Set(),
 });
@@ -78,12 +84,18 @@ export function DiffStats({ additions, deletions }: { additions: number | null; 
 const PAGE = 200;
 const MAX_PAGES = 25;
 const TAIL_PAGES = 5;
+/** Every change to the events builds the whole turn again, so events in quick succession share one. */
+const ARRIVALS_MS = 100;
 /** Text deltas and activity heartbeats carry state the turn already has; steps never need them. */
 const NOISE = new Set(["message.delta", "stream.event", "session.activity"]);
 const EXCLUDE_STEP_NOISE = ["stream.event", "message.delta", "session.activity"];
 const EXCLUDE_LIVE_CLAUDE_NOISE = ["message.delta", "session.activity"];
-/** Older coordinator builds reject `exclude_kinds` under `.strict()`; fall back once if seen. */
-let excludeKindsUnsupported = false;
+const isNoise = (event: StepEvent) => NOISE.has(event.kind) || isSubagentEvent(event);
+/**
+ * What the Host can leave out of a page: 3 subagent rows, 2 stream deltas, 1 event kinds, 0 nothing.
+ * Older builds reject parameters they do not know under `.strict()`, so each refusal steps down once.
+ */
+let hostFilters = 3;
 
 async function readStepEventsPage(
   sessionId: string,
@@ -92,23 +104,27 @@ async function readStepEventsPage(
   signal: AbortSignal,
   provider?: string,
 ) {
-  const excludeKinds =
-    !live || (!!provider && provider !== 'claude')
-      ? EXCLUDE_STEP_NOISE
-      : EXCLUDE_LIVE_CLAUDE_NOISE;
-  if (!excludeKindsUnsupported) {
+  const page = { session_id: sessionId, after, limit: PAGE };
+  // A running Claude turn counts its tokens from the stream. The text deltas around those frames can be
+  // nine rows out of ten, and an operation list has no use for them.
+  const countsTokens = live && (!provider || provider === 'claude');
+  while (hostFilters > 0) {
+    const subagents = hostFilters >= 3;
+    const usage = countsTokens && hostFilters >= 2;
     try {
-      return await read(
-        "sessions.events",
-        { session_id: sessionId, after, limit: PAGE, exclude_kinds: excludeKinds },
-        signal,
-      );
+      return await read("sessions.events", {
+        ...page,
+        exclude_kinds: usage ? EXCLUDE_LIVE_CLAUDE_NOISE : EXCLUDE_STEP_NOISE,
+        ...(usage && { stream_events: 'usage' as const }),
+        ...(subagents && { exclude_subagents: true }),
+      }, signal);
     } catch (error) {
       if (toApiError(error).code !== "INVALID_PARAMS") throw error;
-      excludeKindsUnsupported = true;
+      // Several turns read at once, so another refusal may already have stepped further down.
+      hostFilters = Math.min(hostFilters, subagents ? 2 : usage ? 1 : 0);
     }
   }
-  return read("sessions.events", { session_id: sessionId, after, limit: PAGE }, signal);
+  return read("sessions.events", page, signal);
 }
 
 function mergeStepEvents(previous: StepEvent[] | null, pageFresh: StepEvent[]): StepEvent[] {
@@ -134,7 +150,7 @@ const STATUS: Record<string, string> = {
  * Loaded steps outlive a remount (an input inlined into the reply, a turn re-keyed),
  * so the block keeps its size instead of flashing back to "loading" and refetching.
  */
-const stepCache = new Map<string, { events: StepEvent[]; last: number; truncated: boolean }>();
+const stepCache = new Map<string, { events: StepEvent[]; last: number; truncated: boolean; live: boolean }>();
 const STEP_CACHE_LIMIT = 80;
 
 function clip(value: string, max = 4000) {
@@ -154,38 +170,65 @@ export function useStepEvents(
   live: boolean,
   provider?: string,
   onLiveEvent?: (event: StepEvent & { sequence: number }) => void,
+  /** The session is not known to the Host yet, so there is nothing to read. */
+  paused = false,
 ) {
   const cached = stepCache.get(sessionId);
   const [events, setEvents] = useState<StepEvent[] | null>(cached?.events ?? null);
   const [truncated, setTruncated] = useState(cached?.truncated ?? false);
   const [error, setError] = useState<ApiError | null>(null);
-  const [visible, setVisible] = useState(live || !!cached);
+  const [visible, setVisible] = useState(!paused && (live || !!cached));
   const [reload, setReload] = useState(0);
   const [historyLoaded, setHistoryLoaded] = useState(!!cached);
   const [lastSequence, setLastSequence] = useState(cached?.last ?? 0);
   const root = useRef<HTMLDivElement>(null);
   const last = useRef(cached?.last ?? 0);
   const initialTruncated = useRef(cached?.truncated ?? false);
-  const needsResumeCatchUp = useRef(!!cached);
+  /** Set while rows after this one may still be missing here, whatever the live stream has added since. */
+  const missingFrom = useRef<number | null>(cached ? cached.last : null);
+  /** What this view knew when it opened, for a turn that has moved on or may have since. */
+  const [opening] = useState(() => !paused && (cached ? cached.live && !cached.truncated : live)
+    ? { events: cached?.events ?? null, through: cached?.last ?? 0 } : null);
+  const [caughtUp, setCaughtUp] = useState(!opening);
   const resumeCatchUpInFlight = useRef(false);
+  /** Live events that have not been added yet. `last` is already past them, `lastSequence` is not. */
+  const arrivals = useRef<{ events: StepEvent[]; timer?: number; addedAt: number }>({ events: [], addedAt: -Infinity });
+  const takeArrivals = useCallback(() => {
+    const { events: batch, timer } = arrivals.current;
+    clearTimeout(timer);
+    arrivals.current = { events: [], addedAt: batch.length ? performance.now() : arrivals.current.addedAt };
+    return batch;
+  }, []);
+  const addArrivals = useCallback(() => {
+    const batch = takeArrivals();
+    if (!batch.length) return;
+    setLastSequence((prev) => Math.max(prev, batch[batch.length - 1].sequence));
+    setEvents((previous) => previous && mergeStepEvents(previous, batch));
+  }, [takeArrivals]);
+  useEffect(() => () => void takeArrivals(), [sessionId, takeArrivals]);
+  // A finished turn calls what has no result incomplete, so the last results have to be in first.
+  useLayoutEffect(() => {
+    if (!live) addArrivals();
+  }, [live, addArrivals]);
   const liveRef = useRef(live);
   liveRef.current = live;
   const providerRef = useRef(provider);
   providerRef.current = provider;
   const onLiveEventRef = useRef(onLiveEvent);
   onLiveEventRef.current = onLiveEvent;
-  const liveStreamUsage = useRef(new Map<string, ClaudeStreamUsageEntry>());
-  const liveStreamMsg = useRef<string | null>(null);
   const [liveUsageTick, setLiveUsageTick] = useState(0);
 
   useEffect(() => {
-    liveStreamUsage.current.clear();
-    liveStreamMsg.current = null;
     setLiveUsageTick(0);
   }, [sessionId]);
 
   useEffect(() => {
-    if (visible || !root.current) return;
+    if (paused || visible) return;
+    if (liveRef.current) {
+      setVisible(true);
+      return;
+    }
+    if (!root.current) return;
     const observer = new IntersectionObserver(
       (entries) =>
         entries.some((entry) => entry.isIntersecting) && setVisible(true),
@@ -193,7 +236,7 @@ export function useStepEvents(
     );
     observer.observe(root.current);
     return () => observer.disconnect();
-  }, [visible]);
+  }, [visible, paused]);
   useEffect(() => {
     if (!visible) return;
     // A remount resumes from the cached tail; the catch-up read below fetches what is new.
@@ -203,13 +246,14 @@ export function useStepEvents(
       last.current = nextLast;
       setLastSequence((prev) => Math.max(prev, nextLast));
       initialTruncated.current = resume.truncated;
-      needsResumeCatchUp.current = true;
+      missingFrom.current ??= resume.last;
       setEvents(previous => previous ?? resume.events);
       setHistoryLoaded(true);
       return;
     }
     const controller = new AbortController();
-    needsResumeCatchUp.current = false;
+    takeArrivals();
+    missingFrom.current = null;
     setHistoryLoaded(false);
     setEvents(null);
     last.current = 0;
@@ -229,12 +273,12 @@ export function useStepEvents(
         if (controller.signal.aborted) return null;
         let added = 0;
         for (const event of batch) {
-          if (event.kind === 'stream.event') {
-            if (applyClaudeStreamUsage(event.payload, liveStreamMsg, liveStreamUsage.current))
+          if (event.kind === 'stream.event' || isClaudeThinkingTokensEvent(event)) {
+            if (captureClaudeLiveStreamUsage(sessionId, event.payload))
               setLiveUsageTick((value) => value + 1);
             continue;
           }
-          if (!NOISE.has(event.kind)) {
+          if (!isNoise(event)) {
             loaded.push(event);
             added++;
           }
@@ -242,7 +286,8 @@ export function useStepEvents(
         if (batch.length) after = batch[batch.length - 1].sequence;
         if (controller.signal.aborted) return null;
         if (batch.length < PAGE) return { loaded, after, full: true };
-        if (added > 0 && page + 1 < MAX_PAGES) {
+        // A running turn can show its plan before the rest is in. A finished one grows once, not per page.
+        if (added > 0 && page + 1 < MAX_PAGES && liveRef.current) {
           last.current = after;
           setLastSequence(after);
           setEvents(loaded.slice());
@@ -260,13 +305,16 @@ export function useStepEvents(
         setTruncated(!full);
         setError(null);
         setHistoryLoaded(true);
+        setCaughtUp(true);
       },
       (failure) => {
-        if (!controller.signal.aborted) setError(toApiError(failure));
+        if (controller.signal.aborted) return;
+        setError(toApiError(failure));
+        setCaughtUp(true);
       },
     );
     return () => controller.abort();
-  }, [visible, sessionId, reload]);
+  }, [visible, sessionId, reload, takeArrivals]);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const handleIncomingEvent = useCallback((event: StepEvent & { sequence: number }) => {
@@ -282,36 +330,41 @@ export function useStepEvents(
       setLiveUsageTick((value) => value + 1);
     if (event.sequence <= last.current) return;
     last.current = event.sequence;
-    if (event.kind === 'stream.event') {
-      if (applyClaudeStreamUsage(event.payload, liveStreamMsg, liveStreamUsage.current))
+    if (event.kind === 'stream.event' || isClaudeThinkingTokensEvent(event)) {
+      if (captureClaudeLiveStreamUsage(sessionIdRef.current, event.payload))
         setLiveUsageTick((value) => value + 1);
       return;
     }
-    if (NOISE.has(event.kind)) return;
-    setLastSequence((prev) => Math.max(prev, event.sequence));
-    setEvents((previous) =>
-      previous && !previous.some((e) => e.sequence === event.sequence)
-        ? [...previous, event].sort((a, b) => a.sequence - b.sequence)
-        : previous,
-    );
-  }, []);
+    if (isNoise(event)) return;
+    // The first of a burst shows at once, the rest together.
+    const waiting = arrivals.current;
+    waiting.events.push(event);
+    const wait = waiting.addedAt + ARRIVALS_MS - performance.now();
+    if (wait <= 0) addArrivals();
+    else waiting.timer ??= window.setTimeout(addArrivals, wait);
+  }, [addArrivals]);
 
   const handleStreamReset = useCallback(() => {
     last.current = 0;
     setLastSequence(0);
-    needsResumeCatchUp.current = false;
+    missingFrom.current = null;
     setHistoryLoaded(false);
     setReload((value) => value + 1);
   }, []);
 
+  /** Reads what was missed and adds it in one go, so the rows on screen move once and not per page. */
   const runCatchUpPages = useCallback(
     async (
       signal: AbortSignal,
       liveMode: boolean,
+      pages = TAIL_PAGES,
     ): Promise<{ complete: boolean; aborted: boolean }> => {
-      let after = last.current;
+      let after = missingFrom.current ?? last.current;
+      missingFrom.current = after;
+      const fresh: StepEvent[] = [];
+      const usage: unknown[] = [];
       let complete = false;
-      for (let page = 0; page < TAIL_PAGES; page++) {
+      for (let page = 0; page < pages && !complete; page++) {
         const batch = await readStepEventsPage(
           sessionId,
           after,
@@ -320,30 +373,21 @@ export function useStepEvents(
           providerRef.current,
         );
         if (signal.aborted) return { complete: false, aborted: true };
-        if (batch.length) {
-          const pageFresh: StepEvent[] = [];
-          for (const event of batch) {
-            if (event.kind === 'stream.event') {
-              if (applyClaudeStreamUsage(event.payload, liveStreamMsg, liveStreamUsage.current))
-                setLiveUsageTick((value) => value + 1);
-              continue;
-            }
-            if (!NOISE.has(event.kind)) pageFresh.push(event);
-          }
-          if (signal.aborted) return { complete: false, aborted: true };
-          after = batch[batch.length - 1].sequence;
-          last.current = Math.max(last.current, after);
-          setLastSequence((prev) => Math.max(prev, after));
-          if (pageFresh.length) {
-            setEvents((previous) => mergeStepEvents(previous, pageFresh));
-          }
+        for (const event of batch) {
+          if (event.kind === 'stream.event' || isClaudeThinkingTokensEvent(event)) usage.push(event.payload);
+          else if (!isNoise(event)) fresh.push(event);
         }
-        if (batch.length < PAGE) {
-          complete = true;
-          break;
-        }
+        if (batch.length) after = batch[batch.length - 1].sequence;
+        complete = batch.length < PAGE;
       }
-      return { complete, aborted: signal.aborted };
+      missingFrom.current = complete ? null : after;
+      let counted = false;
+      for (const payload of usage) counted = captureClaudeLiveStreamUsage(sessionId, payload) || counted;
+      if (counted) setLiveUsageTick((value) => value + 1);
+      last.current = Math.max(last.current, after);
+      setLastSequence((prev) => Math.max(prev, after));
+      if (fresh.length) setEvents((previous) => mergeStepEvents(previous, fresh));
+      return { complete, aborted: false };
     },
     [sessionId],
   );
@@ -351,18 +395,19 @@ export function useStepEvents(
   // Dedicated one-shot catch-up after resuming from stepCache on a live turn.
   // Deliberately independent of effectiveStreamStatus so SSE onOpen does not abort it mid-flight.
   useEffect(() => {
-    if (!visible || !historyLoaded || !live || !needsResumeCatchUp.current) return;
+    if (!visible || !historyLoaded || !live || missingFrom.current === null) return;
     const controller = new AbortController();
     resumeCatchUpInFlight.current = true;
     void (async () => {
       try {
-        const result = await runCatchUpPages(controller.signal, true);
+        const result = await runCatchUpPages(controller.signal, true, MAX_PAGES);
         if (result.aborted || controller.signal.aborted) return;
-        needsResumeCatchUp.current = false;
         if (!result.complete) setTruncated(true);
         setError(null);
+        setCaughtUp(true);
       } catch {
         /* fallback poll or final turn refresh recovers on transient failure */
+        if (!controller.signal.aborted) setCaughtUp(true);
       } finally {
         resumeCatchUpInFlight.current = false;
       }
@@ -435,7 +480,10 @@ export function useStepEvents(
     if (!visible || !historyLoaded || (live && effectiveStreamStatus === "live")) return;
     // A finished turn whose initial read already hit MAX_PAGES is intentionally capped;
     // do not drip additional pages every 5 seconds and shift the idle scroll log.
-    if (!live && initialTruncated.current) return;
+    if (!live && initialTruncated.current) {
+      setCaughtUp(true);
+      return;
+    }
     const controller = new AbortController();
     let reading = false;
     let caughtUp = false;
@@ -445,6 +493,7 @@ export function useStepEvents(
       try {
         const result = await runCatchUpPages(controller.signal, live);
         if (result.aborted || controller.signal.aborted) return;
+        setCaughtUp(true);
         caughtUp = result.complete;
         setTruncated(!result.complete);
         setError(null);
@@ -453,7 +502,10 @@ export function useStepEvents(
           stopPolling();
         }
       } catch (failure) {
-        if (!controller.signal.aborted) setError(toApiError(failure));
+        if (!controller.signal.aborted) {
+          setError(toApiError(failure));
+          setCaughtUp(true);
+        }
       } finally {
         reading = false;
       }
@@ -501,18 +553,23 @@ export function useStepEvents(
   useEffect(() => {
     if (!events || !historyLoaded) return;
     stepCache.delete(sessionId);
-    stepCache.set(sessionId, { events, last: last.current, truncated });
+    // The next view reads on from what is in `events`, not from what has arrived. The stream may also have
+    // added rows past a gap that is still being read; then it starts at the gap.
+    stepCache.set(sessionId, { events, last: missingFrom.current ?? lastSequence, truncated, live });
     if (stepCache.size > STEP_CACHE_LIMIT) stepCache.delete(stepCache.keys().next().value!);
-  }, [events, truncated, historyLoaded, lastSequence, sessionId]);
+  }, [events, truncated, historyLoaded, lastSequence, sessionId, live]);
   return {
     events,
     truncated,
     error,
     root,
-    liveUsage: liveStreamUsage.current,
+    liveUsage: getClaudeLiveStreamUsage(sessionId),
     liveUsageTick,
     historyLoaded,
     lastSequence,
+    opening,
+    caughtUp,
+    addArrivals,
     retry: () => setReload((value) => value + 1),
   };
 }
@@ -549,7 +606,7 @@ export function TurnSteps({
   }), [allSteps, after, until]);
   const recordHref = href({
     project: projectId,
-    view: "sessions",
+    view: "executions",
     item: sessionId,
   });
   if (error)
@@ -845,7 +902,7 @@ function StepTarget({ step, text }: { step: Step; text: string }) {
  * status polls) fold into one row; it opens onto the individual calls. Commands and edits
  * never fold: each is a distinct piece of work the reader should see on its own line.
  */
-function clusterSteps(steps: Step[]): Step[][] {
+export function clusterSteps(steps: Step[]): Step[][] {
   const joinable = (step: Step) =>
     step.status === 'ok' && step.kind !== 'thinking' && step.kind !== 'change' && !step.stats && !step.images?.length &&
     !(step.kind === 'command' && step.action === 'command_start');
@@ -862,11 +919,27 @@ function clusterSteps(steps: Step[]): Step[][] {
 
 const MAX_CLUSTER_TARGETS = 3;
 
-function StepCluster({ steps, projectId }: { steps: Step[]; projectId: string }) {
+/**
+ * The rows a reader has opened in the live block. When text follows, the block moves to an element of its
+ * own above the live row, and its rows open again as they were.
+ */
+export const OpenRowsContext = createContext<Set<string> | null>(null);
+
+function useRowOpen(id: string): [boolean, (open: boolean) => void] {
+  const kept = useContext(OpenRowsContext);
+  const [open, setOpen] = useState(() => !!kept?.has(id));
+  return [open, (next) => {
+    setOpen(next);
+    if (next) kept?.add(id);
+    else kept?.delete(id);
+  }];
+}
+
+export function StepCluster({ steps, projectId }: { steps: Step[]; projectId: string }) {
   useLocale();
   const { mode, ambiguous } = useContext(PresentationContext);
-  const [open, setOpen] = useState(false);
   const head = steps[0];
+  const [open, setOpen] = useRowOpen('cluster:' + head.id);
   const concise = mode === 'concise' ? conciseStep(head, ambiguous) : null;
   const targets = concise
     ? steps.map((step) => objectText(conciseStep(step, ambiguous)?.object)).filter(Boolean)
@@ -876,7 +949,7 @@ function StepCluster({ steps, projectId }: { steps: Step[]; projectId: string })
   return (
     <li className="step step-cluster" data-kind={head.kind} data-status="ok" data-open={open ? '1' : undefined}>
       <div className="step-row-heading">
-        <button type="button" className="step-line" aria-expanded={open} onClick={() => setOpen((value) => !value)}
+        <button type="button" className="step-line" aria-expanded={open} onClick={() => setOpen(!open)}
           title={concise ? steps.map((step) => conciseStep(step, ambiguous)?.full).join('\n') : undefined}>
           <StepIcon step={head} />
           <span className="step-verb">{concise ? concise.verb : head.verb}</span>
@@ -903,7 +976,7 @@ export function StepRow({ step, projectId }: { step: Step; projectId: string }) 
   const { mode, ambiguous } = useContext(PresentationContext);
   const concise = mode === 'concise' ? conciseStep(step, ambiguous) : null;
   // Detail stays folded until the reader asks for it, even while the call runs.
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useRowOpen(step.id);
   // Compute heavy views and JSON formatting lazily only when expanded.
   const view = useMemo(() => (open ? stepView(step) : null), [open, step]);
   // A successful call reads as its command, diff, matches or text; failures keep the raw exchange in view.
@@ -949,62 +1022,55 @@ export function StepRow({ step, projectId }: { step: Step; projectId: string }) 
     [open, step.initialResult],
   );
   const replyActions = useReplyActions();
+  const links = useContext(SubagentLinkContext);
+  // The call that launched a subagent leads to that subagent; its raw exchange stays in the menu.
+  const openSubagent = links?.has(step.id) ? () => links.open(step.id) : null;
   const menu = useContextMenuState();
   const openMenu = (event: ReactMouseEvent<HTMLLIElement>) => {
-    if (event.defaultPrevented || event.shiftKey || step.kind === 'thinking'
-      || selectionAt(event.clientX, event.clientY)) return;
-    event.preventDefault();
+    if (step.kind === 'thinking') return;
     const menuView = view ?? stepView(step);
-    const copy = (text: string, done: string) => () => void copyText(text).then(() => toast(done, 'ok'));
     const paths = [...new Set(menuView?.kind === 'diff' || menuView?.kind === 'read' ? menuView.files.map(file => file.path)
       : menuView?.kind === 'search' ? menuView.groups.map(group => group.path) : [])];
     const output = menuView?.kind === 'command' ? menuView.output ?? step.output : step.output;
     const first: ContextMenuItem[] = [];
-    if (menuView?.kind === 'command') {
-      first.push({ id: 'copy-command', label: t('复制命令', 'Copy command'), icon: <Icon name="copy" size={16} />,
-        onSelect: copy(menuView.script, t('已复制命令', 'Command copied')) });
-    }
-    if (output) {
-      first.push({ id: 'copy-output', label: t('复制输出', 'Copy output'), icon: <Icon name="terminal" size={16} />,
-        onSelect: copy(output, t('已复制输出', 'Output copied')) });
-    }
-    if (menuView?.kind === 'search' && menuView.query) {
-      first.push({ id: 'copy-query', label: t('复制搜索内容', 'Copy search query'), icon: <Icon name="search" size={16} />,
-        onSelect: copy(menuView.query, t('已复制搜索内容', 'Search query copied')) });
-    }
+    if (openSubagent) first.push(openSubagentItem(openSubagent));
     const openFile = replyActions?.openFile;
     if (openFile && paths.length === 1) {
-      first.push({ id: 'open', label: t('打开文件', 'Open file'), icon: <Icon name="file" size={16} />,
-        onSelect: () => openFile({ path: paths[0] }) });
+      first.push(openFileItem(() => openFile({ path: paths[0] })));
     } else if (openFile && paths.length > 1) {
-      first.push({ id: 'open', label: t('打开文件', 'Open file'), icon: <Icon name="file" size={16} />,
-        submenu: paths.slice(0, MENU_FILES).map(path => ({ id: 'open:' + path, label: fileBase(path), title: path,
-          icon: <Icon name="file" size={16} />, onSelect: () => openFile({ path }) })) });
+      first.push({ ...openFileItem(() => {}), submenu: paths.slice(0, MENU_FILES).map(path => ({ id: 'open:' + path,
+        label: fileBase(path), title: path, icon: menuIcon('file'), onSelect: () => openFile({ path }) })) });
     }
-    if (paths.length) {
-      first.push({ id: 'copy-paths', label: paths.length === 1 ? t('复制路径', 'Copy path') : t('复制 {0} 个路径', 'Copy {0} paths', { 0: paths.length }),
-        icon: <Icon name="link" size={16} />, onSelect: copy(paths.join('\n'), t('已复制路径', 'Path copied')) });
+    if (menuView?.kind === 'command') {
+      first.push(copyItem(menuView.script, { id: 'copy-command', label: t('复制命令', 'Copy command'), done: t('已复制命令', 'Command copied') }));
     }
+    if (output) {
+      first.push(copyItem(output, { id: 'copy-output', icon: 'terminal', label: t('复制输出', 'Copy output'), done: t('已复制输出', 'Output copied') }));
+    }
+    if (menuView?.kind === 'search' && menuView.query) {
+      first.push(copyItem(menuView.query, { id: 'copy-query', icon: 'search', label: t('复制搜索内容', 'Copy search query'),
+        done: t('已复制搜索内容', 'Search query copied') }));
+    }
+    if (paths.length) first.push(copyPathItem(paths));
     const second: ContextMenuItem[] = [];
     if (hasDetail) {
       second.push({ id: 'detail', label: open ? t('收起详情', 'Hide details') : t('展开详情', 'Show details'),
-        icon: <Icon name="expand" size={16} />, onSelect: () => setOpen(!open) });
+        icon: menuIcon('expand'), onSelect: () => setOpen(!open) });
     }
     if (step.operationId) {
-      second.push({ id: 'record', label: t('查看操作记录', 'View operation record'), icon: <Icon name="records" size={16} />,
+      second.push({ id: 'record', label: t('查看操作记录', 'View operation record'), icon: menuIcon('records'),
         onSelect: () => { window.location.hash = href({ project: projectId, view: 'records', item: step.operationId! }); } });
     }
-    if (!first.length && !second.length) return;
     const kindTitle = step.kind === 'command' ? t('运行命令', 'Command') : step.kind === 'change' ? t('文件改动', 'File change')
       : step.kind === 'read' ? t('读取文件', 'File read') : step.kind === 'search' ? t('搜索', 'Search')
         : step.kind === 'browser' ? t('浏览器操作', 'Browser action') : t('工具调用', 'Tool call');
     const preview = menuView?.kind === 'command' ? menuView.script.split('\n')[0]
       : paths.length === 1 ? paths[0] : undefined;
-    menu.open(menuAnchor(event, event.currentTarget.querySelector('.step-line')), event.currentTarget, {
+    menu.show(event, {
       label: kindTitle,
       header: { title: kindTitle, meta: step.toolName || undefined, preview },
       groups: [first, second],
-    }, event.currentTarget);
+    }, { highlight: event.currentTarget, at: event.currentTarget.querySelector('.step-line') });
   };
   return (
     <li className="step" data-kind={step.kind} data-status={step.status} data-failure={step.failure?.category}
@@ -1014,9 +1080,9 @@ export function StepRow({ step, projectId }: { step: Step; projectId: string }) 
       <button
         type="button"
         className="step-line"
-        aria-expanded={hasDetail ? open : undefined}
-        disabled={!hasDetail}
-        onClick={() => setOpen(!open)}
+        aria-expanded={hasDetail && !openSubagent ? open : undefined}
+        disabled={!hasDetail && !openSubagent}
+        onClick={openSubagent ?? (() => setOpen(!open))}
         title={concise?.full}
       >
         <StepIcon step={step} />
@@ -1061,7 +1127,7 @@ export function StepRow({ step, projectId }: { step: Step; projectId: string }) 
             ? " · " + (step.failure?.reason ?? step.detail)
             : ""}
         </span>}
-        {hasDetail ? <Icon name="chev" size={12} className="step-chev" /> : null}
+        {hasDetail || openSubagent ? <Icon name="chev" size={12} className="step-chev" /> : null}
       </button>
       {step.status === 'ok' && !!step.images?.length && <StepImages projectId={projectId} images={step.images} />}
       </div>

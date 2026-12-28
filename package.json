@@ -1,6 +1,6 @@
 {
   "name": "crossnode-workstation",
-  "version": "0.5.5",
+  "version": "0.6.2",
   "private": true,
   "type": "module",
   "bin": {
@@ -19,6 +19,8 @@
     "check": "tsc --noEmit && tsc -p tsconfig.workbench.json --noEmit && tsc -p tsconfig.tui.json --noEmit",
     "check:workbench": "tsc -p tsconfig.workbench.json --noEmit",
     "check:tui": "tsc -p tsconfig.tui.json --noEmit",
+    "land": "node scripts/land.ts",
+    "setup:worktree": "node scripts/setup-worktree.ts",
     "pretest": "npm run build:native && npm run build:remote",
     "test": "node --test --test-concurrency=1 tests/*.test.ts",
     "test:unit": "node scripts/run-tests.ts unit",
@@ -40,6 +42,8 @@
     "frontend:web": "node scripts/enable-claude-web.ts",
     "frontend:visual": "node scripts/enable-claude-visual.ts",
     "contracts": "node scripts/export-contracts.ts && node scripts/export-api.ts",
+    "plugins:index": "node scripts/build-plugin-index.ts",
+    "plugins:check": "node scripts/build-plugin-index.ts --check",
     "verify": "node scripts/verify.ts",
     "revoke": "node scripts/revoke.ts",
     "format": "prettier --write \"packages/**/*.{ts,tsx,css}\" \"scripts/**/*.ts\" \"tests/**/*.ts\"",

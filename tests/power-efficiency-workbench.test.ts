@@ -79,17 +79,6 @@ test('global and component CSS pause decorative animations and drop expensive co
   const hintBlock = swarmCss.match(/\.swarm-post-expand-hint\s*\{[^}]*\}/);
   assert.ok(hintBlock, 'expected .swarm-post-expand-hint rule');
   assert.doesNotMatch(hintBlock[0], /backdrop-filter/);
-
-  const agCss = readText('packages/workbench/src/styles-antigravity-spinner.css');
-  const agDotBlock = agCss.match(/\.ag-spinner-dot\s*\{[^}]*\}/);
-  assert.ok(agDotBlock, 'expected .ag-spinner-dot rule');
-  assert.doesNotMatch(agDotBlock[0], /will-change/);
-  assert.match(agCss, /\.ag-gem-stage\[data-offscreen='1'\]\s*\*\s*\{[^}]*animation-play-state:\s*paused\s*!important/);
-
-  const claudeCss = readText('packages/workbench/src/styles-claude-spinner.css');
-  const claudeDotBlock = claudeCss.match(/\.claude-spinner-dot\s*\{[^}]*\}/);
-  assert.ok(claudeDotBlock, 'expected .claude-spinner-dot rule');
-  assert.doesNotMatch(claudeDotBlock[0], /will-change/);
 });
 
 test('workbench entrypoint, timers, and animation loops wire into lib-power and sharedClock', () => {
@@ -118,22 +107,13 @@ test('workbench entrypoint, timers, and animation loops wire into lib-power and 
   assert.doesNotMatch(providerSpinner, /requestAnimationFrame/);
   assert.match(providerSpinner, /MutationObserver/);
   assert.match(providerSpinner, /IntersectionObserver/);
-  assert.match(providerSpinner, /sharedClock\(1000\)/);
-  assert.match(providerSpinner, /useElapsedSeconds\(startedAt,\s*!hideElapsed\)/);
+  assert.match(providerSpinner, /isPowerPaused/);
+  assert.match(providerSpinner, /subscribePowerState/);
 
   const orbital = readText('packages/workbench/src/lib-antigravity-orbital.ts');
   assert.match(orbital, /subscribePowerState/);
   assert.match(orbital, /isPowerPaused/);
   assert.match(orbital, /unsubPower\(\)/);
-
-  const agSpinner = readText('packages/workbench/src/ui-antigravity-spinner.tsx');
-  assert.match(agSpinner, /data-offscreen/);
-  assert.match(agSpinner, /sharedClock\(1000\)/);
-  assert.doesNotMatch(agSpinner, /setInterval/);
-
-  const claudeSpinner = readText('packages/workbench/src/ui-claude-spinner.tsx');
-  assert.match(claudeSpinner, /subscribePowerState/);
-  assert.match(claudeSpinner, /sharedClock\(1000\)/);
 
   const audience = readText('packages/workbench/src/ui-call-audience.tsx');
   assert.match(audience, /subscribePowerState/);

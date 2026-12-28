@@ -94,6 +94,7 @@ export async function runtimeConfigurationStamp(input: RuntimeConfigurationInput
 export async function runtimeConfigurationSnapshot(input: RuntimeConfigurationInput): Promise<{
   stamp: string;
   startupInvariantStamp: string;
+  startupInferenceInvariantStamp: string;
   inferenceInvariantStamp: string;
   claudeScope?: { stamp: string; hasProjectSettings: boolean };
 }> {
@@ -240,10 +241,10 @@ export async function runtimeConfigurationSnapshot(input: RuntimeConfigurationIn
           ? {
               ...input.runtime,
               reasoning_effort: input.provider === 'dsh' ? input.runtime.reasoning_effort : undefined,
-              // Codex hard-disables features.multi_agent at startup when policy === 'off',
-              // so crossing off <-> non-off replaces the resident app-server while balanced <-> aggressive stays in-place.
+              // Codex (features.multi_agent) and Grok (GROK_SUBAGENTS) disable subagents at startup when policy === 'off',
+              // so crossing off <-> non-off replaces the resident process while balanced <-> aggressive stays in-place.
               subagent_policy:
-                input.provider === 'codex'
+                input.provider === 'codex' || input.provider === 'grok'
                   ? (input.runtime.subagent_policy === 'off' ? 'off' : 'enabled')
                   : undefined,
               // Antigravity hot-switches web_search via its live PreToolUse policy file;
@@ -252,6 +253,7 @@ export async function runtimeConfigurationSnapshot(input: RuntimeConfigurationIn
                 input.provider === 'antigravity'
                   ? undefined
                   : input.runtime.web_search,
+              max_turns: undefined,
             }
           : input.runtime,
         metadata,
@@ -276,5 +278,6 @@ export async function runtimeConfigurationSnapshot(input: RuntimeConfigurationIn
     startupInvariantStamp: claudeCredentials
       ? stamp(metadata.filter(item => item[0] !== claudeCredentials))
       : full,
+    startupInferenceInvariantStamp: stamp(metadata.filter(item => item[0] !== claudeCredentials), true),
   };
 }

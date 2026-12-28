@@ -22,13 +22,24 @@ import type {
   PickedElementRect,
 } from './browser-live.ts';
 import {
+  BROWSER_NAVIGATION_LOADING_TIMEOUT_MESSAGE,
   browserOpenFailureMessage,
+  isNavigationTimeoutError,
   type BrowserPopupNotice,
   type NewWindowRequest,
 } from './browser-diagnostics.ts';
 export { browserOpenFailureMessage };
-import { PublicBrowserProxy, publicBrowserTarget, resolveBrowserProxyRemoteDns, serviceBrowserTarget } from './browser-network.ts';
-import type { BrowserNavigationMode } from './browser-network.ts';
+export const BROWSER_NAVIGATION_TIMEOUT_MS = 45000;
+import {
+  isBrowserSubresourceAllowed,
+  isBrowserUrlAllowed,
+  PublicBrowserProxy,
+  publicBrowserTarget,
+  resolveBrowserProxyRemoteDns,
+  serviceBrowserTarget,
+  type BrowserNavigationMode,
+  type ServiceSubresourceAuthorizer,
+} from './browser-network.ts';
 import type { BrowserOpenTiming } from './browser-open-timing.ts';
 import { BrowserAxTracker, type BrowserAxSnapshotResult } from './browser-ax.ts';
 import { BrowserObserver, type BrowserDiagnosticsSummary } from './browser-observer.ts';
@@ -58,6 +69,7 @@ interface Surface {
   origin: string;
   display_origin?: string;
   navigation_mode: BrowserNavigationMode;
+  authorizeServiceSubresource?: ServiceSubresourceAuthorizer;
   network?: PublicBrowserProxy;
   sharedProxyReg?: SharedProxyRegistration;
   daemonRelease?: () => Promise<void>;
@@ -165,6 +177,8 @@ export interface BrowserCreateOptions {
   preferLossless?: boolean;
   /** Optional standby prewarm scope (used for project_file previews). */
   prewarm_scope?: BrowserPrewarmScope;
+  /** Optional positive verifier for same-project loopback companion ports in service mode. */
+  authorizeServiceSubresource?: ServiceSubresourceAuthorizer;
   /** In-process stage timing owned by the caller; never serialized into native requests. */
   timing?: BrowserOpenTiming;
 }
@@ -458,11 +472,17 @@ export class Browsers {
         return;
       }
       const url = new URL(route.request().url());
-      let allowed = url.origin === origin;
-      if (mode === 'public_web') {
-        try { publicBrowserTarget(url.href); allowed = true; }
-        catch { allowed = false; }
-      }
+      const isNavOrDoc =
+        route.request().isNavigationRequest() || route.request().resourceType() === 'document';
+      const allowed = isNavOrDoc
+        ? isBrowserUrlAllowed(url.href, mode, origin)
+        : await isBrowserSubresourceAllowed(
+            url.href,
+            mode,
+            origin,
+            false,
+            surface.authorizeServiceSubresource,
+          );
       if (allowed) await route.continue();
       else {
         this.event(surface, 'request.blocked', { origin: url.origin });
@@ -470,16 +490,15 @@ export class Browsers {
       }
     });
     current();
-    if (mode === 'service') await context.routeWebSocket('**/*', (ws) => {
+    if (mode === 'service') await context.routeWebSocket('**/*', async (ws) => {
       const surface = getSurface();
       if (!surface) {
         ws.close();
         return;
       }
       const url = new URL(ws.url());
-      let allowed = false;
-      try { serviceBrowserTarget(url.href, origin, true); allowed = true; } catch { /* Exact service origin only. */ }
-      if (allowed) ws.connectToServer();
+      if (await isBrowserSubresourceAllowed(url.href, mode, origin, true, surface.authorizeServiceSubresource))
+        ws.connectToServer();
       else {
         this.event(surface, 'websocket.blocked', { origin: url.origin });
         ws.close();
@@ -617,7 +636,7 @@ export class Browsers {
         const page = await context.newPage();
         current();
         page.setDefaultTimeout(5000);
-        page.setDefaultNavigationTimeout(10000);
+        page.setDefaultNavigationTimeout(BROWSER_NAVIGATION_TIMEOUT_MS);
         const entry: StandbySurface = {
           standbyId: options.standby_id,
           scopeKey: options.scope_key,
@@ -1032,6 +1051,7 @@ export class Browsers {
       }
     };
     let navigationStarted = false;
+    let timedOutStillLoading = false;
     let stage: 'navigation' | 'snapshot' = 'navigation';
     let interaction: BrowserLive | undefined;
     let ax: BrowserAxTracker | undefined;
@@ -1062,10 +1082,17 @@ export class Browsers {
         // or use errors from other tabs as evidence about this page's navigation.
         const slot = mode === 'public_web' && runtime.ownerProfiles ? p.owner_profile : undefined;
         const shared = slot ? await prepareNetwork(this.ownerNetwork(host, slot)) : undefined;
-        if (!shared) network = await prepareNetwork(mode === 'service' ? PublicBrowserProxy.openService(origin) : PublicBrowserProxy.open({ remoteDns: this.remoteDnsEnabled }));
+        if (!shared)
+          network = await prepareNetwork(
+            mode === 'service'
+              ? PublicBrowserProxy.openService(origin, {
+                  authorizeServiceSubresource: p.authorizeServiceSubresource,
+                })
+              : PublicBrowserProxy.open({ remoteDns: this.remoteDnsEnabled }),
+          );
         current();
-        const nativeTargetUrl = new URL(p.url);
-        await prepareNetwork((shared ?? network!).resolve(nativeTargetUrl.hostname, nativeTargetUrl));
+        const preflightUrl = new URL(p.url);
+        await prepareNetwork((shared ?? network!).resolve(preflightUrl.hostname, preflightUrl));
         current();
         timing?.mark('proxy');
         try {
@@ -1092,6 +1119,7 @@ export class Browsers {
         page = native.page;
       } else if (claimed) {
         network = claimed.network;
+        network?.setServiceSubresourceAuthorizer(p.authorizeServiceSubresource);
         browser = claimed.browser;
         context = claimed.context;
         page = claimed.page;
@@ -1137,18 +1165,25 @@ export class Browsers {
           };
           current();
           timing?.mark('proxy');
-          const persistentTargetUrl = new URL(p.url);
-          await prepareNetwork(sharedProxyReg.resolve(persistentTargetUrl.hostname, persistentTargetUrl));
+          const preflightUrl = new URL(p.url);
+          await prepareNetwork(sharedProxyReg.resolve(preflightUrl.hostname, preflightUrl));
           current();
           timing?.mark('stream_page');
         } else {
           sharedProxyReg = proxy.registerContext({
             mode,
-            ...(mode === 'service' ? { serviceOrigin: origin } : {}),
+            ...(mode === 'service'
+              ? {
+                  serviceOrigin: origin,
+                  ...(p.authorizeServiceSubresource
+                    ? { authorizeServiceSubresource: p.authorizeServiceSubresource }
+                    : {}),
+                }
+              : {}),
           });
           timing?.mark('proxy');
-          const ephemeralTargetUrl = new URL(p.url);
-          await prepareNetwork(sharedProxyReg.resolve(ephemeralTargetUrl.hostname, ephemeralTargetUrl));
+          const preflightUrl = new URL(p.url);
+          await prepareNetwork(sharedProxyReg.resolve(preflightUrl.hostname, preflightUrl));
           current();
           let lease;
           try {
@@ -1188,7 +1223,7 @@ export class Browsers {
       }
       current();
       page.setDefaultTimeout(5000);
-      page.setDefaultNavigationTimeout(mode === 'public_web' ? 45000 : 10000);
+      page.setDefaultNavigationTimeout(BROWSER_NAVIGATION_TIMEOUT_MS);
       ax = new BrowserAxTracker();
       observer = new BrowserObserver(page);
       const failureProbe = () => network?.failure() ?? sharedProxyReg?.failure();
@@ -1198,6 +1233,7 @@ export class Browsers {
         origin,
         display_origin: p.display_origin,
         navigation_mode: mode,
+        authorizeServiceSubresource: p.authorizeServiceSubresource,
         network,
         sharedProxyReg,
         daemonRelease,
@@ -1223,11 +1259,17 @@ export class Browsers {
         // Persistent contexts share one BrowserContext across tabs; install per-page HTTP, WebSocket, and popup guards.
         await page.route('**/*', async (route) => {
           const url = new URL(route.request().url());
-          let allowed = url.origin === origin;
-          if (mode === 'public_web') {
-            try { publicBrowserTarget(url.href); allowed = true; }
-            catch { allowed = false; }
-          }
+          const isNavOrDoc =
+            route.request().isNavigationRequest() || route.request().resourceType() === 'document';
+          const allowed = isNavOrDoc
+            ? isBrowserUrlAllowed(url.href, mode, origin)
+            : await isBrowserSubresourceAllowed(
+                url.href,
+                mode,
+                origin,
+                false,
+                surface.authorizeServiceSubresource,
+              );
           if (allowed) await route.continue();
           else {
             this.event(surface, 'request.blocked', { origin: url.origin });
@@ -1235,16 +1277,18 @@ export class Browsers {
           }
         });
         if (mode === 'service') {
-          await page.routeWebSocket('**/*', (ws) => {
+          await page.routeWebSocket('**/*', async (ws) => {
             const url = new URL(ws.url());
-            let allowed = false;
-            try {
-              serviceBrowserTarget(url.href, origin, true);
-              allowed = true;
-            } catch {
-              /* Exact service origin only. */
-            }
-            if (allowed) ws.connectToServer();
+            if (
+              await isBrowserSubresourceAllowed(
+                url.href,
+                mode,
+                origin,
+                true,
+                surface.authorizeServiceSubresource,
+              )
+            )
+              ws.connectToServer();
             else {
               this.event(surface, 'websocket.blocked', { origin: url.origin });
               ws.close();
@@ -1311,26 +1355,42 @@ export class Browsers {
       current();
       if (!claimed) timing?.mark('nav_probe');
       navigationStarted = true;
-      await page.goto(p.url, { waitUntil: 'domcontentloaded' });
+      try {
+        await page.goto(p.url, { waitUntil: 'domcontentloaded' });
+      } catch (gotoError) {
+        // Blocked subresources must not turn a slow page into a failed open.
+        if (!signal.aborted && isNavigationTimeoutError(gotoError)) {
+          timedOutStillLoading = true;
+        } else {
+          throw gotoError;
+        }
+      }
       current();
       timing?.mark('goto');
       await surface.interaction.markInitialCommitted();
       current();
       timing?.mark('commit');
-      if (p.initial_snapshot !== false) {
-        stage = 'snapshot';
-        const snapshot = await this.snapshot(host, p.id);
-        current();
-        timing?.mark('snapshot');
+      if (timedOutStillLoading) {
+        surface.interaction.recordNavigationTimeout(p.url, BROWSER_NAVIGATION_LOADING_TIMEOUT_MESSAGE);
         this.db.prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?").run(new Date().toISOString(), p.id);
         timing?.mark('db_running');
         if (timing) this.event(surface, 'browser.open_timing', timing.finish());
-        return snapshot;
+      } else {
+        if (p.initial_snapshot !== false) {
+          stage = 'snapshot';
+          const snapshot = await this.snapshot(host, p.id);
+          current();
+          timing?.mark('snapshot');
+          this.db.prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?").run(new Date().toISOString(), p.id);
+          timing?.mark('db_running');
+          if (timing) this.event(surface, 'browser.open_timing', timing.finish());
+          return snapshot;
+        }
+        this.db.prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?").run(new Date().toISOString(), p.id);
+        timing?.mark('db_running');
+        if (timing) this.event(surface, 'browser.open_timing', timing.finish());
+        return surface.interaction.state();
       }
-      this.db.prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?").run(new Date().toISOString(), p.id);
-      timing?.mark('db_running');
-      if (timing) this.event(surface, 'browser.open_timing', timing.finish());
-      return surface.interaction.state();
     } catch (error) {
       this.live.delete(p.id);
       this.terminal(p.id, 'failed');
@@ -1359,6 +1419,7 @@ export class Browsers {
       signal.removeEventListener('abort', abortBrowser);
       await browserClosing?.catch(() => {});
     }
+    throw new CrossnodeError('TIMEOUT', BROWSER_NAVIGATION_LOADING_TIMEOUT_MESSAGE);
   }
   async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     const parsed = snapshotOptionsSchema.parse(options);
@@ -1469,14 +1530,22 @@ export class Browsers {
   async navigate(host: Host, id: string, url: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id),
-      target = surface.navigation_mode === 'public_web' ? publicBrowserTarget(url,surface.page.url()) : new URL(url, surface.origin);
-    if (surface.navigation_mode === 'service' && (target.origin !== surface.origin || target.username || target.password))
-      fail('SCOPE_DENIED', 'Navigation is limited to the registered development service origin.');
+      target = surface.navigation_mode === 'public_web'
+        ? publicBrowserTarget(url, surface.page.url())
+        : serviceBrowserTarget(url, surface.origin, false, surface.origin);
     await surface.interaction.runAction(actor, async () => {
       try {
         await surface.page.goto(target.href, { waitUntil: 'domcontentloaded' });
-      } catch {
-        const netMsg = surface.network?.failure()?.message ?? surface.sharedProxyReg?.failure()?.message;
+      } catch (error) {
+        const net = surface.network?.failure() ?? surface.sharedProxyReg?.failure();
+        if (isNavigationTimeoutError(error)) {
+          surface.interaction.recordNavigationTimeout(
+            target.href,
+            BROWSER_NAVIGATION_LOADING_TIMEOUT_MESSAGE,
+          );
+          throw new CrossnodeError('TIMEOUT', BROWSER_NAVIGATION_LOADING_TIMEOUT_MESSAGE);
+        }
+        const netMsg = net?.message;
         fail(
           'BROWSER_EFFECT_UNKNOWN',
           'Navigation may have started. Inspect the current page before another attempt.' + (netMsg ? ' ' + netMsg : ''),

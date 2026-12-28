@@ -35,10 +35,18 @@ import {
   useResource,
   useRoute,
   href,
+  isConversationItemId,
   type Route,
   type StreamStatus,
   type View,
 } from './lib-hooks.ts';
+import {
+  lastWorkspaceKey,
+  readManageView,
+  readWorkspaceTarget,
+  rememberManageView,
+  resolveReturnToConversationTarget,
+} from './lib-workspace-navigation.ts';
 import { ago } from './lib-format.ts';
 import { useVisiblePoll } from './lib-hooks2.ts';
 import { errorHint } from './lib-labels.ts';
@@ -49,6 +57,7 @@ import {
 } from './lib-typography.ts';
 import {
   applyWheelScrollPlan,
+  classifyWheelNode,
   isForwardableWheelGesture,
   resolveWheelScroll,
   type WheelNodeMetrics,
@@ -64,7 +73,7 @@ import {
   useEventCallback,
   useStore,
 } from './lib-store.ts';
-import { notifyNative, requestNativeAttention, setNativeTitle } from './lib-native.ts';
+import { notifyNative, reportStartupLook, requestNativeAttention, setNativeTitle } from './lib-native.ts';
 import {
   classifyActionNotification,
   isWindowBackgroundOrOccluded,
@@ -83,11 +92,14 @@ import { ProjectActionDialog, ProjectSettingsDialog, type ProjectAction } from '
 import { HistorySearchDialog } from './ui-history-search.tsx';
 import { selectProjectRoute, useNavigationMemory, type ProjectLifecycle, type ProjectRestore } from './lib-navigation-memory.ts';
 import { CharacterProfilesProvider } from './ui-avatar.tsx';
+import { handlePluginEvent, PluginIcon, PluginPageView, syncPlugins, usePluginSlots } from './lib-plugins.tsx';
+import { PluginTitlebarItems } from './ui-plugin-titlebar.tsx';
 
 const RecordsView = lazyView(async () => ({ default: (await import('./view-records.tsx')).RecordsView }));
 const AgentsView = lazyView(async () => ({ default: (await import('./view-agents.tsx')).AgentsView }));
 const NodesView = lazyView(async () => ({ default: (await import('./view-nodes.tsx')).NodesView }));
 const ExtensionsView = lazyView(async () => ({ default: (await import('./view-extensions.tsx')).ExtensionsView }));
+const PluginsView = lazyView(async () => ({ default: (await import('./view-plugins.tsx')).PluginsView }));
 const SystemView = lazyView(async () => ({ default: (await import('./view-system.tsx')).SystemView }));
 const ProjectsView = lazyView(async () => ({ default: (await import('./view-projects.tsx')).ProjectsView }));
 const SessionsView = startupView(async () => ({ default: (await import('./view-sessions-entry.tsx')).SessionsView }), {
@@ -100,7 +112,7 @@ export function prepareInitialChat() {
   if (location.hash) return;
   SessionsView.preload();
   const saved = takeBootstrap('preferences', 'initial-route')?.last_route;
-  if (!saved || saved.view !== 'sessions') return;
+  if (!saved || saved.view !== 'sessions' || (saved.item && !isConversationItemId(saved.item))) return;
   const projects = takeBootstrap('projects', 'initial-route');
   if (!projects?.some(p => p.id === saved.project_id && p.open)) return;
   try {
@@ -150,6 +162,8 @@ export interface AppState {
   ensureProjectOpen?: (project: Project) => Promise<boolean>;
   /** Creates (or reopens) the shared scratch workspace for conversations without a folder; resolves its project id. */
   openScratch?: () => Promise<string>;
+  /** Returns from management/execution views to the last valid conversation, pruning deleted targets. */
+  returnToConversation?: (projectId?: string | null) => Promise<void>;
 }
 const AppContext = createContext<AppState | null>(null);
 export function useApp() {
@@ -173,16 +187,14 @@ const MANAGEMENT_NAV: Array<{ view: View; label: string; icon: IconName; group?:
   { view: 'nodes', label: t("节点", "Nodes"), icon: 'nodes', shortcut: '6' },
   { view: 'connections', label: t("连接与调度", "Connections"), icon: 'link', shortcut: '7' },
   { view: 'extensions', label: t("扩展", "Extensions"), icon: 'extensions', shortcut: '8' },
+  { view: 'plugins', label: t("插件", "Plugins"), icon: 'plugin', shortcut: 'p' },
   { view: 'usage', label: t("用量统计", "Usage"), icon: 'usage', shortcut: '9' },
   { view: 'system', label: t("设置", "Settings"), icon: 'manage', shortcut: '0' },
 ]));
 const NAV = [...WORKSPACE_NAV, ...MANAGEMENT_NAV];
 const shortcut = (index: number) => NAV[index]?.shortcut;
 const WORKSPACE_VIEWS = new Set<string>(['sessions']);
-const MANAGEMENT_VIEWS = new Set<string>(MANAGEMENT_NAV.map((item) => item.view));
-const LAST_MANAGE = 'crossnode.lastManage';
 const SIDEBAR_OPEN_KEY = 'crossnode.sidebar.open.v1';
-const lastWorkspaceKey = (projectId: string) => `crossnode.lastWorkspace.${projectId}`;
 /** Swarm lifecycle & member-activity events that affect sidebar working/attention state. */
 const SWARM_SIDEBAR_SYNC_EVENTS = new Set<string>([
   'swarm.started',
@@ -211,6 +223,8 @@ const NON_STRUCTURAL_SYSTEM_EVENTS = new Set<string>([
   'claude_account.updated',
   'agent_update.changed',
   'conversation.title_observation',
+  // For plugins. Conversation views follow the turn on its own streams.
+  'conversation.turn_finished',
 ]);
 
 function readSidebarOpen(): boolean {
@@ -219,35 +233,6 @@ function readSidebarOpen(): boolean {
   } catch {
     return true;
   }
-}
-
-type WorkspaceTarget = { view: View; item: string | null };
-
-function readWorkspaceTarget(projectId: string | null | undefined): WorkspaceTarget | null {
-  if (!projectId) return null;
-  try {
-    const value = JSON.parse(localStorage.getItem(lastWorkspaceKey(projectId)) ?? 'null');
-    if (
-      value &&
-      typeof value === 'object' &&
-      WORKSPACE_VIEWS.has(String(value.view)) &&
-      (value.item == null || typeof value.item === 'string')
-    )
-      return { view: value.view as View, item: (value.item as string | null | undefined) ?? null };
-  } catch {
-    /* ignored malformed local state */
-  }
-  return null;
-}
-
-function readManageView(): View {
-  try {
-    const value = localStorage.getItem(LAST_MANAGE);
-    if (value && MANAGEMENT_VIEWS.has(value)) return value as View;
-  } catch {
-    /* ignored malformed local state */
-  }
-  return 'agents';
 }
 
 export type ThemeMode = 'auto' | 'light' | 'dark';
@@ -294,7 +279,7 @@ function applyTheme(mode: ThemeMode) {
 }
 
 export function App() {
-  useLocale();
+  const locale = useLocale();
   const [route, go] = useRoute();
   useEffect(() => {
     if (route.view === 'sessions') SessionsView.preload();
@@ -327,7 +312,8 @@ export function App() {
   const palette = lightPalette(storedPalette);
   useEffect(() => {
     document.documentElement.dataset.lightPalette = palette;
-  }, [palette]);
+    reportStartupLook({ lightPalette: palette, railOpen, locale });
+  }, [palette, railOpen, locale]);
   useEffect(() => {
     const syncPalette = (event: StorageEvent) => {
       if (event.key !== LIGHT_PALETTE_KEY && event.key !== null) return;
@@ -384,6 +370,7 @@ export function App() {
     summarySeed.pending,
     { enabled: summariesReady || !!summarySeed.pending, skipInitialFetch: !!summarySeed.pending },
   );
+  const pluginSlots = usePluginSlots();
   const activeProjectIdRef = useRef<string | null>(null);
   const refreshSystem = useCoalesced(() => {
     projects.reload();
@@ -396,6 +383,7 @@ export function App() {
     'system',
     (after, signal, onOpen, options) => client.managementEvents(after, signal, onOpen, options),
     (event) => {
+      if (handlePluginEvent(event)) return;
       if (event.kind === 'nodes.runtime_connected') {
         const nodeId = (event.payload as {node_id?: unknown})?.node_id;
         if (typeof nodeId === 'string') preparationNodeConnected(nodeId, event.sequence);
@@ -439,7 +427,8 @@ export function App() {
       }
       refreshSystem();
     },
-    (reconnected) => { if (reconnected) refreshSystem(); },
+    // A restarted Host has restarted its plugins too.
+    (reconnected) => { if (reconnected) { refreshSystem(); void syncPlugins(); } },
     () => { invalidateModelCatalogs(); claudeAccountSnapshots.reset(); resetUsageLimitOverrides(); refreshSystem(); },
   );
 
@@ -566,6 +555,7 @@ export function App() {
   const notifiedActionOpsRef = useRef<Set<string>>(new Set());
   const lastActionEventNotifiedAtRef = useRef(0);
   const onProjectEvent = useCallback((id: string, event: StreamEvent) => {
+    handlePluginEvent(event, id);
     if (event.kind === 'subagent.updated') {
       bumpSubagentSignal(event.payload);
       return;
@@ -677,25 +667,31 @@ export function App() {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
       const nodes: HTMLElement[] = [];
+      const chain: WheelNodeMetrics[] = [];
+      let trapped = false;
       let node: Element | null = target instanceof HTMLElement ? target : target.parentElement;
-      while (node && node !== document.documentElement) {
-        if (node instanceof HTMLElement) nodes.push(node);
-        node = node.parentElement;
-      }
-      if (!nodes.length) return;
-      const chain: WheelNodeMetrics[] = nodes.map((element) => {
-        const style = getComputedStyle(element);
-        return {
+      for (; node && node !== document.documentElement; node = node.parentElement) {
+        if (!(node instanceof HTMLElement)) continue;
+        const style = getComputedStyle(node);
+        const metrics: WheelNodeMetrics = {
           overflowX: style.overflowX,
           overflowY: style.overflowY,
           overscrollBehaviorY: style.overscrollBehaviorY,
-          scrollHeight: element.scrollHeight,
-          clientHeight: element.clientHeight,
-          scrollWidth: element.scrollWidth,
-          clientWidth: element.clientWidth,
-          scrollTop: element.scrollTop,
+          position: style.position,
+          scrollHeight: node.scrollHeight,
+          clientHeight: node.clientHeight,
+          scrollWidth: node.scrollWidth,
+          clientWidth: node.clientWidth,
+          scrollTop: node.scrollTop,
         };
-      });
+        const role = classifyWheelNode(metrics);
+        // Plain content in a real scroller, the usual case, stays native: stop measuring here.
+        if (role === 'vertical-scroller' && !trapped) return;
+        if (role === 'trap') trapped = true;
+        nodes.push(node);
+        chain.push(metrics);
+      }
+      if (!trapped) return;
       const resolution = resolveWheelScroll({
         chain,
         deltaX: event.deltaX,
@@ -757,6 +753,22 @@ export function App() {
   }, [go]);
 
   const projectActionsBusy = !!projectAction.busy || !!management || !!settingsProject;
+  const returnSeqRef = useRef(0);
+  const returnToConversation = useCallback(
+    async (targetProjectId?: string | null) => {
+      const seq = ++returnSeqRef.current;
+      const from = location.hash;
+      const resolvedProjectId = targetProjectId ?? project?.id ?? null;
+      const next = await resolveReturnToConversationTarget({
+        projectId: resolvedProjectId,
+        readConversation: (conversationId, signal) =>
+          read('conversations.get', { conversation_id: conversationId }, signal),
+      });
+      // The user may have opened another page while the target was being checked.
+      if (seq === returnSeqRef.current && location.hash === from) go(next);
+    },
+    [go, project?.id],
+  );
   const state: AppState = useMemo(
     () => ({
       route,
@@ -785,6 +797,7 @@ export function App() {
       projectActionsBusy,
       ensureProjectOpen,
       openScratch,
+      returnToConversation,
     }),
     [
       route,
@@ -808,6 +821,7 @@ export function App() {
       projectActionsBusy,
       ensureProjectOpen,
       openScratch,
+      returnToConversation,
     ],
   );
 
@@ -818,12 +832,15 @@ export function App() {
     if (!workspace || !project) return;
     localStorage.setItem(
       lastWorkspaceKey(project.id),
-      JSON.stringify({ view: route.view, item: route.item ?? null }),
+      JSON.stringify({
+        view: route.view,
+        item: route.view === 'sessions' && !isConversationItemId(route.item) ? null : (route.item ?? null),
+      }),
     );
   }, [workspace, project, route.view, route.item]);
   useEffect(() => {
-    if (workspace || !MANAGEMENT_VIEWS.has(route.view)) return;
-    localStorage.setItem(LAST_MANAGE, route.view);
+    if (workspace) return;
+    rememberManageView(route.view);
   }, [workspace, route.view]);
 
   if (!projects.data && projects.error)
@@ -838,8 +855,11 @@ export function App() {
     sessions: summary?.questions || null,
     records: null,
   };
-  const lastWorkspace = readWorkspaceTarget(project?.id);
   const manageView = readManageView();
+  const pluginPages = pluginSlots.pages.map((page) => ({
+    ...page, href: href({ project: project?.id ?? null, view: 'plugin', item: page.key }),
+    current: route.view === 'plugin' && route.item === page.key,
+  }));
   const navigation = (
     <nav
       className={'nav' + (workspace ? '' : ' nav-manage-list')}
@@ -871,6 +891,15 @@ export function App() {
           </div>
         );
       })}
+      {!workspace && pluginPages.length ? <div style={{ display: 'contents' }}>
+        <div className="grp" role="presentation">{t('插件页面', 'Plugin pages')}</div>
+        {pluginPages.map((page) => (
+          <a key={page.key} href={page.href} aria-current={page.current ? 'page' : undefined} title={page.title}>
+            <PluginIcon name={page.icon} />
+            <span>{page.title}</span>
+          </a>
+        ))}
+      </div> : null}
     </nav>
   );
 
@@ -883,6 +912,7 @@ export function App() {
           railOpen={railOpen}
           onToggleRail={toggleRail}
           onBrandClick={() => go({ view: 'sessions', item: null })}
+          leftItems={<PluginTitlebarItems projectId={project?.id ?? null} />}
           rightStatus={<BackgroundTasksIndicator projectId={project?.id ?? null} placement="bottom" />}
         />
         <aside className="rail">
@@ -928,6 +958,13 @@ export function App() {
                     <span>{t('长期记忆', 'Memories')}</span>
                   </button>
                 ) : null}
+                {pluginPages.map((page) => (
+                  <button key={page.key} type="button" className="nav-manage" title={page.title}
+                    onClick={() => go({ view: 'plugin', item: page.key })}>
+                    <PluginIcon name={page.icon} size={16} />
+                    <span>{page.title}</span>
+                  </button>
+                ))}
                 <button
                   type="button"
                   className="nav-manage"
@@ -943,9 +980,9 @@ export function App() {
               <button
                 type="button"
                 className="nav-manage nav-back"
-                onClick={() =>
-                  go(lastWorkspace ?? { view: 'sessions', item: null })
-                }
+                onClick={() => {
+                  void returnToConversation(project?.id ?? null);
+                }}
               >
                 <Icon name="back" size={16} />
                 <span>{t('返回会话', 'Back to chats')}</span>
@@ -970,7 +1007,7 @@ export function App() {
         </main>
       </div>
       </TitlebarProvider>
-      {management && <ProjectActionDialog key={management.id}
+      {management && <ProjectActionDialog key={`project-action:${management.id}`}
         project={management} onClose={() => setManagement(null)}
         onStart={target => navigationMemory.lifecycle.removing(target.id)}
         onFailure={(target, error) => navigationMemory.lifecycle.removalFailed(target.id, error.uncertain)}
@@ -978,7 +1015,7 @@ export function App() {
           setManagement(null);
           navigationMemory.lifecycle.removed(target.id);
         }}/>}
-      {settingsProject && <ProjectSettingsDialog key={settingsProject.id}
+      {settingsProject && <ProjectSettingsDialog key={`project-settings:${settingsProject.id}`}
         project={settingsProject}
         onClose={() => setSettingsProject(null)}
         onSaved={() => {
@@ -1015,6 +1052,8 @@ function Routed({
     connections: <ConnectionsView />,
     usage: <UsageView />,
     extensions: <ExtensionsView />,
+    plugins: <PluginsView />,
+    plugin: <PluginPageView page={route.item} projectId={project?.id ?? null} />,
     system: <SystemView />,
     projects: <ProjectsView />,
   };

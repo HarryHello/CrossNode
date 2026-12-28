@@ -9,6 +9,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { TerminalPathService } from './terminal-path.ts';
 import { CrossnodeError, fail, publicError } from '../contracts/src/index.ts';
+import { seedSessionPlanBeforeTurn } from '../contracts/src/plan.ts';
 import { markRequestRejected } from '../contracts/src/request-outcome.ts';
 import { canonical, hash } from '../p0-host/src/hash.ts';
 import { attachmentTransportLimits } from '../agent-host/src/image-input.ts';
@@ -107,7 +108,23 @@ function initialTurns(
     remaining -= length;
     first--;
   }
-  const tail = rows.slice(first);
+  let tail = rows.slice(first);
+  if (first > 0 && tail.length > 0 && !tail[0]!.context_reset) {
+    const carried = seedSessionPlanBeforeTurn(
+      rows.map((row) => ({
+        id: row.id,
+        sessionId: row.session?.id ?? null,
+        contextReset: !!row.context_reset,
+        plan: row.assistant_output?.plan ?? null,
+        carriedSessionPlan: row.carried_session_plan ?? null,
+      })),
+      first,
+      rows[0]?.carried_session_plan ?? null,
+    );
+    if (carried) {
+      tail = [{ ...tail[0]!, carried_session_plan: carried }, ...tail.slice(1)];
+    }
+  }
   if (open && total === tail.length) return { messages: tail };
   const latest = rows.at(-1);
   const excerpt = !tail.length && latest && !latest.goal && !latest.swarm
@@ -120,6 +137,28 @@ function initialTurns(
       ? { preview_before: tail[0].id } : {}),
   };
 }
+
+const assetTypes: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.pfb': 'application/octet-stream',
+  '.bcmap': 'application/octet-stream',
+  '.icc': 'application/vnd.iccprofile',
+};
 
 export class WorkbenchServer {
   private readonly initialProjectId: string;
@@ -387,9 +426,13 @@ export class WorkbenchServer {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
+      // Plugins may use the network and embed sites. Images stay local: replies can contain
+      // image addresses, and loading one would tell that server what the chat put in it.
+      const plugins = this.backend.plugins.active;
+      const remote = plugins ? ' https: http: wss: ws: data: blob:' : '';
       res.setHeader(
         'Content-Security-Policy',
-        `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'nonce-${styleNonce}'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`,
+        `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'${plugins ? ' blob:' : ''}; style-src 'self' 'nonce-${styleNonce}'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'${remote};${plugins ? ` frame-src 'self'${remote};` : ''} base-uri 'none'; frame-ancestors 'none'; form-action 'self'`,
       );
       const json = (status: number, body: unknown) => {
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -750,6 +793,34 @@ export class WorkbenchServer {
           );
           res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': asset.bytes.length });
           res.end(asset.bytes);
+          return;
+        }
+        if (url.pathname === '/plugin-market/asset' && req.method === 'GET') {
+          this.rpcGuard?.('plugins.market.list', {});
+          const id = url.searchParams.get('id')?.trim() ?? '';
+          const file = url.searchParams.get('file')?.trim() ?? '';
+          const source = url.searchParams.get('source')?.trim() || undefined;
+          if (!id || !file) fail('NOT_FOUND', 'Missing plugin marketplace asset parameters.');
+          const asset = await this.backend.plugins.market.readAsset({ id, file, source });
+          res.writeHead(200, {
+            'Content-Type': asset.contentType,
+            'Content-Length': asset.bytes.length,
+            'Cache-Control': 'private, max-age=300',
+          });
+          res.end(asset.bytes);
+          return;
+        }
+        if (url.pathname.startsWith('/plugins/') && req.method === 'GET') {
+          this.rpcGuard?.('plugins.list', {});
+          // /plugins/<id>/<revision>/<path>: the revision only makes browsers read edited files again.
+          const [id, , ...rest] = url.pathname.slice('/plugins/'.length).split('/').map(decodeURIComponent);
+          const filename = this.backend.plugins.file(id, rest.join('/'));
+          const bytes = await fs.readFile(filename).catch(() => fail('NOT_FOUND', 'Plugin file not found.'));
+          res.writeHead(200, {
+            'Content-Type': assetTypes[path.extname(filename).toLowerCase()] ?? 'application/octet-stream',
+            'Content-Length': bytes.length,
+          });
+          res.end(bytes);
           return;
         }
         if (url.pathname.startsWith('/api/')) {
@@ -1576,27 +1647,6 @@ export class WorkbenchServer {
           }
           fail('NOT_FOUND', 'Unknown control endpoint.');
         }
-        const mime: Record<string, string> = {
-          '.html': 'text/html; charset=utf-8',
-          '.js': 'text/javascript; charset=utf-8',
-          '.mjs': 'text/javascript; charset=utf-8',
-          '.wasm': 'application/wasm',
-          '.css': 'text/css; charset=utf-8',
-          '.svg': 'image/svg+xml',
-          '.png': 'image/png',
-          '.jpg': 'image/jpeg',
-          '.jpeg': 'image/jpeg',
-          '.webp': 'image/webp',
-          '.gif': 'image/gif',
-          '.mp4': 'video/mp4',
-          '.ico': 'image/x-icon',
-          '.woff': 'font/woff',
-          '.woff2': 'font/woff2',
-          '.ttf': 'font/ttf',
-          '.pfb': 'application/octet-stream',
-          '.bcmap': 'application/octet-stream',
-          '.icc': 'application/vnd.iccprofile',
-        };
         const name =
           url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
         if (
@@ -1605,7 +1655,7 @@ export class WorkbenchServer {
           name.split('/').some((part) => !part || part.startsWith('.'))
         )
           fail('NOT_FOUND', 'Unknown asset.');
-        const type = mime[path.extname(name).toLowerCase()];
+        const type = assetTypes[path.extname(name).toLowerCase()];
         if (!type) fail('NOT_FOUND', 'Unknown asset type.');
         const immutableAsset = /^(?:chunks|assets)\/.+-[A-Z0-9]{8}\.[a-z0-9]+$/.test(name);
         if (this.protectedArchive) {
@@ -1695,7 +1745,7 @@ export class WorkbenchServer {
                 .replace(
                   /<head\b[^>]*>/i,
                   (match) =>
-                    `${match}<meta name="crossnode-style-nonce" content="${styleNonce}"><meta name="crossnode-events-mux" content="1">${this.allowWsTransport ? '<meta name="crossnode-ws-transport" content="1">' : ''}` +
+                    `${match}<meta name="crossnode-style-nonce" content="${styleNonce}"><meta name="crossnode-events-mux" content="1">${plugins ? '<meta name="crossnode-plugins" content="1">' : ''}${this.allowWsTransport ? '<meta name="crossnode-ws-transport" content="1">' : ''}` +
                     `<script id="${chatStorageElementId}" type="application/json">${chatStateJson}</script>` +
                     bootstrapTag,
                 ),
@@ -1788,7 +1838,7 @@ export class WorkbenchServer {
                     .replace(
                       /<head\b[^>]*>/i,
                       (match) =>
-                        `${match}<meta name="crossnode-style-nonce" content="${styleNonce}"><meta name="crossnode-events-mux" content="1">${this.allowWsTransport ? '<meta name="crossnode-ws-transport" content="1">' : ''}` +
+                        `${match}<meta name="crossnode-style-nonce" content="${styleNonce}"><meta name="crossnode-events-mux" content="1">${plugins ? '<meta name="crossnode-plugins" content="1">' : ''}${this.allowWsTransport ? '<meta name="crossnode-ws-transport" content="1">' : ''}` +
                         `<script id="${chatStorageElementId}" type="application/json">${chatStateJson}</script>` +
                         bootstrapTag,
                     ),
@@ -1878,7 +1928,7 @@ export class WorkbenchServer {
           }
           bytes = Buffer.from(bytes.toString('utf8').replace(/<html\b[^>]*>/i,
             `<html lang="${locale}" data-locale="${locale}">`).replace(/<head\b[^>]*>/i,
-              match => `${match}<meta name="crossnode-style-nonce" content="${styleNonce}"><meta name="crossnode-events-mux" content="1">${this.allowWsTransport ? '<meta name="crossnode-ws-transport" content="1">' : ''}` +
+              match => `${match}<meta name="crossnode-style-nonce" content="${styleNonce}"><meta name="crossnode-events-mux" content="1">${plugins ? '<meta name="crossnode-plugins" content="1">' : ''}${this.allowWsTransport ? '<meta name="crossnode-ws-transport" content="1">' : ''}` +
                 `<script id="${chatStorageElementId}" type="application/json">${chatStateJson}</script>` +
                 bootstrapTag));
           res.writeHead(200, { 'Content-Type': type });

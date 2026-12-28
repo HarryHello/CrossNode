@@ -177,6 +177,8 @@ export interface SwarmWakeDeltaWorkspaceInfo {
   is_git: boolean;
   dirty: boolean;
   worktree_available: boolean;
+  /** Owner command run in every new worktree before its worker starts. */
+  worktree_setup?: string | null;
 }
 
 export interface SwarmWakeDeltaOptions {
@@ -278,7 +280,7 @@ export class SwarmBoardRouter {
       const isNonWaking = SWARM_NON_WAKING_KINDS.has(parsed.kind);
       const isUserOrigin = Boolean(options.is_user_origin);
       const isPeerAutoRouting =
-        !isNonWaking && !isUserOrigin && senderName !== null && parsed.kind !== 'brief';
+        !isNonWaking && !isUserOrigin && senderName !== null && !(isPrivileged && parsed.kind === 'brief');
 
       const hadExternalEvidence = this.resolveSenderExternalEvidence(
         swarmId,
@@ -875,9 +877,9 @@ export class SwarmBoardRouter {
     const standbyMembers = partitioned.standby;
     const killedCount = partitioned.retired.length;
     const enrolledWorkers = this.store.countEnrolledWorkers(swarmId);
-    const capacityLine = `    <capacity enrolled_workers="${enrolledWorkers}" max_concurrent_workers="${swarm.max_active_workers}" soft_roster_limit="${SWARM_SOFT_ROSTER_WORKER_LIMIT}" />`;
+    const capacityLine = `    <capacity enrolled_workers="${enrolledWorkers}" soft_roster_limit="${SWARM_SOFT_ROSTER_WORKER_LIMIT}" />`;
     const workspaceLine = options.workspace
-      ? `    <workspace checkout_id="${escapeXmlAttr(options.workspace.checkout_id)}" is_git="${options.workspace.is_git ? 'true' : 'false'}" dirty="${options.workspace.dirty ? 'true' : 'false'}" worktree_available="${options.workspace.worktree_available ? 'true' : 'false'}" />`
+      ? `    <workspace checkout_id="${escapeXmlAttr(options.workspace.checkout_id)}" is_git="${options.workspace.is_git ? 'true' : 'false'}" dirty="${options.workspace.dirty ? 'true' : 'false'}" worktree_available="${options.workspace.worktree_available ? 'true' : 'false'}"${options.workspace.worktree_setup ? ` worktree_setup="${escapeXmlAttr(options.workspace.worktree_setup)}"` : ''} />`
       : '';
     const rosterAttrs: string[] = [];
     if (standbyMembers.length > 0) rosterAttrs.push(`standby_count="${standbyMembers.length}"`);

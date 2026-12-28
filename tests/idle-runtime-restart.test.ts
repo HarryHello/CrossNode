@@ -9,6 +9,8 @@ import { Sessions, type SessionDurableTurn } from '../packages/coordinator/src/s
 import { ConversationRuntimes } from '../packages/coordinator/src/conversation-runtimes.ts';
 import { Nodes, nodeRuntimeHash } from '../packages/coordinator/src/nodes.ts';
 import { CrossnodeError } from '../packages/contracts/src/index.ts';
+import { previewAgentProfile } from '../packages/coordinator/src/agent-runtime.ts';
+import { agentProfileSchema } from '../packages/agent-host/src/profile.ts';
 
 function catalogue(t: TestContext) {
   const db = new DatabaseSync(':memory:'), nodes = new Nodes(db);
@@ -20,13 +22,13 @@ function catalogue(t: TestContext) {
     CREATE TABLE conversation_turns(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,conversation_id TEXT,kind TEXT,grant_id TEXT,context_reset INTEGER,status TEXT,context_json TEXT);`);
   db.prepare('INSERT INTO conversations VALUES(?,?,?,NULL,NULL)').run('chat', 'project', 'profile');
   const hash = nodeRuntimeHash(nodes.config('remote'));
-  function add(id: string, options: { state?: string; status?: string; lease?: string; kind?: string; created_at?: string } = {}) {
+  function add(id: string, options: { state?: string; status?: string; lease?: string; kind?: string; created_at?: string; profile?: object } = {}) {
     const at = options.created_at ?? '2026-11-08T09:42:00.000Z', status = options.status ?? 'succeeded';
     db.prepare(`INSERT INTO agent_sessions(id,project_id,node_id,grant_id,provider,key,request_hash,request_json,status,
       native_session_id,created_at,updated_at,runtime_directory,node_runtime_hash,agent_profile_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, 'project', 'remote', 'grant-' + id, 'claude', 'key-' + id, 'hash-' + id,
         JSON.stringify({ prompt: 'Do not replay this accepted message' }), 'running', 'native-original', at, at,
-        '/owned/runtime', hash, JSON.stringify({ profile_id: 'profile', runtime_hash: 'saved' }));
+        '/owned/runtime', hash, JSON.stringify(options.profile ?? { profile_id: 'profile', runtime_hash: 'saved' }));
     db.prepare('INSERT INTO conversation_turns(id,conversation_id,kind,grant_id,context_reset,status,context_json) VALUES(?,?,?,?,?,?,?)')
       .run(id, 'chat', options.kind ?? 'message', 'grant-' + id, 0, 'running', '{}');
     const record: SessionDurableTurn = { session_id: id, conversation_id: 'chat', project_id: 'project', node_id: 'remote',
@@ -123,14 +125,81 @@ test('late history check cannot release a replacement or a pending owner',async 
 test('Claude restart prewarm accepts only an explicitly retired, successful, unchanged branch head',t=>{
   const f=catalogue(t);
   const profile={provider:'claude',node_id:'remote',profile_id:'profile',runtime_hash:'saved'};
-  const target=(changes={})=>f.sessions.claudeHistoryTarget('chat','project',{...profile,...changes} as any,'previous');
-  assert.equal(target(),undefined);
+  const target=(changes={})=>f.sessions.historyTarget('chat','project',{...profile,...changes} as any,'previous');
+  assert.deepEqual(target(),{miss:'history_not_confirmed'});
   f.sessions.markDurableRuntimeRetired(f.record);
   assert.deepEqual(target(),{source:'previous',native:'native-original',directory:'/owned/runtime'});
-  assert.equal(target({runtime_hash:'changed'}),undefined);
-  assert.equal(target({profile_id:'other'}),undefined);
+  assert.deepEqual(target({runtime_hash:'changed'}),{miss:'history_config_changed'});
+  assert.deepEqual(target({profile_id:'other'}),{miss:'history_config_changed'});
   f.add('replacement',{created_at:'2026-11-08T13:00:00.000Z'});
   assert.throws(()=>target(),{code:'VERSION_CONFLICT'});
+});
+
+test('Claude restart prewarm accepts a new model or effort, and nothing else that changed since the last turn',t=>{
+  const f=catalogue(t);
+  const snapshot=(changes={})=>previewAgentProfile({...agentProfileSchema.parse({id:'profile',name:'isolated',provider:'claude',
+    node_id:'remote',executable:'/usr/bin/claude',model:'first',reasoning_effort:'high',...changes}),
+    revision:1,created_at:'now',updated_at:'now',archived_at:null} as any,f.nodes);
+  f.add('recorded',{state:'retired',created_at:'2026-11-08T13:00:00.000Z',profile:snapshot()});
+  const target=(changes={})=>f.sessions.historyTarget('chat','project',snapshot(changes),'recorded');
+  for(const changes of [{},{reasoning_effort:'medium'},{model:'second'},{model:undefined,reasoning_effort:undefined}])
+    assert.deepEqual(target(changes),{source:'recorded',native:'native-original',directory:'/owned/runtime'});
+  for(const changes of [{web_search:'live'},{executable:'/opt/claude'}])
+    assert.deepEqual(target(changes),{miss:'history_config_changed'});
+});
+
+for(const provider of ['claude','antigravity'] as const)test(`a local ${provider} chat resumes from its own finished head, in the same checkout only`,t=>{
+  const f=catalogue(t);
+  for(const table of ['conversations','conversation_turns'])
+    f.db.exec(`ALTER TABLE ${table} ADD COLUMN checkout_id TEXT; ALTER TABLE ${table} ADD COLUMN checkout_generation INTEGER;`);
+  const snapshot=(changes={})=>previewAgentProfile({...agentProfileSchema.parse({id:'profile',name:'isolated',provider,
+    node_id:'local',executable:process.execPath,model:'first',reasoning_effort:'high',...changes}),
+    revision:1,created_at:'now',updated_at:'now',archived_at:null} as any,f.nodes);
+  const add=(id:string,status='succeeded',request:object={})=>{
+    f.db.prepare(`INSERT INTO agent_sessions(id,project_id,node_id,grant_id,provider,key,request_hash,request_json,status,
+      native_session_id,created_at,updated_at,runtime_directory,agent_profile_json) VALUES(?,'project','local',?,'${provider}',?,?,?,?,'native-local','now','now','/state/agent-runs/first',?)`)
+      .run(id,'grant-'+id,'key-'+id,'hash-'+id,JSON.stringify(request),status,JSON.stringify(snapshot()));
+    f.db.prepare("INSERT INTO conversation_turns(id,conversation_id,kind,grant_id,context_reset,status,context_json) VALUES(?,'chat','message',?,0,?,'{}')")
+      .run(id,'grant-'+id,status);
+  };
+  const target=(id:string,changes={},chat='chat',project='project')=>f.sessions.historyTarget(chat,project,snapshot(changes),id);
+  add('done');
+  const found={source:'done',native:'native-local',directory:'/state/agent-runs/first'};
+  assert.deepEqual(target('done'),found);
+  assert.deepEqual(target('done',{model:'second',reasoning_effort:'low'}),found);
+  // Antigravity switches web search on the running process; for Claude it is a launch flag.
+  assert.deepEqual(target('done',{web_search:'live'}),provider==='claude'?{miss:'history_config_changed'}:found);
+  assert.deepEqual(target('done',{executable:path.join(path.dirname(process.execPath),'another')}),{miss:'history_config_changed'});
+  assert.deepEqual(target('done',{},'other-chat'),{miss:'history_not_confirmed'});
+  assert.deepEqual(target('done',{},'chat','other-project'),{miss:'history_not_confirmed'});
+  // A cloud turn never stands in for a local one.
+  assert.deepEqual(target('previous'),{miss:'history_not_confirmed'});
+  f.sessions.live.set('busy',{runtimeDirectory:'/state/agent-runs/first'} as any);
+  assert.deepEqual(target('done'),{miss:'history_runtime_busy'});
+  f.sessions.live.clear();
+  f.db.prepare("UPDATE conversations SET checkout_id='branch',checkout_generation=2").run();
+  assert.deepEqual(target('done'),{miss:'history_checkout_changed'});
+  f.db.prepare('UPDATE conversations SET checkout_id=NULL,checkout_generation=NULL').run();
+  add('failed','failed');add('compact','succeeded',{control:'compact'});add('fork','succeeded',{fork_from:{session_id:'done'}});
+  assert.deepEqual(['failed','compact','fork'].map(id=>target(id).miss),
+    ['history_turn_not_succeeded','history_after_compact','history_special_turn']);
+});
+
+test('Claude restart prewarm resumes a Swarm main chat only under the same Swarm controls, and names each miss',t=>{
+  const f=catalogue(t);
+  const target=(session:string,runtime_hash:string)=>f.sessions.historyTarget('chat','project',
+    {provider:'claude',node_id:'remote',profile_id:'profile',runtime_hash} as any,session);
+  const swarm={role:'coordinator',depth:0,unattended:false,worktree_jailed_writes:false};
+  f.add('swarm-turn',{state:'retired',created_at:'2026-11-08T13:00:00.000Z',
+    profile:{profile_id:'profile',runtime_hash:'with-swarm',runtime:{swarm}}});
+  assert.equal(target('swarm-turn','with-swarm').miss,undefined);
+  // The Swarm was paused or ended: the next ordinary send launches differently.
+  assert.deepEqual(target('swarm-turn','without-swarm'),{miss:'history_config_changed'});
+  f.add('failed-turn',{state:'retired',status:'failed',created_at:'2026-11-08T14:00:00.000Z'});
+  assert.deepEqual(target('failed-turn','saved'),{miss:'history_turn_not_succeeded'});
+  f.db.prepare(`INSERT INTO agent_sessions(id,project_id,node_id,grant_id,provider,key,request_hash,request_json,status,created_at,updated_at)
+    VALUES('compacted','project','remote','grant-c','claude','key-c','hash-c','{"control":"compact"}','succeeded','now','now')`).run();
+  assert.deepEqual(target('compacted','saved'),{miss:'history_after_compact'});
 });
 
 test('a settled resident owner survives Host restart as a cleanup candidate with its original identity and byte cursor', t => {

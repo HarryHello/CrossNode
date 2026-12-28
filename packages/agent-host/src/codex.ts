@@ -3,7 +3,7 @@ import {existsSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {samePlatformPath} from './windows-control-platform.ts';
-import { contextPolicy } from '../../contracts/src/context-policy.ts';
+import { contextPolicyFor } from '../../contracts/src/context-policy.ts';
 import type { StartupTiming } from './startup-timing.ts';
 import { NativeLineBuffer } from './native-line-buffer.ts';
 import path from 'node:path';
@@ -86,6 +86,7 @@ import {
 import {
   assertCodexMultiAgentDisabled,
   codexSwarmConfigOverrides,
+  resolveEffectiveSubagentPolicy,
   SWARM_UNATTENDED_DENY_MESSAGE,
   type SwarmRuntimeControls,
 } from './swarm-controls.ts';
@@ -299,8 +300,12 @@ function codexConfigOverrides(options: CodexRuntimeOptions): Record<string, unkn
   // Older app servers gate the native question tool in Default mode behind this
   // feature; it does not change collaboration mode or execution permissions.
   overrides['features.default_mode_request_user_input'] = true;
-  Object.assign(overrides, codexSwarmConfigOverrides(options.swarm));
-  if (options.subagentPolicy === 'off') {
+  const effectiveSubagentPolicy = resolveEffectiveSubagentPolicy(
+    options.subagentPolicy,
+    options.swarm,
+  );
+  Object.assign(overrides, codexSwarmConfigOverrides(options.swarm, effectiveSubagentPolicy));
+  if (effectiveSubagentPolicy === 'off') {
     overrides['features.multi_agent'] = false;
   }
   if (
@@ -329,7 +334,7 @@ export function codexDeveloperInstructions(options: {
     (options.swarm?.unattended
       ? 'You run unattended: do not wait for the user; report blockers or questions to your Swarm coordinator with swarm_post. '
       : 'Use request_user_input for choices or typed answers. ') +
-    contextPolicy
+    contextPolicyFor({ includeBrowser: options.swarm?.role !== 'worker' })
   );
 }
 
@@ -420,7 +425,10 @@ async function bootCodexRuntime(
     detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  child.stdin.on('error', () => {});
+  child.stdin.on('error', () => {
+    if (closed || closing) return;
+    void settleTransportInterruption('stdin_error');
+  });
   const codexConfigErrorPattern =
     /(?:\bconfig\.toml\b|\bservice_tier\b|error loading configuration|failed to (?:load|parse|read) (?:codex )?config(?:uration)?|invalid config(?:uration)?)/i;
   let initializing = true;
@@ -444,6 +452,8 @@ async function bootCodexRuntime(
     threadId: string | undefined,
     closed = false,
     closing: Promise<void> | undefined;
+  let notifications = Promise.resolve();
+  let transportSettlement: Promise<void> | undefined;
   let threadHasName = false;
   let threadComputerUseEnabled = false;
   let effectiveModel = options.model;
@@ -666,16 +676,108 @@ async function bootCodexRuntime(
     : undefined;
   dashboard?.setCodexHome(codexHome);
   dashboard?.setDynamicTools(codexDynamicTools());
+  const runtimeError = (code: string, message: string) => Object.assign(new Error(message), { code });
+  const stopSharedOutputs = (status: 'cancelled' | 'unknown') => {
+    for (const stop of [
+      () => dashboard?.dispose(),
+      () => mcpControl.close(),
+      () => mcpOAuth.close(),
+      () => accountReader.close(),
+      () => subagents.end(status),
+    ]) {
+      try { stop(); } catch { /* Continue all cleanup steps. */ }
+    }
+    settingsChange?.notify();
+    permissionChange?.notify();
+  };
+  const stopOutputs = (status:'cancelled'|'unknown') => {
+    // Output consumers must not interrupt process reaping or escape a child
+    // lifecycle callback into the Host. The affected turn is already failing.
+    stopSharedOutputs(status);
+    for (const stop of [()=>active?.interactions.abort(),()=>active?.outputImages.cancel()]) {
+      try { stop(); } catch { /* Continue all cleanup steps. */ }
+    }
+  };
+  const drainNotifications = () =>
+    new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, 250);
+      timer.unref?.();
+      void notifications.then(finish, finish);
+    });
+  const settleTransportInterruption = (kind: 'close' | 'stdin_error'): Promise<void> => {
+    if (transportSettlement) return transportSettlement;
+    // Snapshot turn & lifecycle state at the moment the transport event fires so
+    // draining notifications can only observe whether this same turn finished.
+    const wasClosing = Boolean(closing);
+    const wasInitializing = initializing;
+    const wasControlling = configuring || mcpControl.pending;
+    const turn = active;
+    const turnHadId = Boolean(turn?.id);
+    const turnWasTerminal = Boolean(turn?.terminal);
+    const turnAborted = Boolean(turn?.options.signal.aborted);
+    const turnInterrupted = Boolean(turn?.interrupt);
+    const turnWasControl = Boolean(turn?.control || turn?.goal);
+    const recoverableTurn =
+      !wasClosing &&
+      !wasInitializing &&
+      !wasControlling &&
+      !!turn &&
+      turnHadId &&
+      !turnWasTerminal &&
+      !turnAborted &&
+      !turnInterrupted &&
+      !turnWasControl;
+    const message =
+      kind === 'stdin_error'
+        ? 'Codex input transport failed.'
+        : 'Codex runtime closed before replying.';
+    const error = recoverableTurn
+      ? runtimeError(
+          kind === 'stdin_error' ? 'NATIVE_INPUT_IO_FAILED' : 'NATIVE_RUNTIME_EXITED',
+          message,
+        )
+      : new Error(message);
+    if (wasClosing) {
+      transportSettlement = Promise.resolve();
+      stopOutputs('unknown');
+      rejectPending(error);
+      turn?.markReady();
+      turn?.reject(error);
+      turn?.interrupt?.finish(interruptResult('unconfirmed', 'NATIVE_INTERRUPT_TRANSPORT_CLOSED'));
+      return transportSettlement;
+    }
+    // Unblock any pending RPC or turn.ready waiter before draining already-buffered stdout notifications.
+    rejectPending(error);
+    turn?.markReady();
+    transportSettlement = (async () => {
+      await drainNotifications();
+      const finishedDuringDrain = Boolean(turn && (turn.terminal || active !== turn));
+      if (turn && !finishedDuringDrain) {
+        stopOutputs('unknown');
+        turn.reject(error);
+        turn.interrupt?.finish(interruptResult('unconfirmed', 'NATIVE_INTERRUPT_TRANSPORT_CLOSED'));
+      } else {
+        stopSharedOutputs('unknown');
+        if (!turn) {
+          active?.interactions.abort();
+          active?.outputImages.cancel();
+        }
+      }
+      if (kind === 'stdin_error') void close();
+    })();
+    return transportSettlement;
+  };
   const closedPromise = new Promise<void>((resolve) => {
     child.once('close', () => {
       closed = true;
-      const error = new Error('Codex runtime closed before replying.');
-      stopOutputs('unknown');
-      rejectPending(error);
-      active?.markReady();
-      active?.reject(error);
-      active?.interrupt?.finish(interruptResult('unconfirmed','NATIVE_INTERRUPT_TRANSPORT_CLOSED'));
-      resolve();
+      void settleTransportInterruption('close').finally(resolve);
     });
   });
   child.once('error', () => {
@@ -685,16 +787,6 @@ async function bootCodexRuntime(
     active?.markReady();
     active?.reject(error);
   });
-  const stopOutputs = (status:'cancelled'|'unknown') => {
-    // Output consumers must not interrupt process reaping or escape a child
-    // lifecycle callback into the Host. The affected turn is already failing.
-    for (const stop of [()=>dashboard?.dispose(),()=>mcpControl.close(),()=>mcpOAuth.close(),()=>accountReader.close(),()=>subagents.end(status),
-      ()=>active?.interactions.abort(),()=>active?.outputImages.cancel()]) {
-      try { stop(); } catch { /* Continue all cleanup steps. */ }
-    }
-    settingsChange?.notify();
-    permissionChange?.notify();
-  };
   const close = (): Promise<void> => {
     if (closing) return closing;
     closing = (async () => {
@@ -733,7 +825,7 @@ async function bootCodexRuntime(
       if (!threadId || message.method === 'thread/name/updated') {
         startupBytes += size;
         if (startupBytes > 1024 * 1024) {
-          failRuntime(new Error('Codex startup event budget exceeded.'));
+          failRuntime(runtimeError('NATIVE_PROTOCOL_INVALID', 'Codex startup event budget exceeded.'));
           return;
         }
         startupEvents.push(sanitized);
@@ -742,7 +834,7 @@ async function bootCodexRuntime(
     }
     // Bound a single retained event, not how long a valid Agent turn may run.
     if (size > 2 * 1024 * 1024) {
-      failRuntime(new Error('Codex event frame exceeded limit.'));
+      failRuntime(runtimeError('NATIVE_PROTOCOL_INVALID', 'Codex event frame exceeded limit.'));
       return;
     }
     turn.options.emit(sanitized);
@@ -1317,7 +1409,6 @@ async function bootCodexRuntime(
     stop.finish({...interruptResult('stopped'),reusable:true});
   }
   const buffer = new NativeLineBuffer();
-  let notifications=Promise.resolve();
   child.stdout.on('data', (chunk: Buffer) => {
     // One pipe read is one clock observation, even when earlier handlers are still awaiting RPCs.
     const receivedMs = performance.now();
@@ -1328,7 +1419,7 @@ async function bootCodexRuntime(
       if (
         frame.exceedsLimit('codex', 2 * 1024 * 1024 + (turn?.imageBytes ?? 0))
       ) {
-        failRuntime(new Error('Codex event line exceeded limit.'));
+        failRuntime(runtimeError('NATIVE_PROTOCOL_INVALID', 'Codex event line exceeded limit.'));
         return;
       }
       try {
@@ -1354,7 +1445,7 @@ async function bootCodexRuntime(
     if (
       buffer.exceedsLimit('codex', 2 * 1024 * 1024 + (turn?.imageBytes ?? 0))
     )
-      failRuntime(new Error('Codex event line exceeded limit.'));
+      failRuntime(runtimeError('NATIVE_PROTOCOL_INVALID', 'Codex event line exceeded limit.'));
   });
   const mapStartupError = (error: unknown): unknown => {
     if (
@@ -1425,7 +1516,7 @@ async function bootCodexRuntime(
     startupConfigRead = undefined;
     if(turnOptions.nativeGoal&&(!turnOptions.nativeGoalId||!(await capabilities(turnOptions.signal)).native_goal_autocontinue))
       codexControlUnavailable('native goal execution');
-    if (closed || closing) throw new Error('Codex runtime is closed.');
+    if (closed || closing || transportSettlement) throw new Error('Codex runtime is closed.');
     if (active || configuring || mcpControl.pending) throw new Error('Codex runtime already has an active turn or settings change.');
     turnOptions.signal.throwIfAborted();
     dashboard?.beginTurn(effectiveModel);
@@ -2039,7 +2130,9 @@ async function bootCodexRuntime(
           boundary: options.fork.boundary,
         });
 
-      if (options.swarm?.role === 'worker') assertCodexMultiAgentDisabled(read);
+      if (resolveEffectiveSubagentPolicy(options.subagentPolicy, options.swarm) === 'off') {
+        assertCodexMultiAgentDisabled(read);
+      }
       if(options.nativeControls?.codex_permissions&&(options.resume||options.fork)){
         permissionProbe=true;
         try{permissionBaseline=await readCodexPermissionDefault((method,params)=>rpc(method,params,8000),{cwd:options.cwd,model:options.model,signal:options.signal});}
@@ -2126,8 +2219,15 @@ async function bootCodexRuntime(
         config,
         developerInstructions,
       };
+      // The CLI is the authority on whether a saved thread still exists. Only its exact refusal counts.
+      const missingThread = (error: Error & { rpcCode?: number }): never => {
+        if (options.resume && error.rpcCode === -32600 &&
+            /^Codex rejected request: (?:no rollout found for|thread not found: )/.test(error.message))
+          throw runtimeError('NATIVE_SESSION_NOT_FOUND', 'Codex has no saved thread for this conversation.');
+        throw error;
+      };
       if(options.resume&&!speculative&&(await capabilities(options.signal)).native_goal_metadata){
-        const persisted=await rpc('thread/goal/get',{threadId:options.resume},8000);
+        const persisted=await rpc('thread/goal/get',{threadId:options.resume},8000).catch(missingThread);
         if(persisted.goal?.status==='active'){
           const paused=await rpc('thread/goal/set',{threadId:options.resume,status:'paused',origin:'automatic'},8000);
           if(paused.goal?.threadId!==options.resume||paused.goal?.status!=='paused')throw Error('Codex did not disarm the persisted goal before restoring its thread.');
@@ -2174,7 +2274,7 @@ async function bootCodexRuntime(
       options.startupTiming?.observe(options.resume ? 'thread_resume' : options.fork ? 'thread_fork' : 'thread_start', openingThread);
       const thread = await openingThread.catch((error) => {
         if (options.fork) forkUnavailable();
-        throw error;
+        return missingThread(error);
       });
       if (typeof thread.thread?.id !== 'string' || !thread.thread.id)
         throw new Error('Codex returned no native thread identity.');

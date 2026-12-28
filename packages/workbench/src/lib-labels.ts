@@ -181,7 +181,7 @@ export const attentionReason: Record<string, string> = liveMessages(() => ({
 export const errorHint: Record<string, string> = liveMessages(() => ({
   CONVERSATION_CONTEXT_UNAVAILABLE: t("原会话上下文不可用，请开启新上下文后继续。", "The previous native context is unavailable. Start a new context to continue."),
   CONVERSATION_RESULT_UNKNOWN: t("上一条消息结果尚未确认，请先核对结果或开启新上下文。", "The previous message outcome is unknown. Reconcile it or start a new context."),
-  AGENT_PROFILE_CHANGED: t("本轮未能通过配置兼容检查。可先重试续接，或选择新上下文。", "Configuration compatibility check failed. Retry resuming or start a new context."),
+  AGENT_PROFILE_CHANGED: t("本轮未能通过配置兼容检查。请按上方提示处理后重试，或选择新上下文。", "Configuration compatibility check failed. Follow the message above and retry, or start a new context."),
   VERSION_CONFLICT: t("数据已更新，请重新读取后再操作。", "Data changed. Refresh it before continuing."),
   IDEMPOTENCY_CONFLICT: t("这个编号已绑定不同内容，原记录未被覆盖。", "This ID is associated with different content. The original record was not overwritten."),
   SCOPE_DENIED: t("权限或绑定不匹配，未放宽权限。", "Permission or binding mismatch. Permissions were not expanded."),
@@ -289,8 +289,19 @@ export function localizeBackendErrorMessage(code: string, message: string): stri
   if (/No new commits on this worktree branch yet/i.test(message)) {
     return t("工作树分支还没有新的提交，请先在工作树中提交改动（或使用「带回主目录」直接复制文件）。", message);
   }
-  if (/Primary directory has uncommitted tracked changes/i.test(message)) {
-    return t("主目录存在未提交的已跟踪改动，请先提交或暂存主目录改动后再合并分支。", message);
+  if (/^Not merged\. The primary directory has staged changes/.test(message)) {
+    return t("没有合并：主目录有已暂存的改动，合并可能把它们一起提交或丢掉。请先提交或取消暂存，再重试。", message);
+  }
+  if (/^Not merged\. The primary directory is not on a branch/.test(message)) {
+    return t("没有合并：主目录当前不在任何分支上，合并结果不会进入任何分支。请先切换到一个分支，再重试。", message);
+  }
+  const mergeBlocked = /^Not merged\. The merge would overwrite uncommitted file\(s\) in the primary directory: (.+)\. They were left untouched;/.exec(message);
+  if (mergeBlocked) {
+    return t("没有合并：主目录里这些未提交的文件会被覆盖：{path}。文件没有改动；请先提交、移走或删除它们，再重试。", message, { path: mergeBlocked[1] });
+  }
+  const mergeBehind = /^Not merged\. Worktree branch ".+?" is behind "(.+?)"/.exec(message);
+  if (mergeBehind) {
+    return t("没有合并：「{branch}」已经前进，不能快进。请先把工作树 rebase 到「{branch}」并重新检查，再重试。", message, { branch: mergeBehind[1] });
   }
   const mergeConflict = /^Git (?:squash )?merge conflicted on (.+?)\. Merge was aborted cleanly\.$/i.exec(message);
   if (mergeConflict) {

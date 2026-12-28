@@ -3,6 +3,7 @@ import {
   type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { t } from './lib-i18n.ts';
 import './styles-context-menu.css';
 
 export interface ContextMenuItem {
@@ -41,6 +42,8 @@ export interface ContextMenuProps {
   label: string;
   groups: readonly (readonly ContextMenuItem[])[];
   returnFocus: HTMLElement | null;
+  /** Button that opened this menu via `openFrom`; clicking it again toggles the menu closed. */
+  trigger?: HTMLElement | null;
   onClose: () => void;
   header?: ContextMenuHeader;
   /** A quiet hint under the items, e.g. how to reach the browser's own menu. */
@@ -54,8 +57,61 @@ export function shortcut(keys: string) {
   return isMac ? keys.replace(/Mod\+/g, '⌘').replace(/Shift\+/g, '⇧').replace(/Alt\+/g, '⌥') : keys.replace(/Mod\+/g, 'Ctrl+');
 }
 
+type MenuEvent = ReactMouseEvent<Element> | MouseEvent;
+
+/**
+ * Release builds (native/desktop/protected-bridge.js) take away the browser's menu and its
+ * shortcuts. Menus must not promise either there.
+ */
+export const browserMenuAvailable = () =>
+  !(window as Window & { __crossnodeProtected?: boolean }).__crossnodeProtected;
+
+/** Shift + right-click asks for the browser's menu, on everything. */
+export const wantsNativeMenu = (event: MenuEvent) =>
+  event.shiftKey && (event.button === 2 || event.ctrlKey) && browserMenuAvailable();
+
+/** The hint that goes under a region's menu, where the browser's menu can be reached. */
+export const nativeMenuHint = () =>
+  browserMenuAvailable() ? t('Shift + 右键：浏览器菜单', 'Shift + right-click: browser menu') : undefined;
+
+const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], '
+  + 'input:not([type="button"], [type="submit"], [type="reset"], [type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="image"])';
+
+/** Text fields keep the browser's menu (paste, spelling, undo). */
+export const isEditableTarget = (target: EventTarget | null) => target instanceof Element && !!target.closest(EDITABLE);
+
+/**
+ * Events a menu has taken. `defaultPrevented` cannot say this: the release build's bridge and the
+ * animated avatars prevent the browser's menu without opening one of ours.
+ */
+const claimed = new WeakSet<Event>();
+const nativeEvent = (event: MenuEvent): Event => ('nativeEvent' in event ? event.nativeEvent : event);
+export const isContextMenuClaimed = (event: MenuEvent) => claimed.has(nativeEvent(event));
+
+export interface ClaimOptions {
+  /** This menu is for text fields too (the terminal's input). */
+  editable?: boolean;
+  /** This menu is the selection's own; others give way to selected text under the pointer. */
+  overSelection?: boolean;
+}
+
+const claimable = (event: MenuEvent, { editable, overSelection }: ClaimOptions = {}) =>
+  !isContextMenuClaimed(event) && !wantsNativeMenu(event) && (editable || !isEditableTarget(event.target))
+  && (overSelection || !selectionAt(event.clientX, event.clientY));
+
+/**
+ * Takes a right-click for the caller's menu. False when an inner element already has it, when it
+ * belongs to selected text or a text field, or when the user asked for the browser's menu.
+ */
+export function claimContextMenu(event: MenuEvent, options?: ClaimOptions): boolean {
+  if (!claimable(event, options)) return false;
+  claimed.add(nativeEvent(event));
+  event.preventDefault();
+  return true;
+}
+
 /** Where a context menu opens for a mouse or keyboard (Menu key, Shift+F10) request. */
-export function menuAnchor(event: ReactMouseEvent<HTMLElement> | MouseEvent, fallback?: Element | null) {
+export function menuAnchor(event: MenuEvent, fallback?: Element | null) {
   const keyboard = event.button !== 2 && event.clientX === 0 && event.clientY === 0;
   if (!keyboard) return { x: event.clientX, y: event.clientY };
   const rect = (fallback ?? (event.currentTarget instanceof Element ? event.currentTarget : null))?.getBoundingClientRect();
@@ -85,38 +141,93 @@ export interface ContextMenuSpec {
   footer?: string;
 }
 
+export interface ShowOptions extends ClaimOptions {
+  /** Marked with `data-menu-open` while the menu is open. */
+  highlight?: HTMLElement | null;
+  /** Gets focus back when the menu closes; the element with the handler by default. */
+  origin?: HTMLElement | null;
+  /** Where a menu opened from the keyboard sits; the origin by default. */
+  at?: Element | null;
+}
+
+export interface OpenFromOptions {
+  align?: 'start' | 'end';
+  /** Open above the button (e.g. a docked bottom composer) instead of below it. */
+  above?: boolean;
+}
+
 /**
  * Holds one open menu built at the moment of the right-click. `highlight` marks the element the
  * menu acts on (`data-menu-open`) until the menu closes.
+ *
+ * Regions use `show` for a right-click and `openFrom` for a button that opens the same menu.
  */
 export function useContextMenuState() {
   const [state, setState] = useState<{
     anchor: { x: number; y: number };
     origin: HTMLElement | null;
     spec: ContextMenuSpec;
+    trigger: HTMLElement | null;
   } | null>(null);
   const highlighted = useRef<HTMLElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const unmark = () => {
     highlighted.current?.removeAttribute('data-menu-open');
     highlighted.current = null;
   };
-  useEffect(() => unmark, []);
+  useEffect(() => () => {
+    unmark();
+    triggerRef.current = null;
+  }, []);
   const open = useCallback((anchor: { x: number; y: number }, origin: HTMLElement | null, spec: ContextMenuSpec,
-    highlight?: HTMLElement | null) => {
+    highlight?: HTMLElement | null, trigger: HTMLElement | null = null) => {
     unmark();
     if (highlight) {
       highlight.setAttribute('data-menu-open', '');
       highlighted.current = highlight;
     }
-    setState({ anchor, origin, spec });
+    triggerRef.current = trigger;
+    setState({ anchor, origin, spec, trigger });
   }, []);
   const close = useCallback(() => {
     unmark();
+    triggerRef.current = null;
     setState(null);
   }, []);
+  /** Opens the menu for a right-click; false when the event is not this menu's (see `claimContextMenu`). */
+  const show = useCallback((event: MenuEvent, spec: ContextMenuSpec | null, options: ShowOptions = {}) => {
+    if (!spec?.groups.some(group => group.length > 0) || !claimContextMenu(event, options)) return false;
+    const origin = options.origin ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget
+      : event.target instanceof HTMLElement ? event.target : null);
+    triggerRef.current = null;
+    open(menuAnchor(event, options.at ?? origin), origin, spec, options.highlight, null);
+    return true;
+  }, [open]);
+  /** Opens (or toggles closed) the menu anchored to a button. */
+  const openFrom = useCallback((
+    button: HTMLElement,
+    spec: ContextMenuSpec,
+    alignOrOptions: 'start' | 'end' | OpenFromOptions = 'start',
+  ) => {
+    if (triggerRef.current === button) {
+      close();
+      if (button.isConnected) button.focus({ preventScroll: true });
+      return;
+    }
+    const align = typeof alignOrOptions === 'string' ? alignOrOptions : (alignOrOptions.align ?? 'start');
+    const above = typeof alignOrOptions === 'object' && !!alignOrOptions.above;
+    const rect = button.getBoundingClientRect();
+    open(
+      { x: align === 'end' ? rect.right : rect.left, y: above ? rect.top - 4 : rect.bottom + 4 },
+      button,
+      spec,
+      null,
+      button,
+    );
+  }, [close, open]);
   const element = state ? <ContextMenu anchor={state.anchor} label={state.spec.label} groups={state.spec.groups}
-    header={state.spec.header} footer={state.spec.footer} returnFocus={state.origin} onClose={close} /> : null;
-  return { open, close, element, isOpen: !!state };
+    header={state.spec.header} footer={state.spec.footer} returnFocus={state.origin} trigger={state.trigger} onClose={close} /> : null;
+  return { open, show, openFrom, close, element, isOpen: !!state };
 }
 
 interface MenuPosition {
@@ -274,13 +385,13 @@ function moveFocus(panel: HTMLElement | null, key: string) {
 }
 
 /** A context menu lives above scrolling/clipped lists; it does not select its source row. */
-export function ContextMenu({ anchor, label, groups, returnFocus, onClose, header, footer }: ContextMenuProps) {
+export function ContextMenu({ anchor, label, groups, returnFocus, trigger, onClose, header, footer }: ContextMenuProps) {
   const layer = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const sub = useRef<HTMLDivElement>(null);
   const closed = useRef(false);
-  const callbacks = useRef({ onClose, returnFocus });
-  callbacks.current = { onClose, returnFocus };
+  const callbacks = useRef({ onClose, returnFocus, trigger });
+  callbacks.current = { onClose, returnFocus, trigger };
   const [submenu, setSubmenu] = useState<{ item: ContextMenuItem; rect: DOMRect; parent: HTMLButtonElement; focus: boolean } | null>(null);
   // A pending hover action: open a row's submenu, or close the open one.
   const timer = useRef<{ id: number; open: string | null } | null>(null);
@@ -318,7 +429,19 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
 
   useEffect(() => {
     const inside = (target: EventTarget | null) => target instanceof Node && !!layer.current?.contains(target);
-    const outside = (event: PointerEvent | FocusEvent) => {
+    const onTrigger = (target: EventTarget | null) => {
+      const button = callbacks.current.trigger;
+      return !!button && target instanceof Node && button.contains(target);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (inside(event.target)) return;
+      if (event.button === 0 && onTrigger(event.target)) return;
+      dismiss(false);
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.button === 0 && onTrigger(event.target)) event.preventDefault();
+    };
+    const onFocusIn = (event: FocusEvent) => {
       if (!inside(event.target)) dismiss(false);
     };
     // Only a scroll that moves the source closes the menu. A streaming transcript that keeps
@@ -331,8 +454,9 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
       dismiss(false);
     };
     const hide = () => dismiss(false);
-    document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('focusin', outside, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('mousedown', onMouseDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('scroll', scroll, true);
     window.addEventListener('resize', hide);
     window.addEventListener('blur', hide);
@@ -340,8 +464,9 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
     viewport?.addEventListener('resize', hide);
     viewport?.addEventListener('scroll', hide);
     return () => {
-      document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('focusin', outside, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('mousedown', onMouseDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('scroll', scroll, true);
       window.removeEventListener('resize', hide);
       window.removeEventListener('blur', hide);
@@ -428,7 +553,7 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
 
   return createPortal(
     <div ref={layer} className="context-menu-layer" onClick={event => event.stopPropagation()}
-      onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
+      onContextMenu={event => { claimed.add(event.nativeEvent); event.preventDefault(); event.stopPropagation(); }}>
       <MenuPanel panelRef={root} placement={{ kind: 'point', x: anchor.x, y: anchor.y }} label={label}
         groups={groups} header={header} footer={footer} openSubId={submenu?.item.id ?? null}
         onKeyDown={keys('root')} onActivate={activate} onHover={hover(false)} />
@@ -436,6 +561,8 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
         placement={{ kind: 'side', rect: submenu.rect }} label={submenu.item.label}
         groups={[submenu.item.submenu]} openSubId={null} onKeyDown={keys('sub')} onActivate={activate}
         onHover={hover(true)} onPointerEnter={clearTimer} /> : null}
-    </div>, document.body,
+    </div>,
+    // A modal dialog makes everything outside it inert, so its menus live inside it.
+    returnFocus?.closest('dialog[open]') ?? document.body,
   );
 }

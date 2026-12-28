@@ -29,6 +29,7 @@ const glyphs = {
       <rect x="12.9" y="7.5" width="2.6" height="8.75" rx="0.9" />
     </>
   ),
+  gauge: <path d="M4.6 15.25a7 7 0 1 1 10.8 0M10 11.25l2.9-3.4" />,
   rewind: (
     <path d="M3.5 10.25a6.5 6.5 0 1 0 1.9-4.6L3.5 7.5M3.5 4v3.5H7" />
   ),
@@ -334,9 +335,13 @@ const glyphs = {
       <path d="M7.25 7.25h5.5M7.25 10h3.5" />
     </>
   ),
+  plugin: (
+    <path d="M8 5.25a2 2 0 1 1 4 0h2.75A1.25 1.25 0 0 1 16 6.5v2.75a2 2 0 1 0 0 4V16a1.25 1.25 0 0 1-1.25 1.25H12a2 2 0 1 0-4 0H5.25A1.25 1.25 0 0 1 4 16V6.5a1.25 1.25 0 0 1 1.25-1.25H8Z" />
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof glyphs;
+export const isIconName = (name: string): name is IconName => Object.hasOwn(glyphs, name);
 
 export function Icon({
   name,

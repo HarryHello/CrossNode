@@ -7,7 +7,10 @@ export type TaskBrowserTool =
   | 'files'
   | 'changes'
   | 'side_questions'
-  | 'swarm';
+  | 'swarm'
+  | 'subagents'
+  /** A plugin's panel. Never restored from the saved preference: the plugin may be gone. */
+  | `plugin:${string}`;
 
 export interface TaskBrowserPreference {
   open: boolean;
@@ -62,6 +65,7 @@ const VALID_TOOLS: ReadonlySet<string> = new Set<TaskBrowserTool>([
   'changes',
   'side_questions',
   'swarm',
+  'subagents',
 ]);
 
 const ACTIVE_SWARM_STATUSES: ReadonlySet<string> = new Set(['active', 'needs_attention']);
@@ -107,6 +111,45 @@ export function parseTaskBrowserPreference(raw: string | null | undefined): Task
   }
 }
 
+function savedPluginTool(raw: string | null | undefined): TaskBrowserTool | null {
+  try {
+    const tool: unknown = JSON.parse(raw ?? '{}')?.tool;
+    return typeof tool === 'string' && tool.startsWith('plugin:') ? (tool as TaskBrowserTool) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Plugin panels count here, unlike in the initial restore: some window is showing one now. */
+const savedTool = (raw: string | null | undefined): TaskBrowserTool =>
+  savedPluginTool(raw) ?? parseTaskBrowserPreference(raw).tool;
+
+/**
+ * The tool another window of the same conversation just picked, or `null` to keep this window on its
+ * own. Width and other settings are saved in the same entry: with `before`, what it held until now,
+ * a change to those moves no window.
+ */
+export function followedTaskBrowserTool(
+  raw: string | null | undefined, viewer: boolean, before?: string | null,
+): TaskBrowserTool | null {
+  const tool = savedTool(raw);
+  if (before !== undefined && savedTool(before) === tool) return null;
+  return viewer && (tool === 'swarm' || tool === 'subagents' || tool.startsWith('plugin:')) ? null : tool;
+}
+
+/**
+ * The tool a window writes back with its other settings. Other windows follow what is saved, so only
+ * a pick belongs there. A window that shows nothing and never picked holds a mere fallback, and an
+ * Overview that opened by itself (`auto`) is for its own window: both leave the saved tool alone.
+ */
+export function taskBrowserToolToSave(
+  raw: string | null | undefined,
+  tool: TaskBrowserTool,
+  own: { changed: boolean; showing: boolean; auto: boolean },
+): TaskBrowserTool {
+  return own.auto || !(own.changed || own.showing) ? savedTool(raw) : tool;
+}
+
 export function isActiveSwarmStatus(status: string | null | undefined): boolean {
   return typeof status === 'string' && ACTIVE_SWARM_STATUSES.has(status);
 }
@@ -114,7 +157,7 @@ export function isActiveSwarmStatus(status: string | null | undefined): boolean 
 /**
  * Compute initial dock open/tool state on mount.
  * - `initiallyOpen` always opens the Browser tab.
- * - Detached `viewer` always opens, mapping host-bound tabs (`overview`, `side_questions`, `swarm`) to `browser`.
+ * - Detached `viewer` always opens, mapping host-bound tabs (`overview`, `side_questions`, `swarm`, `subagents`) to `browser`.
  * - For normal conversations, an open Swarm or Browser panel restores immediately with zero flicker
  *   when switching back to that conversation; other saved tools (`terminal`, etc.) still do not
  *   auto-open solely from an old preference.
@@ -129,6 +172,7 @@ export function resolveInitialTaskBrowserState(options: InitialTaskBrowserOption
       saved.tool === 'overview' ||
       saved.tool === 'side_questions' ||
       saved.tool === 'swarm' ||
+      saved.tool === 'subagents' ||
       (saved.tool === 'changes' && !hasChangesScope)
     ) {
       return { open: true, tool: 'browser' };
@@ -141,6 +185,7 @@ export function resolveInitialTaskBrowserState(options: InitialTaskBrowserOption
   const fallbackTool: TaskBrowserTool =
     saved.tool === 'overview' ||
     saved.tool === 'side_questions' ||
+    saved.tool === 'subagents' ||
     (saved.tool === 'changes' && !hasChangesScope)
       ? 'browser'
       : saved.tool;

@@ -1,6 +1,6 @@
 import { t as tr, useLocale, getLocale } from './lib-i18n.ts';
 import { useEffect, useState } from 'react';
-import { ID_PATTERN, mutate, newId, read, toApiError, type Data } from './lib-api.ts';
+import { ID_PATTERN, mutate, newId, read, type Data } from './lib-api.ts';
 import { useLocal, useResource } from './lib-hooks.ts';
 import { useOnChange, useVisiblePoll } from './lib-hooks2.ts';
 import { ago, bytes, clock, pretty, shortHash } from './lib-format.ts';
@@ -14,6 +14,7 @@ import { useApp } from './view-shell.tsx';
 import { BROWSER_STATUS, BrowserHistory } from './view-lab-browsers.tsx';
 import { Select } from './ui-select.tsx';
 import { WorktreeDialog } from './sessions/WorktreeDialog.tsx';
+import { deleteWorktree } from './sessions/worktree-delete.ts';
 
 type LabTab = 'services' | 'browsers' | 'workspaces' | 'artifacts';
 
@@ -649,46 +650,30 @@ function Workspaces({ project }: { project: Project }) {
   const [managingId, setManagingId] = useState<string | null>(null);
   const removeAction = useAction();
   const managingWorkspace = managingId ? (list.data?.find((w) => w.id === managingId) ?? null) : null;
-  const removeWorktree = async (w: Data<'workspaces.list'>[number], force = false) => {
+  const removeWorktree = async (w: Data<'workspaces.list'>[number]) => {
     const label = w.branch_ref?.replace(/^refs\/heads\//, '') || w.id;
     const isManagedBranch = !!w.branch_ref?.startsWith('refs/heads/crossnode/');
     if (
-      !force &&
       !confirm(
         isManagedBranch
-          ? tr(`删除工作树「${label}」及其托管分支？`, `Remove worktree "${label}" and its managed branch?`)
+          ? tr(
+              `删除工作树「${label}」及其托管分支？分支上还有未合入的提交时，会保留分支。`,
+              `Remove worktree "${label}" and its managed branch? A branch with unmerged commits is kept.`,
+            )
           : tr(`删除工作树「${label}」？`, `Remove worktree "${label}"?`),
       )
     ) {
       return;
     }
-    try {
-      const done = await removeAction.run(
-        'remove:' + w.id,
-        () =>
-          mutate(
-            'workspaces.remove',
-            { project_id: project.id, workspace_id: w.id, force, delete_branch: isManagedBranch },
-            tr('删除工作区 ', 'Remove workspace ') + w.id,
-            { project_id: project.id },
-          ),
-        tr('工作区已删除', 'Workspace removed'),
-      );
-      if (done) list.reload();
-    } catch (error) {
-      const apiErr = toApiError(error);
-      if (!force && apiErr.code === 'VERSION_CONFLICT' && /uncommitted changes/i.test(apiErr.message)) {
-        if (
-          confirm(
-            tr(
-              '该工作树仍有未提交改动，确认强制删除并丢弃未提交内容吗？',
-              'This worktree has uncommitted changes. Force remove and discard them?',
-            ),
-          )
-        ) {
-          void removeWorktree(w, true);
-        }
-      }
+    const done = await removeAction.run('remove:' + w.id, () =>
+      deleteWorktree(
+        { project_id: project.id, workspace_id: w.id, delete_branch: isManagedBranch },
+        tr('删除工作区 ', 'Remove workspace ') + w.id,
+      ),
+    );
+    if (done) {
+      toast(tr('工作区已删除', 'Workspace removed'), 'ok');
+      list.reload();
     }
   };
   return (
@@ -721,14 +706,20 @@ function Workspaces({ project }: { project: Project }) {
                   variant="danger"
                   busy={removeAction.busy === 'remove:' + w.id}
                   disabled={!!removeAction.busy}
-                  onClick={() => void removeWorktree(w, false)}
+                  onClick={() => void removeWorktree(w)}
                 >
                   {tr("删除", "Remove")}
                 </Button>
               </span>
               <span className="sub">
                 <span className="mono">{w.code_root || w.root}</span>{tr(" · 基于 ", " · Based on ")}<span className="mono">{w.base_commit.slice(0, 10)}</span> · {ago(w.created_at)}
+                {w.bootstrap_status === 'running' ? tr(' · 正在运行准备命令', ' · Running the setup command') : null}
               </span>
+              {w.bootstrap_error ? (
+                <span className="sub mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: 'var(--saffron-ink)' }}>
+                  {w.bootstrap_error}
+                </span>
+              ) : null}
             </div>
           ))}
         </div>
@@ -770,6 +761,7 @@ function WorktreePolicySettings({ project }: { project: Project }) {
   const save = (patch: {
     primary_write_policy?: 'parallel' | 'exclusive';
     default_work_location?: 'primary' | 'new_worktree';
+    bootstrap_command?: string | null;
   }) =>
     void action
       .run(
@@ -783,7 +775,7 @@ function WorktreePolicySettings({ project }: { project: Project }) {
       .then(() => policy.reload());
   if (!policy.data) return <ErrorNote error={policy.error} onRetry={policy.reload} />;
   return (
-    <div className="panel stack">
+    <div className="panel pad stack">
       <ErrorNote error={action.error} />
       <div className="form-grid">
         <Field
@@ -819,6 +811,30 @@ function WorktreePolicySettings({ project }: { project: Project }) {
           </Select>
         </Field>
       </div>
+      <Field
+        label={tr('新工作树的准备命令', 'Setup command for new worktrees')}
+        hint={tr(
+          '工作树里没有 node_modules 等被 Git 忽略的文件。填写后，每个新工作树建好会先用系统默认 shell 运行一次，成员或新会话等它结束再开始；失败不影响使用，原因会显示在下方列表并告诉成员。留空则不运行。',
+          'A worktree has no Git-ignored files such as node_modules. This command runs once in every new worktree with the default system shell, and the worker or conversation starts after it ends. If it fails, the worktree stays usable, and the reason is shown in the list below and given to the worker. Leave empty to run nothing.',
+        )}
+      >
+        <input
+          key={policy.data.bootstrap_command ?? ''}
+          className="input mono"
+          defaultValue={policy.data.bootstrap_command ?? ''}
+          placeholder="npm ci"
+          maxLength={4000}
+          spellCheck={false}
+          disabled={!!action.busy}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+          }}
+          onBlur={(e) => {
+            const command = e.target.value.trim() || null;
+            if (command !== (policy.data?.bootstrap_command ?? null)) save({ bootstrap_command: command });
+          }}
+        />
+      </Field>
     </div>
   );
 }

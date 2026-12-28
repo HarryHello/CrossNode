@@ -57,18 +57,28 @@ import {
   useEventCallback,
   useStore,
 } from './lib-store.ts';
-import type { PresenceState } from './lib-types.ts';
+import type { PresenceState, Profile } from './lib-types.ts';
 import { Avatar } from './ui-avatar.tsx';
+import { useContextMenuState } from './ui-context-menu.tsx';
 import { Icon } from './ui-icons.tsx';
 import { Button, Dialog, ErrorNote, Field, Loading, useAction } from './ui-kit.tsx';
+import { lazyView } from './ui-lazy-view.tsx';
 import { Markdown } from './ui-markdown.tsx';
+import { menuIcon } from './ui-menu-items.tsx';
 import { effortName, useModelCatalog } from './ui-model-options.tsx';
 import { Select } from './ui-select.tsx';
 import { SwarmMemberTelemetryPopover } from './ui-swarm-member-telemetry.tsx';
 import { SwarmMemberChatDrawer } from './ui-swarm-member-chat.tsx';
+import { RosterSubagentBadge, SpotlightSubagents, useSwarmSubagents, type SwarmSubagents } from './ui-swarm-subagents.tsx';
 import { modelIdentifier } from '../../contracts/src/model-identifier-pattern.ts';
+import { classifySwarmWorkerFailure, type SwarmWorkerFailureKind } from '../../swarm/src/member-error.ts';
 import type { CatalogModel } from '../../agent-host/src/model-catalog.ts';
 import './styles-swarm.css';
+
+const ConfigProfileEditor = lazyView(
+  async () => ({ default: (await import('./form-profile.tsx')).ProfileEditor }),
+  { compact: true },
+);
 
 export interface SwarmHostConfig {
   projectId: string;
@@ -153,13 +163,74 @@ function formatFullTime(iso: string): string {
   }
 }
 
+function memberErrorCode(member: SwarmMember): string | null {
+  const code = member.last_error?.code;
+  return typeof code === 'string' && code.trim() ? code.trim() : null;
+}
+
 function memberErrorText(member: SwarmMember): string | null {
   const err = member.last_error;
   if (!err || typeof err !== 'object') return null;
-  const code = typeof err.code === 'string' && err.code.trim() ? err.code.trim() : null;
+  const code = memberErrorCode(member);
   const message = typeof err.message === 'string' && err.message.trim() ? err.message.trim() : null;
   if (message && code) return `${message} (${code})`;
   return message ?? code;
+}
+
+function memberFailureKind(member: SwarmMember): SwarmWorkerFailureKind | null {
+  return member.member_state === 'failed' ? classifySwarmWorkerFailure(memberErrorCode(member)) : null;
+}
+
+/** What has to be fixed before a retry can succeed. Retry itself stays available. */
+function memberFailureHint(member: SwarmMember): string | null {
+  switch (memberFailureKind(member)) {
+    case 'authentication':
+      return tr(
+        '使用这个 Agent 的成员都会这样失败。修复它的登录或凭据后，再点「重试」。',
+        'Every member on this Agent fails the same way. Fix its sign-in or credentials, then choose Retry.',
+      );
+    case 'configuration':
+      return tr(
+        '这个 Agent 的本机配置有变化，需要你核对并重新加载。保存后会自动重试受影响的成员。',
+        'The native configuration of this Agent changed and needs your review. Affected members are retried after you reload and save it.',
+      );
+    default:
+      return null;
+  }
+}
+
+/** Reload an Agent's changed native configuration from a failed member, then retry the members it stopped. */
+function useMemberConfigReload(members: readonly SwarmMember[], retry: (memberName: string) => Promise<void>) {
+  const profiles = useAgentProfiles(false);
+  const [editing, setEditing] = useState<Profile | null>(null);
+  const button = (member: SwarmMember, disabled: boolean) => {
+    const profile = memberFailureKind(member) === 'configuration'
+      ? profiles.data?.find((p) => p.id === member.agent_profile_id)
+      : undefined;
+    return profile ? (
+      <Button small icon="refresh" disabled={disabled} onClick={() => setEditing(profile)}>
+        {tr('重新加载配置', 'Reload configuration')}
+      </Button>
+    ) : null;
+  };
+  const retryAffected = async (profileId: string) => {
+    for (const member of members) {
+      if (member.agent_profile_id === profileId && memberFailureKind(member) === 'configuration') await retry(member.name);
+    }
+  };
+  const editor = editing ? (
+    <ConfigProfileEditor
+      profile={editing}
+      knownProfiles={profiles.data ?? []}
+      onClose={() => setEditing(null)}
+      onDone={() => {
+        setEditing(null);
+        profiles.reload();
+        void retryAffected(editing.id);
+      }}
+    />
+  ) : null;
+  return { button, editor };
 }
 
 function memberRoleLabel(member: SwarmMember): string {
@@ -403,7 +474,7 @@ function StateLine({ member, calmStandby = false }: { member: SwarmMember; calmS
   );
 }
 
-export function SwarmPane({ host }: { host: SwarmHostConfig }) {
+export function SwarmPane({ host, active = true }: { host: SwarmHostConfig; active?: boolean }) {
   useLocale();
   const snapshot = useSwarmSnapshot(host.projectId, host.swarmId);
   const [tab, setTab] = useState<Tab>('overview');
@@ -412,6 +483,10 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [switchingMemberName, setSwitchingMemberName] = useState<string | null>(null);
   const [chatMemberName, setChatMemberName] = useState<string | null>(null);
+  const [chatSubagentId, setChatSubagentId] = useState<string | null>(null);
+  // Counts requests, so asking again returns to the running ones after another filter was picked.
+  const [chatShowRunning, setChatShowRunning] = useState(0);
+  const subagents = useSwarmSubagents(host.projectId, host.swarmId);
   const [telemetryTarget, setTelemetryTarget] = useState<{ memberName: string; anchorEl: HTMLElement } | null>(null);
   const pendingHistoryJump = useStore(historyJumpStore);
   const pendingDockOpen = useStore(dockToolOpenStore);
@@ -421,8 +496,10 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
     [data],
   );
 
-  const openMemberChat = useEventCallback((memberName: string) => {
+  const openMemberChat = useEventCallback((memberName: string, subagentId: string | null = null, showRunning = false) => {
     setTelemetryTarget(null);
+    setChatSubagentId(subagentId);
+    setChatShowRunning(previous => showRunning ? previous + 1 : 0);
     setChatMemberName(memberName);
   });
 
@@ -432,8 +509,14 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
   }, [host.swarmId]);
 
   useEffect(() => {
+    if (!active) setTelemetryTarget(null);
+  }, [active]);
+
+  useEffect(() => {
     if (!data || !pendingHistoryJump) return;
     if (pendingHistoryJump.swarmId !== data.swarm.id || pendingHistoryJump.boardSeq == null) return;
+    setChatMemberName(null);
+    setTelemetryTarget(null);
     setBoardMemberFilter(null);
     setTab('board');
   }, [data, pendingHistoryJump]);
@@ -447,7 +530,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
     ) {
       return;
     }
-    openMemberChat(pendingDockOpen.memberName);
+    openMemberChat(pendingDockOpen.memberName, pendingDockOpen.subagentId ?? null, pendingDockOpen.runningSubagents ?? false);
     consumeDockToolOpen(pendingDockOpen.nonce);
   }, [pendingDockOpen, host.swarmId, openMemberChat]);
 
@@ -596,7 +679,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
       </header>
       <nav className="swarm-tabs" role="tablist" aria-label={tr('协作编队', 'Swarm')}>
         {(['overview', 'board', 'members', 'graph'] as Tab[]).map((name) => (
-          <button key={name} type="button" role="tab" aria-selected={tab === name} onClick={() => setTab(name)}>
+          <button key={name} type="button" role="tab" aria-selected={tab === name} onClick={() => { setTelemetryTarget(null); setTab(name); }}>
             {name === 'overview' ? tr('概览', 'Overview') : name === 'board' ? tr('看板', 'Board') : name === 'members' ? tr('成员', 'Members') : tr('协作图', 'Graph')}
             {name === 'board' && visibleBoardCount > 0 ? <small>{visibleBoardCount}</small> : null}
             {name === 'members' ? <small>{memberTiers.current.length}</small> : null}
@@ -615,6 +698,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
             onChanged={snapshot.reload}
             onOpenBoard={openBoard}
             onOpenChat={openMemberChat}
+            subagents={subagents}
             onOpenTelemetry={openMemberTelemetry}
             onSwitchModel={(member) => setSwitchingMemberName(member.name)}
           />
@@ -649,7 +733,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
         const switchingMember = data.members.find((m) => m.name === switchingMemberName) ?? null;
         return switchingMember ? (
           <SwitchMemberModelDialog
-            key={switchingMember.name}
+            key={`switch-model:${switchingMember.name}`}
             member={switchingMember}
             swarmId={data.swarm.id}
             scope={scope}
@@ -661,16 +745,22 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
           />
         ) : null;
       })() : null}
+      {/* Namespace sibling overlay keys so opening telemetry/dialog for the same member never collides with the chat drawer. */}
       {chatMemberName ? (() => {
         const chatMember = data.members.find((m) => m.name === chatMemberName) ?? null;
         return chatMember ? (
           <SwarmMemberChatDrawer
-            key={chatMember.name}
+            key={`chat:${chatMember.name}`}
+            active={active}
             projectId={host.projectId}
             conversationId={host.conversationId}
             swarm={data}
             member={chatMember}
-            onClose={() => setChatMemberName(null)}
+            subagents={subagents}
+            subagentId={chatSubagentId}
+            showRunningSubagents={chatShowRunning}
+            onOpenSubagent={setChatSubagentId}
+            onClose={() => { setTelemetryTarget(null); setChatMemberName(null); }}
             onChanged={snapshot.reload}
             onOpenTelemetry={(anchorEl) => openMemberTelemetry(chatMember.name, anchorEl)}
             onFilterBoard={(memberName) => openBoard(memberName)}
@@ -681,7 +771,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
         const telemetryMember = data.members.find((m) => m.name === telemetryTarget.memberName) ?? null;
         return telemetryMember ? (
           <SwarmMemberTelemetryPopover
-            key={telemetryMember.name}
+            key={`telemetry:${telemetryMember.name}`}
             projectId={host.projectId}
             conversationId={host.conversationId}
             swarmId={data.swarm.id}
@@ -759,6 +849,37 @@ function GoalCard({ title, goal }: { title: string; goal: string }) {
   );
 }
 
+/**
+ * The one menu of a Swarm member, for a right-click anywhere on its card or tile (portrait
+ * included). It acts on that member without selecting it: the spotlight and board stay as they are.
+ */
+function useMemberMenu({ canSwitchModel, busy = false, onOpenChat, onOpenTelemetry, onSwitchModel, onOpenBoard }: {
+  canSwitchModel: boolean;
+  busy?: boolean;
+  onOpenChat: (memberName: string) => void;
+  onOpenTelemetry: (memberName: string, anchorEl: HTMLElement) => void;
+  onSwitchModel: (member: SwarmMember) => void;
+  onOpenBoard: (memberName: string) => void;
+}) {
+  const menu = useContextMenuState();
+  const open = (event: MouseEvent<HTMLElement>, member: SwarmMember, retired = false) => {
+    const card = event.currentTarget;
+    // The status popover points at the portrait; a roster tile is its own anchor.
+    const anchor = card.querySelector<HTMLElement>('.swarm-figure') ?? card;
+    menu.show(event, {
+      label: tr('成员', 'Member'),
+      header: { title: tr('成员', 'Member'), meta: memberRoleLabel(member), preview: '@' + member.name },
+      groups: [[
+        { id: 'chat', label: tr('对话', 'Chat'), icon: menuIcon('sideQuestion'), onSelect: () => onOpenChat(member.name) },
+        ...(retired ? [] : [{ id: 'status', label: tr('状态', 'Status'), icon: menuIcon('usage'), onSelect: () => onOpenTelemetry(member.name, anchor) }]),
+        ...(canSwitchModel && !retired ? [{ id: 'model', label: tr('切换模型', 'Switch model'), icon: menuIcon('manage'), disabled: busy, onSelect: () => onSwitchModel(member) }] : []),
+        { id: 'messages', label: tr('查看消息', 'View messages'), icon: menuIcon('records'), onSelect: () => onOpenBoard(member.name) },
+      ]],
+    }, { highlight: card });
+  };
+  return { open, element: menu.element };
+}
+
 function OverviewTab({
   data,
   wsSummary,
@@ -768,6 +889,7 @@ function OverviewTab({
   onChanged,
   onOpenBoard,
   onOpenChat,
+  subagents,
   onOpenTelemetry,
   onSwitchModel,
 }: {
@@ -778,7 +900,8 @@ function OverviewTab({
   host: SwarmHostConfig;
   onChanged: () => void;
   onOpenBoard: (memberName?: string | null) => void;
-  onOpenChat: (memberName: string) => void;
+  onOpenChat: (memberName: string, subagentId?: string | null, showRunning?: boolean) => void;
+  subagents: SwarmSubagents;
   onOpenTelemetry: (memberName: string, anchorEl: HTMLElement) => void;
   onSwitchModel: (member: SwarmMember) => void;
 }) {
@@ -788,6 +911,7 @@ function OverviewTab({
   const [workstreamsOpenOverride, setWorkstreamsOpenOverride] = useState<boolean | null>(null);
   const [selectedMemberName, setSelectedMemberName] = useState<string | null>(null);
   const [standbyOpen, setStandbyOpen] = useState(false);
+  const memberMenu = useMemberMenu({ canSwitchModel: isSwarmOpen(swarm), onOpenChat, onOpenTelemetry, onSwitchModel, onOpenBoard });
 
   useEffect(() => {
     setStandbyOpen(false);
@@ -799,6 +923,8 @@ function OverviewTab({
     await action.run(key, work, done);
     onChanged();
   };
+
+  const configReload = useMemberConfigReload(data.members, (name) => retryMemberAction(action, swarm.id, name, scope, onChanged));
 
   const currentTeam = tiers.current;
   const standbyTeam = tiers.standby;
@@ -912,6 +1038,8 @@ function OverviewTab({
 
   return (
     <div className="swarm-overview">
+      {memberMenu.element}
+      {configReload.editor}
       <ErrorNote error={action.error} onRetry={onChanged} />
 
       {/* 1. Needs you — only rendered when owner action is required */}
@@ -929,14 +1057,17 @@ function OverviewTab({
           ) : null}
           {failed.map((member) => {
             const errText = memberErrorText(member);
+            const hint = isSwarmOpen(swarm) ? memberFailureHint(member) : null;
             return (
               <div key={member.name} className="swarm-card" data-tone="bad">
                 <div>
                   <b>@{member.name} {tr('执行失败', 'failed')}</b>
                   <p>{errText ?? tr('本轮运行异常中止，请查看成员详情或重试。', 'This turn ended with an error. Inspect details or retry.')}</p>
+                  {hint ? <p>{hint}</p> : null}
                 </div>
                 {isSwarmOpen(swarm) ? (
                   <div className="swarm-card-actions">
+                    {configReload.button(member, !!action.busy)}
                     <Button small busy={action.busy === 'retry:' + member.name} disabled={!!action.busy}
                       onClick={() => void retryMemberAction(action, swarm.id, member.name, scope, onChanged)}>
                       {tr('重试', 'Retry')}
@@ -972,7 +1103,9 @@ function OverviewTab({
             <div key={landing.id} className="swarm-card" data-tone="attention">
               <div>
                 <b>{tr('落地等你确认', 'Landing awaits you')}</b>
-                <p>{landing.member_names.map((n) => '@' + n).join(' ')} · {tr('主工作区在验证后有变化，确认后写入。', 'The primary checkout changed after verification; confirm to apply.')}</p>
+                <p>{landing.member_names.map((n) => '@' + n).join(' ')} · {tr('主工作区里这些文件有还没合并的新改动，暂未写入，以免盖掉它们。', 'These files have newer changes in the primary workspace, so nothing was written over them.')}</p>
+                <p className="swarm-mono">{(landing.conflict_files ?? []).join('、') || '—'}</p>
+                <p>{tr('要保留新改动：点「放弃」，提交它们，再让主控重新合入；成员的改动仍在各自的工作树里。如果已经撤销新改动，点「确认落地」。', 'To keep the newer changes: choose Abort, commit them, then ask the coordinator to land again; member changes stay in their worktrees. If you have reverted the newer changes, choose Land.')}</p>
               </div>
               <div className="swarm-card-actions">
                 <Button small variant="primary" busy={action.busy === 'land:' + landing.id} disabled={!!action.busy}
@@ -1127,13 +1260,7 @@ function OverviewTab({
             return (
             <div
               className="swarm-spotlight"
-              onContextMenu={(e) => {
-                // Right-clicking the portrait opens this member's status popover.
-                const figure = (e.target as Element).closest('.swarm-figure');
-                if (!(figure instanceof HTMLElement)) return;
-                e.preventDefault();
-                onOpenTelemetry(focusedMember.name, figure);
-              }}
+              onContextMenu={(e) => memberMenu.open(e, focusedMember)}
             >
               <div className="swarm-spotlight-top">
                 <MemberFigure member={focusedMember} swarmStatus={swarm.status} size={74} calmStandby={focusedCalmStandby} />
@@ -1160,6 +1287,12 @@ function OverviewTab({
                   <StateLine member={focusedMember} calmStandby={focusedCalmStandby} />
                 </div>
               </div>
+              <SpotlightSubagents
+                key={focusedMember.name}
+                subagents={subagents}
+                memberName={focusedMember.name}
+                onOpen={(id) => onOpenChat(focusedMember.name, id, id === null)}
+              />
               {focusedError ? <p className="swarm-member-error">{focusedError}</p> : null}
               {focusedSummary?.active_workstream_title && !echoesGoal(focusedSummary.active_workstream_title) ? (
                 <div className="swarm-spotlight-task">{focusedSummary.active_workstream_title}</div>
@@ -1220,13 +1353,7 @@ function OverviewTab({
                   aria-pressed={selected}
                   title={memberErrorText(member) ?? data.member_summaries[member.name]?.brief_excerpt ?? `@${member.name}`}
                   onClick={() => setSelectedMemberName(member.name)}
-                  onContextMenu={(e) => {
-                    // Right-click (or the context-menu key) opens the member's status popover
-                    // instead of the browser's native <video> menu on the animated avatar.
-                    // It only peeks: the focused member, spotlight and board stay as they are.
-                    e.preventDefault();
-                    onOpenTelemetry(member.name, e.currentTarget);
-                  }}
+                  onContextMenu={(e) => memberMenu.open(e, member)}
                 >
                   <span className="swarm-roster-avatar">
                     <Avatar
@@ -1241,6 +1368,7 @@ function OverviewTab({
                       waitingForUser={member.member_state === 'waiting_for_user' && !calmStandby}
                     />
                     <i className="swarm-roster-dot" data-tone={tone} aria-hidden="true" />
+                    <RosterSubagentBadge subagents={subagents} memberName={member.name} />
                   </span>
                   <span className="swarm-roster-name">@{member.name}</span>
                 </button>
@@ -1923,7 +2051,9 @@ function MembersTab({
   }, [data.swarm.id]);
 
   const open = isSwarmOpen(data.swarm);
+  const memberMenu = useMemberMenu({ canSwitchModel: open, busy: !!action.busy, onOpenChat, onOpenTelemetry, onSwitchModel, onOpenBoard });
   const scope = { project_id: host.projectId };
+  const configReload = useMemberConfigReload(data.members, (name) => retryMemberAction(action, data.swarm.id, name, scope, onChanged));
   const currentMembers = [...tiers.current].sort((a, b) => a.depth - b.depth);
   const standbyMembers = [...tiers.standby].sort((a, b) => a.depth - b.depth);
   const retiredMembers = [...tiers.retired].sort((a, b) => a.depth - b.depth);
@@ -1937,16 +2067,12 @@ function MembersTab({
     const calmStandby = isCoordinatorCalmStandby(member, data);
     const modelEffort = formatMemberModelEffort(member.model, member.reasoning_effort);
     const pendingLabel = formatPendingSwitchLabel(member.pending_model_switch, member.model);
+    const failureHint = open ? memberFailureHint(member) : null;
     return (
       <div
         key={member.name}
         className="swarm-member"
-        onContextMenu={(e) => {
-          const figure = (e.target as Element).closest('.swarm-figure');
-          if (!(figure instanceof HTMLElement)) return;
-          e.preventDefault();
-          onOpenTelemetry(member.name, figure);
-        }}
+        onContextMenu={(e) => memberMenu.open(e, member)}
       >
         <MemberFigure member={member} swarmStatus={data.swarm.status} size={74} calmStandby={calmStandby} />
         <div className="swarm-member-copy">
@@ -1970,6 +2096,7 @@ function MembersTab({
           {(member.member_state === 'failed' || member.member_state === 'unknown') && memberErrorText(member) ? (
             <span className="swarm-member-error">{memberErrorText(member)}</span>
           ) : null}
+          {failureHint ? <span className="swarm-member-hint">{failureHint}</span> : null}
           {summary?.active_workstream_title ? <span className="swarm-progress-task">{summary.active_workstream_title}</span> : null}
           {summary?.brief_excerpt ? <span className="swarm-progress-brief">{summary.brief_excerpt}</span> : null}
           <span className="swarm-member-facts">
@@ -1993,6 +2120,7 @@ function MembersTab({
               {tr('切换模型', 'Model')}
             </Button>
           ) : null}
+          {open ? configReload.button(member, !!action.busy) : null}
           {open && isFailed ? (
             <Button
               small
@@ -2019,6 +2147,8 @@ function MembersTab({
 
   return (
     <div className="swarm-members">
+      {memberMenu.element}
+      {configReload.editor}
       <ErrorNote error={action.error} onRetry={onChanged} />
 
       <div className="swarm-members-budget" data-warn={budget.warning_80pct || budget.exhausted ? 'true' : undefined}>
@@ -2097,7 +2227,7 @@ function MembersTab({
                 const summary = data.member_summaries[member.name];
                 const modelEffort = formatMemberModelEffort(member.model, member.reasoning_effort);
                 return (
-                  <div key={member.name} className="swarm-member swarm-member-retired">
+                  <div key={member.name} className="swarm-member swarm-member-retired" onContextMenu={(e) => memberMenu.open(e, member, true)}>
                     <MemberFigure member={member} swarmStatus={data.swarm.status} size={52} />
                     <div className="swarm-member-copy">
                       <span className="swarm-progress-name">

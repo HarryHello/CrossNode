@@ -16,11 +16,12 @@ import './styles-word-wrap.css';
 import './styles-history-memory.css';
 import { createRoot } from 'react-dom/client';
 import { initialLanguageReady } from './lib-i18n.ts';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { App, prepareInitialChat, themeMode, lightPalette, LIGHT_PALETTE_KEY } from './view-shell.tsx';
 import { AppErrorBoundary } from './ui-error-boundary.tsx';
 import { parseBrowserDockRoute, browserDockTargetKey } from './lib-browser-dock.ts';
 import { lazyView } from './ui-lazy-view.tsx';
+import { staticShellReplaced } from './ui-boot-stage.tsx';
 const TaskBrowserWorkspace = lazyView(async () => ({ default: (await import('./ui-task-browser.tsx')).TaskBrowserWorkspace }));
 import './styles-redesign.css';
 import './styles-split-workspace.css';
@@ -31,6 +32,7 @@ import './styles-swarm-member-chat.css';
 import './styles-background-tasks.css';
 import { AppUpdateObserver } from './ui-app-updates.tsx';
 import { BetaWatermark } from './ui-beta-watermark.tsx';
+import { ContextMenuPolicy } from './ui-context-menu-policy.tsx';
 import {
   TYPOGRAPHY_STORAGE_KEY,
   applyTypographyToDocument,
@@ -38,6 +40,7 @@ import {
 } from './lib-typography.ts';
 import { isStrayArrowControlInsert } from './lib-composer-keys.ts';
 import { initPowerLifecycle } from './lib-power.ts';
+import { startPlugins } from './lib-plugins.tsx';
 
 // Set the saved theme before the first paint so the page and the desktop shell (which
 // observes <html data-theme>) never start in a different mode than the stored choice.
@@ -57,6 +60,7 @@ initPowerLifecycle();
 const root = document.getElementById('root');
 function EntryPoint() {
   const [hash, setHash] = useState(window.location.hash);
+  useLayoutEffect(staticShellReplaced, []);
   useEffect(() => {
     const changed = () => setHash(window.location.hash);
     const syncTheme = (event: StorageEvent) => {
@@ -91,12 +95,19 @@ function EntryPoint() {
     };
   }, []);
   const target = parseBrowserDockRoute(hash);
-  return target ? <TaskBrowserWorkspace key={browserDockTargetKey(target)} projectId={target.project_id}
-    target={{ kind: target.kind, id: target.id }} viewer /> : <><AppUpdateObserver /><App /><BetaWatermark /></>;
+  return <>
+    {target ? <TaskBrowserWorkspace key={browserDockTargetKey(target)} projectId={target.project_id}
+      target={{ kind: target.kind, id: target.id }} viewer /> : <><AppUpdateObserver /><App /><BetaWatermark /></>}
+    <ContextMenuPolicy />
+  </>;
 }
 if (root) {
   prepareInitialChat();
-  const mount = () => createRoot(root).render(<AppErrorBoundary><EntryPoint /></AppErrorBoundary>);
+  const mount = () => {
+    createRoot(root).render(<AppErrorBoundary><EntryPoint /></AppErrorBoundary>);
+    // Browser-dock viewer windows show one task's tools, not the workbench plugins extend.
+    if (!parseBrowserDockRoute(window.location.hash)) requestIdleCallback(() => void startPlugins(), { timeout: 1500 });
+  };
   if (initialLanguageReady) void initialLanguageReady.then(mount);
   else mount();
 }

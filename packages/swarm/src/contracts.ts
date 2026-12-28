@@ -27,7 +27,6 @@ export const SWARM_MAX_BODY_CHARS = SWARM_LIMIT_MAX_BODY_CHARS;
 export const SWARM_DELTA_MAX_CHARS = 16_000;
 export const SWARM_DELTA_MAX_POSTS = 20;
 export const SWARM_DELTA_KEEP_RECENT_POSTS = 5;
-export const SWARM_DEFAULT_MAX_ACTIVE_WORKERS = 6;
 export const SWARM_SOFT_ROSTER_WORKER_LIMIT = 16;
 export const SWARM_DEFAULT_PAIR_HARD_CAP = 28;
 export const SWARM_TEXT_ONLY_SOFT_WARN_HOP = 7;
@@ -308,7 +307,8 @@ export const swarmCreateInputSchema = z
     write_ceiling_confirmed: z.boolean().optional(),
     base_oid: z.string().trim().min(1).max(128).nullable().optional(),
     base_mode: swarmBaseModeSchema.default('head'),
-    max_active_workers: z.number().int().min(1).max(32).default(SWARM_DEFAULT_MAX_ACTIVE_WORKERS),
+    // Legacy input; Swarm no longer caps concurrent active workers.
+    max_active_workers: z.number().int().min(1).max(32).nullable().optional(),
     coordinator: swarmCoordinatorBootstrapSchema,
     authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
     idempotency_key: id.optional(),
@@ -326,6 +326,7 @@ export const swarmSpawnInputSchema = z
     name: swarmMemberNameSchema,
     brief: z.string().trim().min(1).max(SWARM_LIMIT_MAX_BRIEF_CHARS),
     permission: swarmPermissionSchema,
+    allow_external_read: z.boolean().optional(),
     workspace: swarmWorkspaceModeSchema.default('inherit'),
     target_checkout_id: id.optional(),
     authorized_slot_id: id.optional(),
@@ -497,7 +498,6 @@ export interface SwarmRecord {
   epoch: number;
   epoch_wake_count: number;
   epoch_wake_limit: number;
-  max_active_workers: number;
   overview: SwarmOverview;
   board_head_seq: number;
   created_at: string;
@@ -520,6 +520,7 @@ export interface SwarmMemberRecord {
   reasoning_effort: string | null;
   pending_model_switch: SwarmPendingModelSwitch | null;
   permission: SwarmPermission;
+  allow_external_read?: boolean;
   workspace_mode: SwarmWorkspaceMode;
   checkout_id: string;
   physical_checkout_key: string | null;
@@ -633,29 +634,108 @@ export interface SwarmBudgetSummary {
   exhausted: boolean;
 }
 
+export type SwarmHostPermissionMode = 'read_only' | 'ask' | 'auto' | 'full_access';
+
+/** Extracts the effective host conversation permission mode from an authorization object. */
+export function resolveSwarmHostPermissionMode(
+  authorization?: { permission_mode?: string; modes?: string[] } | null,
+): SwarmHostPermissionMode | null {
+  if (
+    authorization?.permission_mode === 'read_only' ||
+    authorization?.permission_mode === 'ask' ||
+    authorization?.permission_mode === 'auto' ||
+    authorization?.permission_mode === 'full_access'
+  ) {
+    return authorization.permission_mode;
+  }
+  if (Array.isArray(authorization?.modes) && authorization.modes.length > 0) {
+    return authorization.modes.every((mode) => mode === 'read') ? 'read_only' : 'ask';
+  }
+  return null;
+}
+
+/**
+ * Single source of truth for whether a Swarm member must be workspace-jailed.
+ * A write worker (`workspace_full`) follows the host conversation's permission mode when the host
+ * is writable (`ask`, `auto`, or `full_access`), keeping external-write protection via Host grant
+ * rules and native-tool lockdown on non-`full_access` modes.
+ * Fail-closed: `read_only` workers and unknown/omitted or `read_only` host modes stay jailed.
+ */
+export function isSwarmWorkerWorkspaceJailed(
+  member: Pick<SwarmMemberRecord, 'role' | 'permission'>,
+  hostPermissionMode?: SwarmHostPermissionMode | null,
+): boolean {
+  if (member.role !== 'worker') return false;
+  if (member.permission !== 'workspace_full') return true;
+  return (
+    hostPermissionMode !== 'full_access' &&
+    hostPermissionMode !== 'auto' &&
+    hostPermissionMode !== 'ask'
+  );
+}
+
 export interface SwarmMemberAccessScope {
-  /** Effective Crossnode filesystem boundary: workers are jailed to project scope. */
+  /** Effective Crossnode filesystem boundary: jailed or project-only members stay in project scope. */
   filesystem_scope: 'project' | 'execution_node';
   write_access: boolean;
   command_execution: boolean;
-  external_dirs: 'denied' | 'host_policy';
+  external_dirs: 'denied' | 'read_only' | 'host_policy';
   task_browser: 'unavailable' | 'host_policy';
   task_browser_reason: 'swarm_worker_isolated' | 'read_only' | null;
 }
 
-/** Single-source capability summary derived from Swarm role/permission isolation rules. */
+/** Single-source capability summary derived from Swarm role/permission and host permission mode. */
 export function deriveSwarmMemberAccessScope(
-  member: Pick<SwarmMemberRecord, 'role' | 'permission'>,
+  member: Pick<SwarmMemberRecord, 'role' | 'permission' | 'allow_external_read'>,
+  options?: { hostPermissionMode?: SwarmHostPermissionMode | null },
 ): SwarmMemberAccessScope {
   const isWorker = member.role === 'worker';
-  const canWrite = member.permission === 'workspace_full';
+  const hostMode = options?.hostPermissionMode ?? null;
+  const canWrite = member.permission === 'workspace_full' && hostMode !== 'read_only';
+  const hostAllowsExternalRead =
+    hostMode === 'full_access' || hostMode === 'auto' || hostMode === 'ask';
+  if (!isWorker) {
+    return {
+      filesystem_scope: canWrite ? 'execution_node' : 'project',
+      write_access: canWrite,
+      command_execution: canWrite,
+      external_dirs: canWrite ? 'host_policy' : 'denied',
+      task_browser: 'host_policy',
+      task_browser_reason: canWrite ? null : 'read_only',
+    };
+  }
+  const workerJailed = isSwarmWorkerWorkspaceJailed(
+    { role: member.role, permission: canWrite ? 'workspace_full' : 'read_only' },
+    hostMode,
+  );
+  const externalReadOnly = !canWrite && Boolean(member.allow_external_read) && hostAllowsExternalRead;
+  if (canWrite && !workerJailed) {
+    return {
+      filesystem_scope: 'execution_node',
+      write_access: true,
+      command_execution: true,
+      external_dirs: hostMode === 'full_access' ? 'host_policy' : 'read_only',
+      task_browser: 'unavailable',
+      task_browser_reason: 'swarm_worker_isolated',
+    };
+  }
+  if (externalReadOnly) {
+    return {
+      filesystem_scope: 'execution_node',
+      write_access: false,
+      command_execution: false,
+      external_dirs: 'read_only',
+      task_browser: 'unavailable',
+      task_browser_reason: 'swarm_worker_isolated',
+    };
+  }
   return {
-    filesystem_scope: isWorker || !canWrite ? 'project' : 'execution_node',
+    filesystem_scope: 'project',
     write_access: canWrite,
     command_execution: canWrite,
-    external_dirs: isWorker || !canWrite ? 'denied' : 'host_policy',
-    task_browser: isWorker ? 'unavailable' : 'host_policy',
-    task_browser_reason: isWorker ? 'swarm_worker_isolated' : !canWrite ? 'read_only' : null,
+    external_dirs: 'denied',
+    task_browser: 'unavailable',
+    task_browser_reason: 'swarm_worker_isolated',
   };
 }
 
@@ -691,12 +771,8 @@ export const swarmOwnerProcedures = {
       permission_ceiling: swarmPermissionSchema,
       write_ceiling_confirmed: z.boolean().optional(),
       base_mode: swarmBaseModeSchema.default('head'),
-      max_active_workers: z
-        .number()
-        .int()
-        .min(1)
-        .max(32)
-        .default(SWARM_DEFAULT_MAX_ACTIVE_WORKERS),
+      // Legacy input; Swarm no longer caps concurrent active workers.
+      max_active_workers: z.number().int().min(1).max(32).nullable().optional(),
       authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
       idempotency_key: id.optional(),
     })

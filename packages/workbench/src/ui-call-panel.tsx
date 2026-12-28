@@ -3,7 +3,7 @@ import type { UserInputRecord } from '../../contracts/src/user-input.ts';
 import { mutate, newId, read, toApiError } from './lib-api.ts';
 import type { AudienceMember } from './lib-call-audience.ts';
 import { isActiveCall, type CallRun } from './lib-call-view.ts';
-import { createComposerKeys } from './lib-composer-keys.ts';
+import { createComposerKeys, hasOpenModal } from './lib-composer-keys.ts';
 import { clock } from './lib-format.ts';
 import { useOnChange, useVisiblePoll } from './lib-hooks2.ts';
 import { t as tr, useLocale } from './lib-i18n.ts';
@@ -14,8 +14,12 @@ import {
   type ReplyTimelinePart,
 } from './lib-interjection-transcript.ts';
 import { useLiveResource } from './lib-live-resource.ts';
+import { keepsUnsent } from './lib-unsent.ts';
 import { Avatar } from './ui-avatar.tsx';
+import type { CallSeatDraft } from './ui-agent-call.tsx';
 import { callSettingsLabel } from './ui-call-entry.tsx';
+import { CallFollowBox } from './ui-call-follow-box.tsx';
+import type { CallSeatMenuPatch } from './ui-call-seat-menu.tsx';
 import { MessageAttachments } from './ui-chat-attachments.tsx';
 import { AssistantActions, ChatMessage, ReplyTiming, type ReplyFeedbackControl } from './ui-conversation.tsx';
 import {
@@ -36,6 +40,12 @@ import './styles-call-panel.css';
 
 /** Follow-ups typed but not sent survive closing the panel or looking at another collaborator. */
 const drafts = new Map<string, string>();
+keepsUnsent(() => drafts.size > 0);
+/**
+ * Settings changed for the next follow-up; a message into a running call leaves them waiting. Once sent they
+ * stay until that call is listed (`sentAfter` names the one before it) and speaks for itself.
+ */
+const settingsDrafts = new Map<string, { patch: CallSeatMenuPatch; sentAfter?: string }>();
 const EMPTY_QUESTIONS: UserInputRecord[] = [];
 const EMPTY_APPROVALS: ExternalWriteApprovalRecord[] = [];
 const EMPTY_INTERJECTIONS: Interjection[] = [];
@@ -162,8 +172,8 @@ type PanelView = { kind: 'bottom' } | { kind: 'call'; id: string } | { kind: 'fr
  * never has to move: results stay put while the main reply keeps streaming.
  */
 export function CallPanel({
-  member, calls, projectId, focus, mainActive, readOnly, busy, unavailable, settings, draftKey, followError, onClearFollowError,
-  recordsHref, feedback, renderChanges, onClose, onJump, onStop, onToggleIncluded, onContinue, onFollowUp, onConfigure,
+  member, calls, projectId, focus, mainActive, readOnly, busy, unavailable, seat, draftKey, followError, onClearFollowError,
+  recordsHref, feedback, renderChanges, onClose, onJump, onStop, onToggleIncluded, onContinue, onFollowUp,
   questions = EMPTY_QUESTIONS,
   approvals = EMPTY_APPROVALS,
   refreshKey,
@@ -184,8 +194,8 @@ export function CallPanel({
   busy: boolean;
   /** Why this collaborator cannot be asked again at all, e.g. its profile is gone. */
   unavailable?: string;
-  /** The settings a follow-up reuses. */
-  settings: string;
+  /** A new call with the settings of the last one, which a follow-up reuses. */
+  seat: CallSeatDraft | null;
   draftKey: string;
   followError: Parameters<typeof ErrorNote>[0]['error'];
   onClearFollowError: () => void;
@@ -197,9 +207,7 @@ export function CallPanel({
   onStop: (call: CallRun) => void;
   onToggleIncluded: (call: CallRun, included: boolean) => void;
   onContinue: () => void;
-  onFollowUp: (text: string) => Promise<boolean>;
-  /** Puts this collaborator back into the composer, to change settings or add files. */
-  onConfigure: () => void;
+  onFollowUp: (text: string, extra?: { attachmentIds?: string[]; settings?: CallSeatMenuPatch }) => Promise<boolean>;
   questions?: UserInputRecord[];
   approvals?: ExternalWriteApprovalRecord[];
   refreshKey?: number;
@@ -345,7 +353,8 @@ export function CallPanel({
       const target = event.target instanceof Element ? event.target : null;
       // Escape in the main composer or in a dialog belongs to them.
       if (target && !target.closest('.call-panel') && target.closest('input, textarea, [contenteditable="true"]')) return;
-      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (hasOpenModal()) return;
+      event.preventDefault();
       close.current();
     };
     document.addEventListener('keydown', escape);
@@ -360,8 +369,19 @@ export function CallPanel({
     else drafts.delete(draftKey);
     setDraft(value);
   };
+  const [settingsDraft, setSettingsDraft] = useState(() => settingsDrafts.get(draftKey));
+  const lastCallId = calls.at(-1)?.id;
+  const settingsPatch = settingsDraft && (!settingsDraft.sentAfter || settingsDraft.sentAfter === lastCallId) ? settingsDraft.patch : undefined;
+  const saveSettings = (next: { patch: CallSeatMenuPatch; sentAfter?: string }) => {
+    settingsDrafts.set(draftKey, next);
+    setSettingsDraft(next);
+  };
+  const updateSettings = (patch: CallSeatMenuPatch) => saveSettings({ patch: { ...settingsPatch, ...patch } });
+  const followSeat = seat && { ...seat, ...settingsPatch };
+  const settingsChanged = !!seat && !!followSeat
+    && (['model', 'modelProvider', 'effort', 'permissionMode'] as const).some((key) => seat[key] !== followSeat[key]);
   const sendSidecarInterjection = useCallback(
-    async (text: string, mode: 'auto' | 'steer' = 'auto'): Promise<boolean> => {
+    async (text: string, mode: 'auto' | 'steer' = 'auto', attachmentIds: string[] = []): Promise<boolean> => {
       const submitOnce = async (expectedRevision: number) => {
         const id = newId('input');
         return mutate(
@@ -372,7 +392,7 @@ export function CallPanel({
             idempotency_key: id,
             expected_revision: expectedRevision,
             text,
-            attachments: [],
+            attachments: attachmentIds.map((artifact_id) => ({ artifact_id })),
             mode,
           },
           tr('向协作者插话', 'Send message to collaborator'),
@@ -513,15 +533,19 @@ export function CallPanel({
           ? tr('协作中，随时插话或补充要求…', 'Working — interject or steer anytime…')
           : tr('协作中，输入后会排队在完成后发送…', 'Working — queues to send after this turn…')
       : tr('继续让 {0} 做…', 'Ask {0} for more…', { 0: member.name }));
-  const submit = async () => {
+  const submit = async (attachmentIds: string[]): Promise<boolean> => {
     const text = draft.trim();
-    if (!text || blocked || sending || busy) return;
+    if ((!text && !attachmentIds.length) || blocked || sending || busy) return false;
     setSending(true);
     try {
-      const ok = running ? await sendSidecarInterjection(text, 'auto') : await onFollowUp(text);
-      if (!ok) return;
+      const ok = running
+        ? await sendSidecarInterjection(text, 'auto', attachmentIds)
+        : await onFollowUp(text, { attachmentIds, settings: settingsPatch });
+      if (!ok) return false;
+      if (!running && settingsPatch) saveSettings({ patch: settingsPatch, sentAfter: lastCallId });
       write('');
       view.current = { kind: 'bottom' };
+      return true;
     } finally {
       setSending(false);
     }
@@ -641,44 +665,23 @@ export function CallPanel({
         ) : null}
         <ErrorNote error={followError} onDismiss={onClearFollowError} />
         <ErrorNote error={interjectAction.error} onDismiss={interjectAction.clear} />
-        <form className="call-panel-follow" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-          <textarea
-            className="call-panel-input"
-            rows={1}
-            value={draft}
-            disabled={!!blocked}
-            placeholder={placeholder}
-            aria-label={running ? tr('向 {0} 插话', 'Message {0}', { 0: member.name }) : tr('继续追问 {0}', 'Follow up with {0}', { 0: member.name })}
-            onChange={(event) => write(event.target.value)}
-            onCompositionStart={() => keys.compositionStart()}
-            onCompositionEnd={() => keys.compositionEnd()}
-            onKeyUp={(event) => keys.keyUp(event)}
-            onKeyDown={(event) => {
-              const next = keys.keyDown({ key: event.key, shiftKey: event.shiftKey, altKey: event.altKey, repeat: event.repeat,
-                isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode });
-              if (next === 'native') return;
-              event.preventDefault();
-              if (next === 'send') void submit();
-            }}
-          />
-          <Button
-            type="submit"
-            small
-            variant="primary"
-            icon="send"
-            iconOnly
-            busy={sending}
-            disabled={!draft.trim() || !!blocked || busy}
-          >
-            {running ? tr('发送插话', 'Send message') : tr('发送追问', 'Send follow-up')}
-          </Button>
-        </form>
-        {unavailable || readOnly ? null : (
-          <div className="call-panel-settings">
-            <span title={settings}>{tr('沿用上次设置：', 'Same settings as last time: ')}{settings}</span>
-            <button type="button" className="call-panel-link" onClick={onConfigure}>{tr('改设置或加附件', 'Change or attach files')}</button>
-          </div>
-        )}
+        <CallFollowBox
+          projectId={projectId}
+          draftKey={draftKey}
+          profile={{ id: member.seat.agent_profile_id, name: member.name, provider: member.provider ?? '' }}
+          seat={followSeat}
+          changed={settingsChanged}
+          text={draft}
+          onText={write}
+          keys={keys}
+          blocked={blocked}
+          placeholder={placeholder}
+          running={!!running}
+          sending={sending}
+          busy={busy}
+          onUpdate={updateSettings}
+          onSubmit={submit}
+        />
       </footer>
     </>
   );

@@ -31,8 +31,10 @@ import type { ConversationTiming } from './conversation-timing.ts';
 import { Artifacts } from './artifacts.ts';
 import { AssistantOutputStore } from './assistant-output-store.ts';
 import type { AssistantOutput } from '../../contracts/src/assistant-output.ts';
+import { foldSessionPlan, isSessionPlanProvider, type Plan } from '../../contracts/src/plan.ts';
 import { ConversationBranches } from './conversation-branches.ts';
 import { ConversationForks, forkTitle, type MaterializedFork } from './conversation-forks.ts';
+import { interruptedFork } from './session-fork.ts';
 import type { ConversationBranch } from './conversation-branches.ts';
 import type { SwarmMainChatDelivery } from '../../contracts/src/swarm-delivery.ts';
 import { ConversationInterjections, captureInterjectionDisplayAnchor, type InterjectionDisplayAnchor } from './conversation-interjections.ts';
@@ -188,6 +190,8 @@ export interface ConversationTurn {
   assistant_text: string;
   input_anchors: Array<{ id: string; offset: number; text?: string }>;
   assistant_output?: AssistantOutput;
+  /** Unfinished session-scoped task list carried across a pagination boundary into the first visible turn. */
+  carried_session_plan?: Plan;
   status: string;
   created_at: string;
   updated_at: string;
@@ -223,6 +227,8 @@ export interface ConversationPorts {
   nativeMetadata?: (conversationId:string,sessionId:string) => Promise<NativeMetadata|null|undefined>;
   nativePlanSupported?: (profile: AgentProfileRecord) => Promise<boolean>;
   event?: (kind: string, payload: { project_id: string; conversation_id: string; revision: number }) => void;
+  /** A turn ended and the next message can be sent. Sidecar conversations, which no list shows, are left out. */
+  turnFinished?: (turn: { project_id: string; conversation_id: string; session_id: string; status: string }) => void;
   prepareTurnPrompt?: (context: {
     conversation_id: string;
     turn_id: string;
@@ -648,7 +654,7 @@ export class Conversations {
   private pathRows(id: string, summary = false): Row[] {
     const select = summary
       ? `SELECT t.id,t.conversation_id,t.sequence,t.status,t.context_reset,t.created_at,t.updated_at,t.dsh_control_state_json,
-          s.id AS session_id,s.status AS session_status,s.updated_at AS session_updated_at
+          s.id AS session_id,s.provider AS session_provider,s.status AS session_status,s.updated_at AS session_updated_at
         FROM conversation_turns t LEFT JOIN agent_sessions s ON s.id=t.id`
       : 'SELECT t.* FROM conversation_turns t';
     const rows = this.selectPathRows(id, select);
@@ -891,7 +897,7 @@ export class Conversations {
         pinnedAtById.set(String(row.conversation_id), String(row.pinned_at));
       }
       for (const row of this.db
-        .prepare(`SELECT conversation_id,target_session_id,delivered_session_id FROM conversation_interjections WHERE conversation_id IN (${placeholders}) AND status='unknown'`)
+        .prepare(`SELECT conversation_id,target_session_id,delivered_session_id FROM conversation_interjections WHERE conversation_id IN (${placeholders}) AND status='unknown' AND acknowledged_at IS NULL`)
         .all(...chunk)) {
         const convId = String(row.conversation_id);
         let list = unknownInterjectionsByConv.get(convId);
@@ -983,7 +989,7 @@ export class Conversations {
       const codexPermissions =
         profile?.provider === 'codex'
           ? codexPermissionState(this.db, path, settings, profile, (revision) =>
-              this.profiles.matchesExecutionRevision(profile!, revision),
+              this.profiles.matchesSessionIdentityRevision(profile!, revision),
             )
           : undefined;
       return {
@@ -1182,23 +1188,32 @@ export class Conversations {
     return rows.slice(start);
   }
 
+  /** The Host stopped between recording the message and creating its execution, so no Agent ever saw it. */
+  private neverLaunched(row: Row): boolean {
+    if (row.session_id) return false;
+    const saved = this.db.prepare('SELECT error_json FROM conversation_turns WHERE id=?').get(row.id!);
+    return parse<{ code?: string }>(saved?.error_json, {}).code === 'COORDINATOR_RESTARTED';
+  }
+
   private contextRecovery(id: string): { available: boolean; reason?: string } {
     const rows = this.recoveryPath(id);
     // Use branch order, including Swarm follow-up reports. Older unknown effects
     // still participate in the separate send and recovery safety checks.
     const settled = rows.findLast(row => !activeStates.has(String(row.session_status ?? row.status)));
-    if (this.interjections.hasUncertain(id, rows.map(row => String(row.id))))
-      return { available: false, reason: 'uncertain_input' };
+    const uncertain = this.interjections.hasUncertain(id, rows.map(row => String(row.id)));
     if ((settled?.session_status ?? settled?.status) === 'succeeded')
-      return { available: false, reason: 'later_turn_succeeded' };
+      return uncertain ? { available: true, reason: 'uncertain_input' } : { available: false, reason: 'later_turn_succeeded' };
     const unknown = rows.filter(row => row.session_status === 'unknown' || (!row.session_id && row.status === 'unknown'));
-    if (!unknown.length) return { available: false, reason: 'native_context_unavailable' };
+    if (!unknown.length && !uncertain) return { available: false, reason: 'native_context_unavailable' };
+    let reason = uncertain ? 'uncertain_input' : undefined;
     for (const row of unknown) {
-      if (!row.session_id) return { available: false, reason: 'native_context_unavailable' };
-      const candidate = this.sessions.recoveryEligibility(String(row.id));
+      const candidate = row.session_id ? this.sessions.recoveryEligibility(String(row.id))
+        : this.neverLaunched(row) ? { available: true, reason: 'interruption_unclassified' }
+          : { available: false, reason: 'native_context_unavailable' };
       if (!candidate.available) return candidate;
+      reason ??= candidate.reason;
     }
-    return { available: true };
+    return { available: true, ...(reason ? { reason } : {}) };
   }
 
   /** Only an explicit owner message calls this; reads and automatic continuations never do. */
@@ -1206,19 +1221,21 @@ export class Conversations {
     const rows = this.recoveryPath(conversation.id);
     const ids = rows.map(row => String(row.id));
     const unknown = rows.filter(row => row.session_status === 'unknown' || (!row.session_id && row.status === 'unknown'));
-    if (!unknown.length || unknown.some(row => !row.session_id))
-      fail('SESSION_RECOVERY_REQUIRES_REVIEW', '原会话仍有未核实的输入或上下文记录，请核对后继续。历史记录已保留。');
+    const uncertain = this.interjections.hasUncertain(conversation.id, ids);
+    const unlaunched = unknown.filter(row => !row.session_id);
+    if ((!unknown.length && !uncertain) || unlaunched.some(row => !this.neverLaunched(row)))
+      fail('SESSION_RECOVERY_REQUIRES_REVIEW', '没有找到可续接的原生会话。历史记录已保留，可改用新上下文继续。');
     this.branchMutations.add(conversation.id);
     try {
       const prepared = [];
-      for (const row of unknown) prepared.push(await this.sessions.prepareInterruptedRecovery(String(row.id), host,
-        this.interjections.hasUncertain(conversation.id, ids)));
+      for (const row of unknown) if (row.session_id)
+        prepared.push(await this.sessions.prepareInterruptedRecovery(String(row.id), host, uncertain));
       this.assertWritable(this.row(conversation.id));
       if (Number(this.row(conversation.id).revision) !== conversation.revision ||
           canonical(this.recoveryPath(conversation.id).map(row => String(row.id))) !== canonical(ids))
         fail('VERSION_CONFLICT', '核对期间会话分支或设置发生变化，请重试续接。');
-      if (this.interjections.hasUncertain(conversation.id, ids) || this.interjections.hasOutstanding(conversation.id))
-        fail('SESSION_RECOVERY_REQUIRES_REVIEW', '仍有排队或投递未确认的输入，请处理后继续。原上下文已保留。');
+      if (this.interjections.hasOutstanding(conversation.id))
+        fail('SESSION_RECOVERY_REQUIRES_REVIEW', '仍有排队的输入，请处理后继续。原上下文已保留。');
       const now = new Date().toISOString();
       this.db.exec('SAVEPOINT conversation_interrupted_recovery');
       try {
@@ -1230,6 +1247,10 @@ export class Conversations {
           this.db.prepare('UPDATE conversation_turn_timing SET response_status=? WHERE session_id=?').run('failed', recovery.session_id);
           this.db.prepare('INSERT OR IGNORE INTO conversation_background_observed_sessions(source_session_id) VALUES(?)').run(recovery.session_id);
         }
+        for (const row of unlaunched)
+          this.db.prepare('UPDATE conversation_turns SET status=?,error_json=?,updated_at=? WHERE id=?').run('failed',
+            JSON.stringify({ code: 'SESSION_INTERRUPTED_RECOVERED', message: '启动 Agent 前已中断，这条消息没有发送。原上下文已保留。' }), now, row.id!);
+        this.interjections.acknowledgeUncertain(conversation.id, ids, now);
         // Restoring usability must not make old approvals or background intents eligible again.
         this.db.prepare(`INSERT INTO conversation_auto_resume_boundaries(conversation_id,through_sequence,restored_at)
           SELECT ?,COALESCE(MAX(sequence),0),? FROM conversation_turns WHERE conversation_id=?
@@ -1331,7 +1352,7 @@ export class Conversations {
     const nativeState = profile?.provider === 'dsh' ? this.nativeControlState(path) : undefined;
     const nativePending = nativeState ? this.nativeControlPending(row,path,nativeState,settings) : undefined;
     const codexPermissions = profile?.provider==='codex' ? codexPermissionState(this.db,path,settings,profile,
-      revision=>this.profiles.matchesExecutionRevision(profile,revision)) : undefined;
+      revision=>this.profiles.matchesSessionIdentityRevision(profile,revision)) : undefined;
     return {
       id,
       project_id: String(row.project_id),
@@ -1432,11 +1453,11 @@ export class Conversations {
       throw error;
     }
   }
-  /** Every live pinned conversation, independent of list pagination. Newest pin first. */
+  /** Every live pinned conversation and its live fork family, independent of list pagination. Newest pin first. */
   listPinned(input: unknown): Conversation[] {
     const { project_id } = conversationProcedures['conversations.list_pinned'].parse(input);
     if (project_id) this.ports.assertProject(project_id);
-    const rows = this.db
+    const pinnedRows = this.db
       .prepare(
         `SELECT c.* FROM conversation_pins p JOIN conversations c ON c.id=p.conversation_id
          WHERE c.deleted_at IS NULL AND c.archived_at IS NULL AND c.sidecar_of IS NULL` +
@@ -1444,7 +1465,61 @@ export class Conversations {
           ' ORDER BY p.pinned_at DESC,c.id DESC LIMIT 200',
       )
       .all(...(project_id ? [project_id] : []));
-    return this.hydrateMany(rows);
+    if (!pinnedRows.length) return [];
+    const pinnedIds = pinnedRows.map((row) => String(row.id));
+    const seenIds = new Set(pinnedIds);
+    const forkRoots = new Map<string, string>();
+    this.forEachChunk(pinnedIds, 200, (chunk) => {
+      const placeholders = chunk.map(() => '?').join(',');
+      for (const row of this.db
+        .prepare(`SELECT conversation_id,root_conversation_id FROM conversation_forks WHERE conversation_id IN (${placeholders})`)
+        .all(...chunk)) {
+        if (typeof row.root_conversation_id === 'string' && row.root_conversation_id) {
+          forkRoots.set(String(row.conversation_id), row.root_conversation_id);
+        }
+      }
+    });
+    const rootIdsByProject = new Map<string, Set<string>>();
+    for (const row of pinnedRows) {
+      const id = String(row.id);
+      const proj = String(row.project_id);
+      const rootId = forkRoots.get(id) ?? id;
+      let set = rootIdsByProject.get(proj);
+      if (!set) {
+        set = new Set<string>();
+        rootIdsByProject.set(proj, set);
+      }
+      set.add(rootId);
+    }
+    const familyRows: Row[] = [];
+    for (const [proj, rootSet] of rootIdsByProject) {
+      const roots = [...rootSet];
+      this.forEachChunk(roots, 200, (chunk) => {
+        const placeholders = chunk.map(() => '?').join(',');
+        for (const row of this.db
+          .prepare(
+            `SELECT c.* FROM conversations c
+             WHERE c.deleted_at IS NULL AND c.archived_at IS NULL AND c.sidecar_of IS NULL
+               AND c.project_id=?
+               AND (c.id IN (${placeholders})
+                 OR c.id IN (
+                   SELECT f.conversation_id
+                   FROM conversation_forks f
+                   JOIN conversations r ON r.id=f.root_conversation_id
+                   WHERE f.root_conversation_id IN (${placeholders})
+                     AND r.deleted_at IS NULL AND r.archived_at IS NULL AND r.sidecar_of IS NULL AND r.project_id=?
+                 ))
+             ORDER BY c.created_at DESC,c.id DESC`,
+          )
+          .all(proj, ...chunk, ...chunk, proj)) {
+          const id = String(row.id);
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+          familyRows.push(row);
+        }
+      });
+    }
+    return this.hydrateMany([...pinnedRows, ...familyRows]);
   }
   private swarmMemberSessionsForConversation(conversationId: string): Array<{
     session_id: string;
@@ -1684,7 +1759,7 @@ export class Conversations {
         if (row.read_at != null) readAtById.set(String(row.conversation_id), String(row.read_at));
       }
       for (const row of this.db
-        .prepare(`SELECT conversation_id,target_session_id,delivered_session_id FROM conversation_interjections WHERE conversation_id IN (${placeholders}) AND status='unknown'`)
+        .prepare(`SELECT conversation_id,target_session_id,delivered_session_id FROM conversation_interjections WHERE conversation_id IN (${placeholders}) AND status='unknown' AND acknowledged_at IS NULL`)
         .all(...chunk)) {
         const convId = String(row.conversation_id);
         let list = unknownInterjectionsByConv.get(convId);
@@ -2161,6 +2236,12 @@ export class Conversations {
         revision: Number(conv.revision),
       });
     }
+    this.turnFinished(conversationId, sessionId, 'failed');
+  }
+  private turnFinished(conversationId: string, sessionId: string, status: string) {
+    const row = this.db.prepare('SELECT project_id,sidecar_of FROM conversations WHERE id=?').get(conversationId);
+    if (!row || row.sidecar_of != null) return;
+    this.ports.turnFinished?.({ project_id: String(row.project_id), conversation_id: conversationId, session_id: sessionId, status });
   }
   listActiveTurnsForHost(conversationId: string) {
     const row = this.row(conversationId);
@@ -3140,10 +3221,79 @@ export class Conversations {
         return { ...turn, changes_summary: summary };
       });
     };
+    const attachSessionPlans = (
+      turns: ConversationTurn[],
+      visiblePath: Row[],
+      sliceStart: number,
+    ): ConversationTurn[] => {
+      if (!turns.length) return turns;
+      const sliceEnd = Math.min(visiblePath.length, sliceStart + turns.length);
+      let resetIndex = 0;
+      for (let i = sliceStart; i >= 0; i--) {
+        if (visiblePath[i]?.context_reset) {
+          resetIndex = i;
+          break;
+        }
+      }
+      const hasSessionPlanProvider =
+        visiblePath
+          .slice(resetIndex, sliceEnd)
+          .some((row) => isSessionPlanProvider(String(row.session_provider ?? ''))) ||
+        turns.some(
+          (turn) =>
+            isSessionPlanProvider(String(turn.session?.provider ?? '')) ||
+            turn.assistant_output?.plan?.scope === 'session',
+        );
+      if (!hasSessionPlanProvider) return turns;
+
+      let sessionPlan: Plan | null = null;
+      for (let i = resetIndex; i < sliceStart; i++) {
+        const row = visiblePath[i]!;
+        if (row.context_reset) sessionPlan = null;
+        const raw = this.assistantOutputs.readPlan(
+          String(row.id),
+          String(row.session_status ?? row.status),
+        );
+        if (!raw) continue;
+        sessionPlan = raw.scope === 'session' ? foldSessionPlan(sessionPlan, raw) : null;
+      }
+
+      const carriedSeed = sessionPlan && !turns[0]!.context_reset ? sessionPlan : null;
+      return turns.map((turn, index) => {
+        if (turn.context_reset) sessionPlan = null;
+        let nextTurn = turn;
+        const raw = turn.assistant_output?.plan;
+        if (raw) {
+          if (raw.scope === 'session') {
+            sessionPlan = foldSessionPlan(sessionPlan, raw);
+            const resolvedPlan: Plan = sessionPlan
+              ? { ...sessionPlan, sequence: raw.sequence }
+              : { id: raw.id, sequence: raw.sequence, items: [], scope: 'session', mutations: [{ op: 'sync', items: [] }] };
+            nextTurn = {
+              ...nextTurn,
+              assistant_output: {
+                ...turn.assistant_output!,
+                plan: resolvedPlan,
+              },
+            };
+          } else {
+            sessionPlan = null;
+          }
+        }
+        if (index === 0 && carriedSeed) {
+          nextTurn = { ...nextTurn, carried_session_plan: carriedSeed };
+        }
+        return nextTurn;
+      });
+    };
     if (turn_id) {
       const owned = this.db.prepare('SELECT id FROM conversation_turns WHERE id=? AND conversation_id=?')
         .get(turn_id, conversation_id);
-      return owned ? attachChanges([this.getTurn(turn_id)]) : [];
+      if (!owned) return [];
+      const path = this.pathRows(conversation_id, true);
+      const turnIndex = path.findIndex((row) => String(row.id) === turn_id);
+      const turns = attachChanges([this.getTurn(turn_id)], path);
+      return turnIndex >= 0 ? attachSessionPlans(turns, path, turnIndex) : turns;
     }
     const path = this.pathRows(conversation_id, true);
     let cursor = path.length;
@@ -3152,9 +3302,10 @@ export class Conversations {
       if (cursor < 0)
         fail('SCOPE_DENIED', 'Message cursor does not belong to this conversation version.');
     }
-    return attachChanges(
+    const sliceStart = Math.max(0, cursor - limit);
+    const turns = attachChanges(
       path
-        .slice(Math.max(0, cursor - limit), cursor)
+        .slice(sliceStart, cursor)
         .map((row) => {
           const turnId = String(row.id);
           const effectiveStatus = String(row.session_status ?? row.status);
@@ -3166,6 +3317,7 @@ export class Conversations {
         }),
       path,
     );
+    return attachSessionPlans(turns, path, sliceStart);
   }
   isBusy(projectId?: string) {
     return (
@@ -3298,6 +3450,9 @@ export class Conversations {
   fork(input: unknown, materialized?: MaterializedFork): Conversation {
     const prepared = this.prepareFork(input);
     return this.commitFork(prepared, undefined, materialized);
+  }
+  materializedFork(id: string): MaterializedFork | null {
+    return this.forks.materialized(id);
   }
   /**
    * Async conversation fork entrypoint used by the coordinator RPC layer.
@@ -3499,7 +3654,7 @@ export class Conversations {
         fail('CONVERSATION_CONTEXT_UNAVAILABLE', '原生运行环境未恢复，请退出编辑并开启新上下文后继续。');
       parentSession = effective.id;
       inPlace = true;
-    } else if (!newContext && target && target.result?.model_started !== false) {
+    } else if (!newContext && target && target.result?.model_started !== false && !interruptedFork(this.db, target.id)) {
       this.assertForkAvailable(target.id);
       forkSession = target.id;
       newContext = false;
@@ -4190,7 +4345,21 @@ export class Conversations {
         inheritedCompactions = boundary.compactionTurns ?? [];
       } else {
         const retained = this.retainedResumedContext(conversation.id, parent);
-        if (retained) {
+        // Automatic continuations never repeat a fork; only an owner message does.
+        const interrupted = !retained && origin === 'user' && parent.result?.model_started !== false
+          ? interruptedFork(this.db, parent.id) : null;
+        if (interrupted?.materialized_fork) materializedFork = interrupted.materialized_fork;
+        else if (interrupted?.fork_from) {
+          // Resuming the source would write this branch into the original chat.
+          // Repeat the recorded fork at its original cut instead.
+          const { session_id, boundary } = interrupted.fork_from;
+          const eligibility = this.sessions.forkEligibility?.(session_id, boundary);
+          if (!eligibility?.allowed)
+            fail(eligibility?.reason === 'BUSY' ? 'BUSY' : 'CONVERSATION_CONTEXT_UNAVAILABLE',
+              eligibility?.message ?? '当前 Agent 尚未提供可用的历史分支能力。');
+          forkSession = session_id;
+          forkBoundary = boundary;
+        } else if (retained) {
           const boundary = this.resumeBoundary(
             conversation.id,
             retained.id,
@@ -4475,6 +4644,8 @@ export class Conversations {
     } finally {
       this.pending.delete(conversation.id);
     }
+    // Without a session there is no session event to report the end.
+    if (!this.session(args.id)) this.turnFinished(conversation.id, args.id, pending.cancelled ? 'cancelled' : 'failed');
     return { conversation: this.get(conversation.id), turn: this.getTurn(args.id) };
   }
   hasPendingBackgroundWork(): boolean {
@@ -4812,6 +4983,7 @@ export class Conversations {
       conversation_id:String(row.conversation_id), revision:Number(conversation.revision)});
   }
   observe(sessionId: string, kind: string, payload: unknown) {
+    if (kind === 'session.runtime_stopped') return;
     const isStreamingDelta =
       (kind === 'message.delta' || kind === 'stream.event' || kind === 'reasoning.delta') &&
       this.sessions.live.has(sessionId);
@@ -4958,6 +5130,12 @@ export class Conversations {
       this.background.capture(sessionId);
     if (kind === 'session.succeeded')
       this.maybeNativeTitle(String(row.conversation_id), sessionId);
+    // A live session blocks the next message until it is cleaned up. One recovered after a
+    // restart has no such step.
+    if (kind === 'session.cleaned_up' || (TERMINAL_SESSION_EVENTS.has(kind) && !this.sessions.live.has(sessionId))) {
+      const status = this.session(sessionId)?.status;
+      if (status && !activeStates.has(status)) this.turnFinished(String(row.conversation_id), sessionId, status);
+    }
   }
   private anchorInterjection(sessionId: string, id: string, nativeId: string | null) {
     this.flushLiveProjection(sessionId);

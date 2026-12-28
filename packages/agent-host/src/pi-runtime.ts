@@ -46,6 +46,7 @@ import {
   isNativeInteractivePromptTool,
   isNativeSubagentTool,
   isNativeSwarmOrchestrationTool,
+  resolveEffectiveSubagentPolicy,
   type SwarmRuntimeControls,
 } from './swarm-controls.ts';
 
@@ -316,7 +317,7 @@ export type PiPermissionGateDecision =
  * 1. Crossnode bridge MCP tools -> allow
  * 2. disableTools / read_only / crossnode_read_only -> deny with MCP redirect hint
  * 3. Swarm mode native orchestration / worktree / schedule tools -> deny
- * 4. subagentPolicy === 'off' or Swarm worker native subagent tools -> deny
+ * 4. effective subagentPolicy === 'off' native subagent tools -> deny
  * 5. Swarm unattended interactive prompt tools -> deny
  * 6. full_access -> allow
  * 7. default / ask / plan / auto -> delegate
@@ -352,7 +353,7 @@ export function evaluatePiPermissionGate(input: PiPermissionGateInput): PiPermis
       message: SWARM_UNATTENDED_DENY_MESSAGE,
     };
   }
-  if ((input.subagentPolicy === 'off' || input.swarm?.role === 'worker') && isNativeSubagentTool(name)) {
+  if (resolveEffectiveSubagentPolicy(input.subagentPolicy, input.swarm) === 'off' && isNativeSubagentTool(name)) {
     return {
       action: 'deny',
       reason: 'SUBAGENT_POLICY_OFF',
@@ -434,7 +435,7 @@ export default function crossnodePiBridge(pi) {
     if (policy.swarm?.unattended && INTERACTIVE_RE.test(toolName)) {
       return { block: true, reason: ${JSON.stringify(SWARM_UNATTENDED_DENY_MESSAGE)} };
     }
-    if ((policy.subagentPolicy === 'off' || policy.swarm?.role === 'worker') && SUBAGENT_RE.test(toolName)) {
+    if (policy.subagentPolicy === 'off' && SUBAGENT_RE.test(toolName)) {
       return { block: true, reason: ${JSON.stringify(SUBAGENT_POLICY_OFF_DENY_REASON)} };
     }
     if (perm === 'full_access') {
@@ -567,7 +568,7 @@ export async function preparePiRuntime(options: PiRuntimeOptions) {
       activePermission: policy.activePermission,
       mode: policy.mode ?? 'default',
       disableTools: policy.disableTools === true,
-      subagentPolicy: policy.subagentPolicy ?? 'balanced',
+      subagentPolicy: resolveEffectiveSubagentPolicy(policy.subagentPolicy, policy.swarm),
       swarm: policy.swarm ?? null,
     });
     const tmpFile = `${policyPath}.${randomUUID()}.tmp`;
@@ -1064,6 +1065,28 @@ export async function preparePiRuntime(options: PiRuntimeOptions) {
       return;
     }
 
+    if (type === 'auto_retry_start') {
+      // The receipt first returns the activity to waiting (a runtimeProgress hint alone is dropped while
+      // the reply is still marked as responding); the progress frame then carries the retry count.
+      lifecycle('retry_scheduled');
+      const whole = (value: unknown) =>
+        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      const attempt = whole(ev.attempt);
+      const maxRetries = whole(ev.maxAttempts);
+      emit({
+        method: 'crossnode/runtimeProgress',
+        params: {
+          phase: 'waiting_model',
+          provider: 'pi',
+          api_retry: {
+            ...(attempt === undefined ? {} : { attempt }),
+            ...(maxRetries === undefined ? {} : { max_retries: maxRetries }),
+          },
+        },
+      });
+      return;
+    }
+
     if (type === 'auto_retry_end') {
       if (ev.success === true && active) {
         active.assistantError = undefined;
@@ -1075,6 +1098,19 @@ export async function preparePiRuntime(options: PiRuntimeOptions) {
       const msg = ev.message;
       if (msg.role === 'assistant') {
         dashboard?.observeAssistantMessageEnd(msg, currentContextWindow());
+        if (active && record(msg.usage)) {
+          const usage = msg.usage;
+          const tokens = (value: unknown) =>
+            typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+          const counts = {
+            inputTokens: tokens(usage.input),
+            outputTokens: tokens(usage.output),
+            cacheReadTokens: tokens(usage.cacheRead),
+            cacheWriteTokens: tokens(usage.cacheWrite),
+          };
+          // One receipt per model request, so the live status line can add them up.
+          if (Object.values(counts).some((value) => value > 0)) lifecycle('message_usage', { counts });
+        }
         if (active) {
           if (msg.stopReason === 'error') {
             const errText =
@@ -1143,8 +1179,19 @@ export async function preparePiRuntime(options: PiRuntimeOptions) {
       return;
     }
 
-    if (type === 'auto_compaction_end' && ev.aborted !== true) {
-      dashboard?.onCompacted();
+    // Pi before 1.x named these events auto_compaction_*.
+    if (type === 'compaction_start' || type === 'auto_compaction_start') {
+      lifecycle('compaction_started');
+      return;
+    }
+
+    if (type === 'compaction_end' || type === 'auto_compaction_end') {
+      // An aborted or failed compaction leaves the context as it was: Pi then omits the result.
+      const compacted =
+        ev.aborted !== true && (type === 'auto_compaction_end' || record(ev.result));
+      // control('compact') resets the dashboard itself once Pi confirms the command.
+      if (compacted && active?.kind !== 'compact') dashboard?.onCompacted();
+      lifecycle('compaction_finished', { compacted });
       return;
     }
 

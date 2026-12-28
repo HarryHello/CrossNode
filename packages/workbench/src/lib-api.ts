@@ -163,6 +163,9 @@ const SECRET_METHODS = new Set<Procedure>([
   // Skill sources may contain signed download parameters. Keep installation intents in memory.
   'skills.install',
   'skills.open_login',
+  // A private repository's address may contain an access token.
+  'plugins.install',
+  'plugins.market.source.set',
   // Pasted MCP JSON may contain inline tokens before stripping. Keep in memory only.
   'extensions.parse_mcp_json',
   // Antigravity OAuth authorization code is ephemeral and must never touch localStorage.

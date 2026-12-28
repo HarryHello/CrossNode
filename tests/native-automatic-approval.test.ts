@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import type {BridgeClient} from '../packages/mcp-bridge/src/client.ts';
 import {nativeApprovalBroker} from '../packages/agent-host/src/native-approval.ts';
-import {agentControlCapabilities,defaultNativeControls,nativeRequiresFullAccess,resolveNativeControls} from '../packages/agent-host/src/native-controls.ts';
+import {agentControlCapabilities,defaultNativeControls,nativeRequiresFullAccess,resolveNativeControls,resolveProfileDefaultPermission} from '../packages/agent-host/src/native-controls.ts';
 
 test('native execution requests use one Host decision and retain exact input and subagent identity',async()=>{
  const calls:Array<{tool:string;args:Record<string,unknown>}>=[];
@@ -37,17 +37,29 @@ test('information requests and explicit plan mode transitions are not answered a
 });
 
 test('the agent checklist is allowed without an execution-grant round trip',async()=>{
- const bridge={call:async()=>{assert.fail('TodoWrite has no execution effect to authorize');}} as unknown as BridgeClient;
- const input={todos:[{content:'Read the timeline',status:'in_progress',activeForm:'Reading the timeline'}]};
- assert.deepEqual(await nativeApprovalBroker(bridge,'claude','execution-node',new AbortController().signal)({request_id:'todo',tool_name:'TodoWrite',input}),
-  {behavior:'allow',updatedInput:input});
+ const bridge={call:async()=>{assert.fail('Checklist tools have no execution effect to authorize');}} as unknown as BridgeClient;
+ const decide=nativeApprovalBroker(bridge,'claude','execution-node',new AbortController().signal);
+ const cases:[string,Record<string,unknown>][]=[
+  ['TodoWrite',{todos:[{content:'Read the timeline',status:'in_progress',activeForm:'Reading the timeline'}]}],
+  ['TaskCreate',{subject:'Implement parser',description:'Parse TaskCreate',activeForm:'Implementing parser'}],
+  ['TaskUpdate',{taskId:'1',status:'completed'}],
+  ['TaskList',{}],
+  ['TaskGet',{taskId:'1'}],
+ ];
+ for(const [tool_name,input] of cases){
+  assert.deepEqual(await decide({request_id:'check-'+tool_name,tool_name,input}),{behavior:'allow',updatedInput:input});
+ }
 });
 
 test('native control choices need no second confirmation and preserve selected sandbox and work-mode semantics',()=>{
  for(const provider of ['claude','codex','dsh','antigravity'] as const){
   const caps=agentControlCapabilities(provider);
-  assert.ok(caps.permissions.every(option=>option.requires_confirmation===false));
+  assert.ok(caps.permissions.every(option=>!('requires_confirmation' in option)));
   assert.deepEqual(caps.default_controls,defaultNativeControls(provider));
+ }
+ for(const permissionId of ['codex-native-default','codex-profile:selected']){
+  const resolved=resolveProfileDefaultPermission('codex',permissionId);
+  assert.ok(resolved && !('requires_confirmation' in resolved));
  }
  assert.deepEqual(resolveNativeControls('codex',{provider:'codex',codex_permissions:{mode:'profile',id:'selected'},approval_policy:'on-request'}),
   {provider:'codex',codex_permissions:{mode:'profile',id:'selected'},approval_policy:'on-request'});

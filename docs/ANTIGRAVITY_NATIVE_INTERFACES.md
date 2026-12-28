@@ -1,5 +1,7 @@
 # Antigravity / Gemini CLI 原生接口档案
 
+2026-12-25 补录（文件凭据下的 `agy login`，Linux SSH 实机 `agy 1.6.4`，用 bpftrace 记录打开的路径）：使用文件凭据时（有 `SSH_CONNECTION` 等），`agy login` 在 `~/.gemini/antigravity-cli/` 写入凭据 `antigravity-oauth-token-unified` 和 0 字节标记 `antigravity-oauth-token-unified-session`。`agy acp` 只查 `<gemini_dir>/<app_data_dir>/`：有同名标记就读 `antigravity-oauth-token-unified`，没有就读 `antigravity-oauth-token`；它不读 `~/.gemini/antigravity-unified-session`，也不读 `antigravity-cli`。因此在终端或 Crossnode 弹窗里登录成功后，ACP 仍会报 `Authentication required`。Crossnode 启动 `agy acp` 前会把这一对文件复制到应用目录，额度读取则复制到隔离 `HOME`。下一条里的标记位置来自 1.5.32 / 1.6.1 的系统密钥链模式，不适用于文件凭据。
+
 2026-12-20 补录（统一 Google 会话适配，Issue #44）：本机 `agy 1.5.32` 隔离实测与 `agy 1.6.1` 反馈确认：`agy >= 1.5.28` 引入顶层 `agy login`（支持 `--no-browser` 与 `--status`）与 `agy logout`；统一 Google 会话激活时会在 `<USERPROFILE|HOME>/.gemini/antigravity-unified-session` 写入状态标记，并将 OAuth 凭据写入统一凭据槽（OS 密钥链用户名 `antigravity-unified`，如 Windows `gemini:antigravity-unified`）。隔离实测证实 `agy acp`、`agy login --status` 与 `agy -p /usage` 均直接按 `os.UserHomeDir()` 读取 `.gemini/antigravity-unified-session`（忽略 `--gemini-dir`），且统一会话激活时 `agy acp --login` 会以退出码 1 拒绝执行（`unified Google session is active; run 'agy login' to sign in again`）。Crossnode 已同步适配：`prepareAntigravityChildEnvironment` 仅将宿主的 `antigravity-unified-session` 标记镜像（并在退出登录后清理）至隔离 `HOME/.gemini/`，不暴露其他 `~/.gemini` 配置；`quota-antigravity` 静态凭据预检按统一会话标记区分 `gemini:antigravity-unified` 与 `gemini:antigravity` 并修复 Windows `cmdkey /list` 本地化表头误判；本机/远端内联登录改以 `agy login --no-browser` 为主并在旧版 `agy < 1.5.28` 上自动回退 `agy acp --login`。
 
 2026-12-12 补录。普通历史先读取 ACP `initialize` 的 `sessionCapabilities.resume`，按[会话建立协议](https://agentclientprotocol.com/protocol/v1/session-setup)选择 `session/resume` 或 `session/load`。本机隔离的 agy 1.5.27 用空会话实测返回相同 ID 及模型、模式、配置选项。未发送模型请求。分叉、历史回放隔离及模型核验保留，详见[首发优化与验证边界](AGENT_STARTUP_ROUNDS_1_2.md)。
@@ -209,9 +211,26 @@ PreToolUse 仍是执行前的权限边界。仅在 `unverified_newer` 的活动�
 - **历史回放**。只读比较最近 30 份 Antigravity 成功会话快照，修改前后 30 份自身校验及 28 对同档案比较均兼容。未改写快照。
 - **真实 CLI**。本机 agy 1.5.27 在临时目录使用调换键顺序的设置完成 ACP 初始化，设置原文未变，未创建会话或调用模型。真实新版 agy 的重复完成帧与参数组合**未实测**。
 
+### 2026-12-24 补充 · Swarm 成员续用自己的 subagent
+
+- **适配实现**。Swarm 会话的 Hook 不再整类拒绝 `send_message` 和 `manage_subagents`，改为用输入里的 `conversationId` 核对 `brain/<父会话>/.system_generated/subagents/<子会话>.json`。`Recipient` 为 `parent`、自己的父会话或自己的后代时放行，`ConversationIds` 必须都是后代；`list` 和 `kill_all` 不带 ID，直接放行。`define_subagent` 仍禁用。
+- **历史回放**。只读核对本机 crossnode 目录的真实调用：发给父会话 438 次、字面 `parent` 3 次、发给后代 12 次、`manage_subagents` 指向后代 12 次，都会放行；另有 3 次指向 brain 目录里不存在的 ID，会被拒绝。
+- **隔离单测**。双向用例见 `tests/swarm-host-mcp-guards.test.ts`。真实 Swarm worker **未实测**。
+
 ### 2026-12-13 补充 · 版本后缀与 ACP 配置选项
 
 - **文档依据**。按 [SemVer](https://semver.org/) 比较 1.4.0 的启动下限及 1.5.0 的插话下限。预发布版本低于同号正式版，构建元数据不影响排序。会话、账号、目录沿用同一分类，保留原始版本字符串。
 - **适配实现**。按 [ACP 会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options) 展开一层模型和推理档位分组。计划模式的能力判断和发送共用模式选择逻辑。仅提供 `configOptions` 时使用实际通告的 `configId` 和字符串 `value`。双通告时，已验证版本沿用 `session/set_mode`，新版本优先使用模式选择器。未通告所选模式或切换回包显示其他模式时，不发送本轮消息。
 - **隔离单测**。`tests/antigravity-runtime.test.ts` 和 `tests/antigravity-model-catalog.test.ts` 覆盖版本后缀、插话阈值、账号、目录、计划模式往返与拒绝路径。`tests/acp-config-options.test.ts` 覆盖 Antigravity、Grok、MiniMax 共用的分组解析。
 - **真实 CLI**。Windows agy 1.5.27 隔离初始化通过。带预发布或构建后缀的新版本、仅通告模式选择器及分组目录的真实服务端均未实测。
+
+### 2026-12-26 补充 · 原生步骤清单 `update_steps` 实测与五态对齐
+
+- **本机实测**（Windows，`agy 1.5.32`，`agy acp` 真实模型回合）：
+  - Antigravity 调用内置 `update_steps` 时，ACP `session/update` 发送的是 `sessionUpdate: "tool_call"` 与 `sessionUpdate: "tool_call_update"`（`name: "update_steps"`，`title: "Run update_steps"`，`args.steps` / `rawInput.steps` 为 `[{ title, status }]`），而**不会**发出 `sessionUpdate: "plan"`；
+  - 实测状态值覆盖 `pending`、`in_progress`、`done`、`skipped`、`failed` 五态（并允许并行多条 `in_progress`）。
+- **Crossnode 适配**：
+  - `packages/contracts/src/plan.ts` 同时解析 Antigravity `update_steps` 工具帧与 ACP `sessionUpdate: "plan"`，过滤 `crossnode.replay === true` 的历史重放帧，并将 `PlanStatus` 扩展为 `pending | in_progress | completed | skipped | failed`（`done` 映射为 `completed`，`skipped` 计入已终结状态）；
+  - `lib-steps.ts`、`session-live-work.ts` 与 `session-recovery.ts` 同步隐藏 `update_steps` 步骤行并将其纳入无副作用只读白名单；
+  - 主会话中 `update_steps` 按当前请求生命周期展示在输入框上方托盘：运行中展开，结束后折叠为单行，新一轮发送时自动退场。
+

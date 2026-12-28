@@ -138,9 +138,12 @@ export function commandActivity(profile: CommandProfile | undefined): SessionAct
   return 'running_command';
 }
 
+const normalizeToolName = (name: string): string =>
+  name.replace(/^mcp__crossnode__/, '').replace(/^crossnode__/, '').replace(/^crossnode_/, '');
+
 function toolActivity(name: unknown): ActivityHint | undefined {
   if (typeof name !== 'string') return;
-  const tool = name.replace(/^mcp__crossnode__/, '').replace(/^crossnode__/, '').replace(/^crossnode_/, '');
+  const tool = normalizeToolName(name);
   if (
     [
       'files_read',
@@ -156,14 +159,31 @@ function toolActivity(name: unknown): ActivityHint | undefined {
       'workspace_info',
       'changes_get',
       'commands_output',
+      'Read',
+      'NotebookRead',
+      'LS',
     ].includes(tool)
   )
     return activityHint('reading', 'native', tool);
   if (
-    ['files_search', 'git_status', 'git_diff'].includes(tool) ||
-    ['WebSearch', 'WebFetch'].includes(tool)
+    [
+      'files_search',
+      'git_status',
+      'git_diff',
+      'Glob',
+      'Grep',
+      'ToolSearch',
+      'WebSearch',
+      'WebFetch',
+      'web_search',
+      'web_fetch',
+    ].includes(tool)
   )
     return activityHint('searching', 'native', tool);
+  if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'ApplyPatch'].includes(tool))
+    return activityHint('editing', 'native', tool);
+  if (['Bash', 'PowerShell'].includes(tool))
+    return activityHint('running_command', 'native', tool);
   if (['browser_snapshot', 'browser_screenshot', 'visual_capture'].includes(tool))
     return activityHint('browsing', 'native', tool);
   // Mutations and commands may still need approval. Their active phase comes from the Host.
@@ -185,6 +205,54 @@ function toolActivity(name: unknown): ActivityHint | undefined {
     ].includes(tool)
   )
     return activityHint('waiting_model');
+}
+
+function claudeStreamingToolActivity(name: unknown): ActivityHint {
+  const tool = typeof name === 'string' ? normalizeToolName(name) : '';
+  if (
+    [
+      'changes_apply',
+      'changes_restore',
+      'changes_preview',
+      'artifacts_save',
+      'Write',
+      'Edit',
+      'MultiEdit',
+      'NotebookEdit',
+    ].includes(tool)
+  )
+    return activityHint('editing', 'native', tool);
+  if (['commands_exec', 'commands_start', 'Bash', 'PowerShell'].includes(tool))
+    return activityHint('running_command', 'native', tool);
+  if (
+    [
+      'browser_action',
+      'browser_batch',
+      'browser_eval',
+      'browser_emulate',
+      'browser_navigate',
+      'browser_snapshot',
+      'browser_screenshot',
+      'visual_capture',
+    ].includes(tool)
+  )
+    return activityHint('browsing', 'native', tool);
+  const mapped = toolActivity(name);
+  if (mapped && mapped.phase !== 'waiting_model') return mapped;
+  return activityHint('responding', 'native', tool || null);
+}
+
+/** The work an open call stands for, by the tool's name alone. Unknown names say nothing. */
+export function namedToolActivity(name: string): ActivityHint | undefined {
+  const tool = normalizeToolName(name);
+  // These follow a command or a page that is already in hand.
+  if (tool.startsWith('commands_')) return activityHint('running_command', 'native', tool);
+  if (tool.startsWith('browser_') || ['WebSearch', 'WebFetch'].includes(tool)) return activityHint('browsing', 'native', tool);
+  if (['read_file', 'view_file'].includes(tool)) return activityHint('reading', 'native', tool);
+  if (['write_file', 'write_to_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content'].includes(tool))
+    return activityHint('editing', 'native', tool);
+  const hint = claudeStreamingToolActivity(name);
+  return hint.phase === 'responding' ? undefined : hint;
 }
 
 /** Structured provider protocol facts only. No reasoning text or tool input enters the result. */
@@ -240,10 +308,18 @@ export function nativeSessionActivity(
       (params.event === 'awaiting_subagents' || params.event === 'awaiting_generated_images')
     )
       return activityHint('finishing', 'lifecycle');
+    if (native.method === 'crossnode/pi') {
+      if (params.event === 'compaction_started') return activityHint('compacting_context', 'lifecycle');
+      if (params.event === 'compaction_finished' || params.event === 'retry_scheduled')
+        return activityHint('waiting_model', 'lifecycle');
+    }
     if (native.method === 'session/update') {
       const update = record(params.update);
       if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate)) {
         if (['completed', 'failed'].includes(update.status)) return activityHint('waiting_model');
+        // Tool events of Pi and ZCode carry a name but no ACP kind.
+        if ((provider === 'pi' || provider === 'zcode') && update.kind === undefined)
+          return toolActivity(update.name) ?? activityHint('waiting_model');
         const phase = update.kind === 'read' ? 'reading' : update.kind === 'edit' ? 'editing' :
           update.kind === 'execute' ? 'running_command' : 'waiting_model';
         return activityHint(phase);
@@ -279,25 +355,44 @@ export function nativeSessionActivity(
       const event = record(native.event),
         block = record(event.content_block),
         delta = record(event.delta);
-      if (
-        (event.type === 'content_block_start' && block.type === 'thinking') ||
-        (event.type === 'content_block_delta' && delta.type === 'thinking_delta')
-      )
-        return activityHint('thinking');
-      if (event.type === 'content_block_delta' && delta.type === 'text_delta')
-        return activityHint('responding');
-      if (event.type === 'content_block_stop' || event.type === 'message_stop')
-        return activityHint('waiting_model');
+      if (event.type === 'content_block_start') {
+        if (block.type === 'thinking' || block.type === 'redacted_thinking')
+          return activityHint('thinking');
+        if (block.type === 'text') return activityHint('responding');
+        if (block.type === 'tool_use' || block.type === 'server_tool_use')
+          return claudeStreamingToolActivity(block.name);
+      }
+      if (event.type === 'content_block_delta') {
+        if (delta.type === 'thinking_delta' || delta.type === 'signature_delta')
+          return activityHint('thinking');
+        if (delta.type === 'text_delta' || delta.type === 'citations_delta')
+          return activityHint('responding');
+        if (delta.type === 'compaction_delta')
+          return activityHint('compacting_context', 'lifecycle');
+        if (delta.type === 'input_json_delta') return undefined;
+      }
+      if (event.type === 'message_stop') return activityHint('waiting_model');
     }
+    if (native.type === 'system') {
+      if (native.subtype === 'thinking_tokens') return activityHint('thinking');
+      if (native.subtype === 'status') {
+        if (native.status === 'compacting') return activityHint('compacting_context', 'lifecycle');
+        if (native.status === 'requesting') return activityHint('waiting_model');
+      }
+      if (native.subtype === 'compact_boundary') return activityHint('waiting_model');
+    }
+    if (native.type === 'tool_progress') return claudeStreamingToolActivity(native.tool_name);
     if (native.type === 'assistant' && Array.isArray(native.message?.content)) {
       const blocks = native.message.content;
-      const tool = blocks.find((b: any) => b.type === 'tool_use');
+      const tool = blocks.find((b: any) => b?.type === 'tool_use' || b?.type === 'server_tool_use');
       if (tool) return toolActivity(tool.name);
-      if (blocks.some((b: any) => b.type === 'text' && b.text)) return activityHint('responding');
+      if (blocks.some((b: any) => b?.type === 'text' && b.text)) return activityHint('responding');
+      if (blocks.some((b: any) => b?.type === 'thinking' || b?.type === 'redacted_thinking'))
+        return activityHint('thinking');
     }
     if (
       native.type === 'user' &&
-      native.message?.content?.some?.((b: any) => b.type === 'tool_result')
+      native.message?.content?.some?.((b: any) => b?.type === 'tool_result')
     )
       return activityHint('waiting_model');
   }

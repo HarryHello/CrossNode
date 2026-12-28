@@ -147,6 +147,20 @@ import type {
 import type { ExtensionRegistry } from '../../extensions/src/registry.ts';
 import type { ManagedExtensions } from '../../coordinator/src/extensions.ts';
 import type { SkillInstalls } from '../../coordinator/src/skill-installs.ts';
+import type { PluginInfo } from '../../coordinator/src/plugins.ts';
+import type {
+  PluginMarketEntry,
+  PluginMarketListResult,
+  PluginMarketPreviewResult,
+  PluginMarketSourceInfo,
+} from '../../coordinator/src/plugin-market.ts';
+export type {
+  PluginInfo,
+  PluginMarketEntry,
+  PluginMarketListResult,
+  PluginMarketPreviewResult,
+  PluginMarketSourceInfo,
+};
 import type { TeamService } from '../../coordinator/src/team-service.ts';
 import type { TeamStore } from '../../teams/src/store.ts';
 import type { AppearanceStore } from '../../teams/src/appearance.ts';
@@ -340,6 +354,7 @@ type KnownResults = {
   'conversations.changes_summary': ReturnType<Conversations['changesSummary']>;
   'conversations.changes_detail': ReturnType<Conversations['changesDetail']>;
   'conversations.unread_counts': Array<{ project_id: string; unread: number; attention: number }>;
+  'conversations.activity': Array<{ session_id: string; phase: string; tool: string | null }>;
   'conversations.interject': ConversationInterjection;
   'conversations.interjections': ConversationInterjection[];
   'conversations.interjection.get': ConversationInterjection;
@@ -348,6 +363,8 @@ type KnownResults = {
   'conversations.interjection.pause': ConversationInterjection;
   'conversations.interjection.edit': ConversationInterjection;
   'conversations.interjection.send_now': ConversationInterjection;
+  'conversations.interjection.flush': { sent: number; interrupted: boolean };
+  'conversations.interjection.take_back': ConversationInterjection[];
   'conversations.list': Conversation[];
   'conversations.list_deleted': Conversation[];
   'conversations.list_archived': Conversation[];
@@ -488,6 +505,18 @@ type KnownResults = {
   'skills.install_cancel': ReturnType<SkillInstalls['cancel']>;
   'skills.open_login': Awaited<ReturnType<SkillInstalls['openLogin']>>;
   'skills.installs': ReturnType<SkillInstalls['list']>;
+  'plugins.list': PluginInfo[];
+  'plugins.install': PluginInfo;
+  'plugins.create': PluginInfo;
+  'plugins.set_enabled': PluginInfo;
+  'plugins.reload': PluginInfo;
+  'plugins.update': PluginInfo;
+  'plugins.remove': { id: string; removed: true };
+  'plugins.call': unknown;
+  'plugins.market.source.get': PluginMarketSourceInfo;
+  'plugins.market.source.set': PluginMarketSourceInfo;
+  'plugins.market.list': PluginMarketListResult;
+  'plugins.market.preview': PluginMarketPreviewResult;
   'extensions.get': ReturnType<ExtensionRegistry['get']>;
   'extensions.list': ReturnType<ExtensionRegistry['list']>;
   'extensions.update': ReturnType<ExtensionRegistry['update']>;
@@ -522,6 +551,9 @@ type KnownResults = {
   'conversations.mcp.reload':ConversationMcpReloadResult;
   'conversations.mcp.reload.get':ConversationMcpReloadResult;
   'subagents.list': ReturnType<NativeSubagents['list']>;
+  'subagents.swarm.get': ReturnType<NativeSubagents['swarmOverview']>;
+  'subagents.turn.get': ReturnType<NativeSubagents['turn']>;
+  'subagents.family.get': ReturnType<NativeSubagents['family']>;
   'subagents.get': ReturnType<NativeSubagents['get']>;
   'subagents.stop': Awaited<ReturnType<NativeSubagents['stop']>>;
   'operations.lookup': {

@@ -256,11 +256,22 @@ const startupPhases = new Set([
   'configuring_permissions','reusing_runtime','waiting_model',
 ]);
 
+const statusReceipts = new Set(['message_usage', 'retry_scheduled', 'compaction_started', 'compaction_finished']);
+
 export function isStartupProgress(event: SessionEvent) {
   if (event.kind === 'session.preparation') return true;
   if (event.kind !== 'session.activity') return false;
   const activity = asRecord(event.payload);
   return activity?.source === 'lifecycle' && startupPhases.has(String(activity.phase));
+}
+
+/**
+ * What a subagent reports about itself. It is recorded with the turn that launched it, but only the
+ * subagent views show it, and they follow the project stream.
+ */
+export function isSubagentEvent(event: { payload?: unknown }): boolean {
+  const method = asRecord(asRecord(event.payload)?.native)?.method;
+  return method === 'crossnode/subagent' || method === 'crossnode/subagentEvent';
 }
 
 export function extractLiveTextDelta(
@@ -275,6 +286,14 @@ export function extractLiveTextDelta(
   if (isStartupProgress(event) || event.kind === 'runtime.reused' || codexTransportNotice(event) ||
       (event.kind === 'native.event' && (native?.method === 'crossnode/runtimeProgress' ||
         native?.method === 'crossnode/runtimeDecision'))) return { kind: 'ignore' };
+
+  // Nor can a subagent's own progress, which may come hundreds of times in one turn.
+  if (isSubagentEvent(event)) return { kind: 'ignore' };
+
+  // Pi and ZCode: usage, retry and compaction receipts feed the status line only.
+  if ((native?.method === 'crossnode/pi' || native?.method === 'crossnode/zcode') &&
+      statusReceipts.has(String(asRecord(native.params)?.event)))
+    return { kind: 'ignore' };
 
   // Antigravity: session/update chunks, tool updates, and thoughts.
   if (native?.method === 'session/update') {

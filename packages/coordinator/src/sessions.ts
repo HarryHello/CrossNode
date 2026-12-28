@@ -52,9 +52,10 @@ import { agentEnvironment } from '../../agent-host/src/runtime-settings.ts';
 import { nativeAgentEnvironment } from '../../agent-host/src/native-config.ts';
 import { dshNativeResolutionOptions } from '../../agent-host/src/dsh-native.ts';
 import type { AgentProfiles } from './agent-profiles.ts';
-import { previewAgentProfile, sameRuntimeAfterCodexUpdate } from './agent-runtime.ts';
+import { historyLiveCompatible, previewAgentProfile, sameRuntimeAfterCodexUpdate, withSwarmControls } from './agent-runtime.ts';
 import { providerSupportsPlatform } from './provider-capabilities.ts';
 import { buildResumeCompatibility, compareRuntimeCompatibility, explicitDshProviderChange } from './runtime-compatibility.ts';
+import type { RuntimeCompatibilityResult } from './runtime-compatibility.ts';
 import { readRuntimeResumeEvidence } from './runtime-compatibility-reader.ts';
 import type { AgentRuntimeSnapshot } from './agent-runtime.ts';
 import { normalizeDshEvent, releaseDshLease } from '../../agent-host/src/dsh.ts';
@@ -91,22 +92,25 @@ import type { ActivityHint, SessionActivity, NativeActivityState } from './sessi
 import { ApprovalAwareClock } from './approval-clock.ts';
 import { ConversationRuntimes, verifyLocalRuntimeStopped, verifyRemoteRuntimeStopped } from './conversation-runtimes.ts';
 import type { RetainedDurableRuntime } from './conversation-runtimes.ts';
-import { classifySessionInterruption, deriveNativeRecoveryEffects, evaluateSessionRecovery } from './session-recovery.ts';
+import { classifySessionInterruption, deriveNativeRecoveryEffects, evaluateSessionRecovery, nativeIdentityConflict } from './session-recovery.ts';
 import type { InterruptedSessionRecovery, RecoveryOperation } from './session-recovery.ts';
 import { RemoteRuntimeFileError } from './remote-runtime-files.ts';
 import { runtimeFailure, runtimeFailurePhase } from '../../agent-host/src/runtime-failure.ts';
 import { RemoteRuntimeBundles } from './remote-runtime-bundles.ts';
 import { readRuntimeTransportDiagnostic } from './runtime-transport-loss.ts';
-import { conversationForkSourceAllowed, sessionForkAnchor } from './session-fork.ts';
+import { conversationForkSourceAllowed, interruptedFork, sessionForkAnchor } from './session-fork.ts';
 import { isOriginalBranchMaterialization } from './conversation-branches.ts';
 import type { NativeForkSpec } from '../../agent-host/src/native-fork.ts';
 import { compactReceiptSchema, compactReceiptDashboardUpdate } from '../../agent-host/src/compact-receipt.ts';
 import { estimateTokensForText } from './context-breakdown.ts';
+import { loadsProjectRulesItself, projectRulesContext } from './project-rules.ts';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 
 export interface RecordedTurnContextHints {
   memory_injected: boolean;
   memory_tokens: number;
+  /** Rule files attached to this turn; empty when the CLI loads them itself. */
+  project_rules?: Array<{ path: string; tokens: number }>;
   extensions_prompt_tokens: number;
   preamble_tokens: number;
   attachment_tokens: number;
@@ -234,11 +238,20 @@ function compatibilityChanges(fields: string[]) {
           if (/executable/.test(field)) return 'Agent 程序位置';
           if (/profile_id|provider/.test(field)) return 'Agent 档案';
           if (/inference|model|reasoning/.test(field)) return '模型参数';
+          if (/\.dsh(\.|$)/.test(field)) return 'DSH 运行目录或配置';
           return '运行设置';
         }),
       ),
     ].join('、') || '运行配置'
   );
+}
+/** A different directory has its own way back, so it is not reported as a generic change. */
+function resumeRejection(result: RuntimeCompatibilityResult, before: string, after: string) {
+  if (result.session_store === 'different')
+    return '这个会话保存在另一个账号目录。可以切回原来的 Agent 档案或目录后继续，或改用新上下文。';
+  if (result.session_store === 'unverified')
+    return '无法确认这个会话和当前 Agent 使用同一个账号目录。可以切回原来的 Agent 档案后继续，或改用新上下文。';
+  return before + compatibilityChanges(result.changed_fields) + after;
 }
 export const sessionSchema = z
   .object({
@@ -301,7 +314,6 @@ export const sessionSchema = z
     swarm_controls: swarmRuntimeControlsSchema.optional(),
     scheduling_priority: z.enum(['P0', 'P1', 'P2', 'P3']).optional(),
     swarm_id: id.optional(),
-    swarm_max_active_workers: z.number().int().min(1).max(64).optional(),
   })
   .strict();
 export type SessionInput = z.infer<typeof sessionSchema> & { request_thread_title?: true };
@@ -348,7 +360,7 @@ interface Live {
   stop_reason: string | null;
   resumeInferenceChange?: boolean;
   resumeProviderChange?: boolean;
-  resumeWebSearchChange?: boolean;
+  resumeProfileChange?: boolean;
   durableCompactDisconnected?: boolean;
   lastHostActivityCheckAt?: number;
 }
@@ -445,6 +457,7 @@ export class Sessions {
   extensions?: ManagedExtensions;
   private attachmentReader?: Artifacts;
   memoryPromptContext?: (input: {
+    conversation_id?: string | null;
     project_id: string;
     agent_profile_id?: string | null;
     read_only?: boolean;
@@ -511,6 +524,7 @@ export class Sessions {
     this.conversationRuntimes.retainedDurableRuntime=(conversationId,nodeId,directory)=>this.retainedDurableRuntime(conversationId,nodeId,directory);
     this.conversationRuntimes.onDurableRuntimeRetired=record=>this.markDurableRuntimeRetired(record);
     this.conversationRuntimes.onOwnedDurableRuntimeStopped=record=>{this.markOwnedDurableRuntimeStopped(record);};
+    this.conversationRuntimes.onOwnedRuntimeStopped=(proof)=>this.recordOwnedRuntimeStopped(proof);
     this.conversationRuntimes.onCompactJobRegistered = (record:SessionCompactJob) => { this.registerCompactJob(record); };
     this.conversationRuntimes.referencedDurableRecords = (nodeId?: string) => {
       const rows = nodeId
@@ -651,6 +665,26 @@ export class Sessions {
            SELECT 1 FROM agent_sessions s
            WHERE s.id = session_durable_turns.session_id
              AND s.status NOT IN ('accepted','preparing','running','cancelling')
+         )`,
+    ).run(new Date().toISOString());
+    // Heal durable rows left in 'interrupted' by earlier versions whose
+    // session already completed interrupted recovery with a confirmed stop proof.
+    db.prepare(
+      `UPDATE session_durable_turns
+       SET state='retired', updated_at=?
+       WHERE state='interrupted'
+         AND EXISTS (
+           SELECT 1 FROM agent_sessions s
+           WHERE s.id = session_durable_turns.session_id
+             AND s.status = 'failed'
+             AND json_extract(s.result_json, '$.error.code') = 'SESSION_INTERRUPTED_RECOVERED'
+             AND json_extract(s.result_json, '$.interruption_recovery.stopped_reason') = 'OWNED_RUNTIME_STOPPED'
+         )
+         AND EXISTS (
+           SELECT 1 FROM session_events e
+           WHERE e.session_id = session_durable_turns.session_id
+             AND e.kind = 'session.interruption_recovered'
+             AND json_extract(e.payload_json, '$.stopped_reason') = 'OWNED_RUNTIME_STOPPED'
          )`,
     ).run(new Date().toISOString());
     db.prepare(
@@ -893,26 +927,57 @@ export class Sessions {
     return {source,native:row.native_session_id,directory:row.runtime_directory};
   }
 
-  /** Only an exact, retired head may be reused for speculative Claude startup.
-   * The native cwd is also the runtime directory and cannot be substituted. */
-  claudeHistoryTarget(conversationId:string,projectId:string,profile:AgentRuntimeSnapshot,sessionId:string) {
-    if (profile.provider!=='claude' || profile.node_id==='local') return;
+  /** Only an exact, finished head may be resumed before a message arrives (Claude, Antigravity).
+   * On a remote node its durable owner must be retired, and the native cwd is also the
+   * Claude runtime directory. Locally the native cwd is the project, so the checkout must match.
+   * A Swarm main chat qualifies only when the caller bound the same Swarm controls,
+   * which the runtime hash covers. A different model or effort still qualifies: the spare
+   * launches with the current choice. `miss` is a diagnostic code, never shown to the model. */
+  historyTarget(conversationId:string,projectId:string,profile:AgentRuntimeSnapshot,sessionId:string):
+    {source:string;native:string;directory:string;miss?:undefined} | {miss:string} {
+    if (profile.provider!=='claude' && profile.provider!=='antigravity') return {miss:'history_not_confirmed'};
+    if (profile.node_id==='local') {
+      const row=this.db.prepare(`SELECT s.*,(COALESCE(c.checkout_id,'primary')=COALESCE(t.checkout_id,'primary')
+          AND COALESCE(c.checkout_generation,1)=COALESCE(t.checkout_generation,1)) AS same_checkout
+        FROM agent_sessions s JOIN conversation_turns t ON t.id=s.id JOIN conversations c ON c.id=t.conversation_id
+        WHERE s.id=? AND c.id=? AND s.project_id=? AND c.project_id=s.project_id AND s.node_id='local'`)
+        .get(sessionId,conversationId,projectId);
+      if (!row || typeof row.runtime_directory!=='string' || !row.runtime_directory) return {miss:'history_not_confirmed'};
+      if (!row.same_checkout) return {miss:'history_checkout_changed'};
+      return this.historyHead(row,profile,sessionId,row.runtime_directory);
+    }
     const saved=this.db.prepare("SELECT record_json,binding_json FROM session_durable_turns WHERE session_id=? AND state='retired'").get(sessionId);
-    if (!saved) return;
+    if (!saved) {
+      // Compaction runs in its own job and leaves no durable turn behind.
+      const last=this.db.prepare("SELECT status,json_extract(request_json,'$.control') AS control FROM agent_sessions WHERE id=?").get(sessionId);
+      return {miss:last?.control==='compact' ? 'history_after_compact' :
+        last?.status==='failed'||last?.status==='cancelled' ? 'history_turn_not_succeeded' : 'history_not_confirmed'};
+    }
     const record=durableTurnSchema.parse(JSON.parse(String(saved.record_json)));
     if (record.session_id!==sessionId || record.conversation_id!==conversationId ||
-        record.project_id!==projectId || record.node_id!==profile.node_id) return;
+        record.project_id!==projectId || record.node_id!==profile.node_id) return {miss:'history_not_confirmed'};
     const {row,binding}=this.durableBinding(record);
     this.assertDurableBinding(record,saved.binding_json,binding);
-    const previous=JSON.parse(String(row.agent_profile_json));
+    const target=this.historyHead(row,profile,sessionId,record.runtime_directory);
+    if (target.miss===undefined && this.retainedDurableRuntime(conversationId,profile.node_id,record.runtime_directory))
+      return {miss:'history_runtime_busy'};
+    return target;
+  }
+
+  private historyHead(row:Record<string,unknown>,profile:AgentRuntimeSnapshot,source:string,directory:string):
+    {source:string;native:string;directory:string;miss?:undefined} | {miss:string} {
+    const previous=JSON.parse(String(row.agent_profile_json ?? 'null'));
     const request=JSON.parse(String(row.request_json));
-    if (row.status!=='succeeded' || row.provider!=='claude' || previous?.profile_id!==profile.profile_id ||
-        !previous?.runtime_hash || previous.runtime_hash!==profile.runtime_hash || request.control || request.fork_from ||
-        request.materialized_fork || request.native_goal || typeof row.native_session_id!=='string' ||
-        !row.native_session_id || row.native_session_id.length>200 || previous.runtime?.swarm ||
-        this.retainedDurableRuntime(conversationId,profile.node_id,record.runtime_directory) ||
-        [...this.live.values()].some(s=>s.runtimeDirectory===record.runtime_directory)) return;
-    return {source:sessionId,native:row.native_session_id,directory:record.runtime_directory};
+    if (request.control==='compact') return {miss:'history_after_compact'};
+    if (row.status!=='succeeded') return {miss:'history_turn_not_succeeded'};
+    if (row.provider!==profile.provider || previous?.profile_id!==profile.profile_id ||
+        !previous?.runtime_hash || !historyLiveCompatible(previous,profile)) return {miss:'history_config_changed'};
+    if (request.control || request.fork_from || request.materialized_fork || request.native_goal)
+      return {miss:'history_special_turn'};
+    if (typeof row.native_session_id!=='string' || !row.native_session_id || row.native_session_id.length>200)
+      return {miss:'history_not_confirmed'};
+    if ([...this.live.values()].some(s=>s.runtimeDirectory===directory)) return {miss:'history_runtime_busy'};
+    return {source,native:row.native_session_id,directory};
   }
 
   retainedDurableRuntime(conversationId:string,nodeId:string,directory:string):RetainedDurableRuntime|undefined {
@@ -1101,6 +1166,13 @@ export class Sessions {
     if (!row) return;
     const raw = JSON.parse(String(row.payload_json)), hint = recordedSessionActivity(raw);
     if (hint) return {...hint, updated_at: String(row.created_at)};
+  }
+  /** What a running session reports, without building its whole record. */
+  currentActivity(sessionId: string): SessionActivity | undefined {
+    const live = this.live.get(sessionId)?.activity;
+    if (live) return live;
+    const row = this.db.prepare('SELECT status FROM agent_sessions WHERE id=?').get(sessionId);
+    return row?.status === 'running' ? this.persistedActivity(sessionId) : undefined;
   }
   private restoredDurableActivity(sessionId: string): NativeActivityState {
     const cached = this.recoveredActivities.get(sessionId);
@@ -1946,13 +2018,17 @@ export class Sessions {
       .all(...values, limit);
     return rows.map((r) => this.get(String(r.id)));
   }
-  events(id: string, after: number, limit: number, latest = false, excludeKinds?: string[]) {
+  events(id: string, after: number, limit: number, latest = false, excludeKinds?: string[], streamEvents: 'all' | 'usage' = 'all', excludeSubagents = false) {
     const exists = this.db.prepare('SELECT 1 FROM agent_sessions WHERE id=?').get(id);
     if (!exists) fail('NOT_FOUND', 'Session not found.');
     const excluded = excludeKinds?.filter((kind) => kind.length > 0) ?? [];
-    const filter = excluded.length
+    const filter = (excluded.length
       ? ` AND kind NOT IN (${excluded.map(() => '?').join(',')})`
-      : '';
+      : '') + (streamEvents === 'usage'
+      ? " AND (kind<>'stream.event' OR json_extract(payload_json,'$.native.event.type') IN ('message_start','message_delta','message_stop'))"
+      : '') + (excludeSubagents
+      ? " AND COALESCE(json_extract(payload_json,'$.native.method'),'') NOT IN ('crossnode/subagent','crossnode/subagentEvent')"
+      : '');
     const rows = this.db
       .prepare(
         'SELECT * FROM session_events WHERE session_id=? AND seq>?' +
@@ -1970,38 +2046,40 @@ export class Sessions {
       created_at: String(r.created_at),
     }));
   }
-  /** Cheap display eligibility. Reads neither processes nor provider files. */
+  /** Cheap display eligibility. Reads neither processes nor provider files. An available
+   * context may still carry a reason, which only tells the owner what stays unconfirmed. */
   recoveryEligibility(id: string): { available: boolean; reason?: string } {
     const row = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(id);
     if (!row || row.status !== 'unknown') return { available: false, reason: 'session_not_unknown' };
     const result = row.result_json ? JSON.parse(String(row.result_json)) : {};
     const restarted = result.interrupted_by_restart === true ||
       (result.error?.code === 'STATE_UNKNOWN' && result.error?.message === 'Coordinator restarted. No automatic model replay was attempted.');
-    if (classifySessionInterruption(result, restarted) === 'unclassified')
-      return { available: false, reason: 'interruption_unclassified' };
-    if (row.native_session_id && row.runtime_directory) return { available: true };
-    if (this.interruptedCompactParent(row)) return { available: true };
+    if (nativeIdentityConflict(result)) return { available: false, reason: 'native_identity_conflict' };
+    const available = classifySessionInterruption(result, restarted) === 'unclassified'
+      ? { available: true, reason: 'interruption_unclassified' } : { available: true };
+    if (row.native_session_id && row.runtime_directory) return available;
+    if (this.interruptedResumeParent(row)) return available;
+    if (interruptedFork(this.db, id)) return available;
     // A queued send that never entered a provider can still retain its known
     // parent. The ordinary send path follows that same-chat resume_from link.
     const request = JSON.parse(String(row.request_json));
     if (result.model_started === false && typeof request.resume_from === 'string') {
       const parent = this.db.prepare('SELECT native_session_id,runtime_directory,status FROM agent_sessions WHERE id=?').get(request.resume_from);
       if (parent?.native_session_id && parent.runtime_directory && ['succeeded', 'failed', 'cancelled'].includes(String(parent.status)))
-        return { available: true };
+        return available;
     }
     return { available: false, reason: 'native_context_unavailable' };
   }
 
-  /** A control round can lose its result before receiving the reused CLI's ID.
+  /** A round can lose its result before receiving the reused CLI's ID.
    * Only its already accepted, same-branch resume binding supplies that identity;
    * this does not establish that compaction or any model work completed.
    */
-  private interruptedCompactParent(row: Record<string, unknown>) {
+  private interruptedResumeParent(row: Record<string, unknown>) {
     if (row.native_session_id || !['claude', 'codex', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok', 'pi'].includes(String(row.provider))) return null;
     try {
       const request = JSON.parse(String(row.request_json));
-      if (request.control !== 'compact' || typeof request.resume_from !== 'string' || request.fork_from)
-        return null;
+      if (typeof request.resume_from !== 'string' || request.fork_from) return null;
       const parent = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(request.resume_from);
       if (!parent?.native_session_id || !parent.runtime_directory ||
           !['succeeded', 'failed', 'cancelled'].includes(String(parent.status)) ||
@@ -2013,11 +2091,11 @@ export class Sessions {
         return null;
       const previous = this.resumeSnapshot(String(parent.id), JSON.parse(String(parent.agent_profile_json)));
       const current = this.resumeSnapshot(String(row.id), JSON.parse(String(row.agent_profile_json)));
-      if (!compareRuntimeCompatibility(previous, current, { allowInferenceChange: true }).compatible)
+      if (!compareRuntimeCompatibility(previous, current, { allowInferenceChange: true, allowProfileChange: !request.control }).compatible)
         return null;
       const target = this.db.prepare('SELECT id,conversation_id,sequence,kind,context_reset,context_json FROM conversation_turns WHERE id=?').get(String(row.id));
       const source = this.db.prepare('SELECT id,conversation_id,sequence,kind,context_reset,context_json FROM conversation_turns WHERE id=?').get(String(parent.id));
-      if (!target || !source || target.kind !== 'compact' || target.context_reset ||
+      if (!target || !source || target.context_reset || (target.kind === 'compact') !== (request.control === 'compact') ||
           source.conversation_id !== target.conversation_id || Number(source.sequence) >= Number(target.sequence))
         return null;
       const context = JSON.parse(String(target.context_json));
@@ -2033,6 +2111,116 @@ export class Sessions {
       if (turns.some(turn => segment.has(String(turn.id)) && turn.context_reset)) return null;
       return { parent, source, target, branch: branch ?? null, path: ids };
     } catch { return null; }
+  }
+
+  private sameRuntimeDirectory(left: unknown, right: unknown): boolean {
+    if (typeof left !== 'string' || typeof right !== 'string' || !left || !right) return false;
+    return process.platform === 'win32'
+      ? path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase()
+      : path.resolve(left) === path.resolve(right);
+  }
+
+  private recordOwnedRuntimeStopped(proof: {
+    session_id: string;
+    node_id: string;
+    provider: string;
+    runtime_directory: string;
+    lease_sha256: string;
+  }): boolean {
+    try {
+      if (!/^[a-f0-9]{64}$/.test(proof.lease_sha256)) return false;
+      const row = this.db
+        .prepare('SELECT status,node_id,provider,runtime_directory FROM agent_sessions WHERE id=?')
+        .get(proof.session_id);
+      if (
+        !row ||
+        String(row.node_id) !== proof.node_id ||
+        String(row.provider) !== proof.provider ||
+        !this.sameRuntimeDirectory(row.runtime_directory, proof.runtime_directory)
+      )
+        return true;
+      if (['succeeded', 'failed', 'cancelled'].includes(String(row.status))) return true;
+      const existing = this.db
+        .prepare(
+          "SELECT 1 FROM session_events WHERE session_id=? AND kind='session.runtime_stopped' AND json_extract(payload_json,'$.lease_sha256')=? LIMIT 1",
+        )
+        .get(proof.session_id, proof.lease_sha256);
+      if (existing) return true;
+      this.event(proof.session_id, 'session.runtime_stopped', {
+        confirmed_stop: true,
+        lease_sha256: proof.lease_sha256,
+        provider: proof.provider,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Cleanup ran to its end and nothing recorded an unconfirmed termination. */
+  private cleanedWithoutDoubt(id: string, resultJson: unknown): boolean {
+    const result = resultJson ? JSON.parse(String(resultJson)) : {};
+    if (result?.cleanup_unconfirmed === true || result?.error?.code === 'RUNTIME_TERMINATION_UNCONFIRMED') return false;
+    if (!this.db.prepare("SELECT 1 FROM session_events WHERE session_id=? AND kind='session.cleaned_up' LIMIT 1").get(id))
+      return false;
+    return !this.db
+      .prepare(
+        "SELECT 1 FROM session_events WHERE session_id=? AND (kind='cleanup.incomplete' OR json_extract(payload_json,'$.error.code')='RUNTIME_TERMINATION_UNCONFIRMED' OR json_extract(payload_json,'$.native.code')='RUNTIME_TERMINATION_UNCONFIRMED') LIMIT 1",
+      )
+      .get(id);
+  }
+
+  private legacyCleanedRecoverySnapshot(
+    id: string,
+  ): { eligible: false } | {
+    eligible: true;
+    status: string;
+    updated_at: string;
+    max_seq: number;
+    event_count: number;
+  } {
+    const row = this.db
+      .prepare('SELECT rowid,id,status,node_id,provider,runtime_directory,result_json,created_at,updated_at FROM agent_sessions WHERE id=?')
+      .get(id);
+    if (!row || String(row.node_id) !== 'local' || String(row.provider) === 'dsh') return { eligible: false };
+    const directory = typeof row.runtime_directory === 'string' ? row.runtime_directory : '';
+    if (!directory || !path.isAbsolute(directory)) return { eligible: false };
+    if (!this.cleanedWithoutDoubt(id, row.result_json)) return { eligible: false };
+    const peers = this.db
+      .prepare(
+        "SELECT rowid,id,status,runtime_directory,result_json,created_at FROM agent_sessions WHERE node_id='local' AND runtime_directory IS NOT NULL AND id<>?",
+      )
+      .all(id);
+    const targetCreatedAt = String(row.created_at ?? '');
+    const targetRowId = Number(row.rowid);
+    for (const peer of peers) {
+      if (!this.sameRuntimeDirectory(peer.runtime_directory, directory)) continue;
+      const peerStatus = String(peer.status);
+      if (['accepted', 'preparing', 'running', 'cancelling'].includes(peerStatus)) return { eligible: false };
+      if (peerStatus === 'unknown') {
+        // Consecutive interrupted turns share one directory and recover together. The process
+        // scan covers all of them, so they must not block each other once each was cleaned up.
+        if (!this.cleanedWithoutDoubt(String(peer.id), peer.result_json)) return { eligible: false };
+        continue;
+      }
+      const peerCreatedAt = String(peer.created_at ?? '');
+      const peerRowId = Number(peer.rowid);
+      if (
+        peerCreatedAt > targetCreatedAt ||
+        (peerCreatedAt === targetCreatedAt && peerRowId > targetRowId)
+      )
+        return { eligible: false };
+    }
+    const stats = this.db
+      .prepare('SELECT COUNT(*) n, COALESCE(MAX(seq),0) last FROM session_events WHERE session_id=?')
+      .get(id)!;
+    return {
+      eligible: true,
+      status: String(row.status),
+      updated_at: String(row.updated_at),
+      max_seq: Number(stats.last),
+      event_count: Number(stats.n),
+    };
   }
 
   /** Owned process verification is deliberately deferred to an explicit send. */
@@ -2061,9 +2249,34 @@ export class Sessions {
       } catch { return false; }
     };
     if (!matchesNode()) return { stopped: false, reason: 'NODE_CONFIG_CHANGED' };
-    if (result.model_started === false) return { stopped: true, reason: 'MODEL_NOT_STARTED' };
-    const confirmed = this.db.prepare("SELECT 1 FROM session_events WHERE session_id=? AND kind='session.cleaned_up' AND json_extract(payload_json,'$.confirmed_stop')=1 LIMIT 1").get(id);
-    if (confirmed) return { stopped: true, reason: 'OWNED_RUNTIME_STOPPED' };
+    const durableRow = this.db
+      .prepare("SELECT state, record_json FROM session_durable_turns WHERE session_id=? AND state<>'retired'")
+      .get(id);
+    let durableLeaseSha256: string | undefined;
+    if (durableRow) {
+      if (durableRow.state === 'pending' || durableRow.state === 'cancel_requested') {
+        return { stopped: false, reason: 'RUNTIME_STILL_RUNNING' };
+      }
+      try {
+        durableLeaseSha256 = durableTurnSchema.parse(JSON.parse(String(durableRow.record_json))).lease_sha256;
+      } catch {
+        return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
+      }
+    }
+    if (result.model_started === false && !durableRow) return { stopped: true, reason: 'MODEL_NOT_STARTED' };
+    const confirmedCleaned = this.db.prepare("SELECT 1 FROM session_events WHERE session_id=? AND kind='session.cleaned_up' AND json_extract(payload_json,'$.confirmed_stop')=1 LIMIT 1").get(id);
+    if (confirmedCleaned) return { stopped: true, reason: 'OWNED_RUNTIME_STOPPED' };
+    const stoppedProofs = this.db.prepare("SELECT payload_json FROM session_events WHERE session_id=? AND kind='session.runtime_stopped'").all(id);
+    if (stoppedProofs.some((event) => {
+      try {
+        const payload = JSON.parse(String(event.payload_json));
+        return payload?.confirmed_stop === true &&
+          payload?.provider === String(row.provider) &&
+          typeof payload?.lease_sha256 === 'string' &&
+          /^[a-f0-9]{64}$/.test(payload.lease_sha256) &&
+          (!durableLeaseSha256 || payload.lease_sha256 === durableLeaseSha256);
+      } catch { return false; }
+    })) return { stopped: true, reason: 'OWNED_RUNTIME_STOPPED' };
     const retried = await this.conversationRuntimes.retryInterruptedCleanup(id);
     if (!matchesNode()) return { stopped: false, reason: 'NODE_CONFIG_CHANGED' };
     if (retried === true) return { stopped: true, reason: 'OWNED_RUNTIME_STOPPED' };
@@ -2071,11 +2284,31 @@ export class Sessions {
     const effectiveDshHome = profile?.runtime?.swarm?.ephemeral_dsh_home ?? profile?.runtime?.dsh?.home;
     if (row.node_id !== 'local') {
       const verified = await verifyRemoteRuntimeStopped(this.nodes, { node_id: String(row.node_id), provider: String(row.provider),
-        runtime_directory: String(row.runtime_directory ?? ''), dsh_home: effectiveDshHome });
+        runtime_directory: String(row.runtime_directory ?? ''), dsh_home: effectiveDshHome,
+        ...(durableLeaseSha256 ? { expected_lease_sha256: durableLeaseSha256 } : {}) });
       return matchesNode() ? verified : { stopped: false, reason: 'NODE_CONFIG_CHANGED' };
     }
-    return verifyLocalRuntimeStopped({ node_id: 'local', provider: String(row.provider),
-      runtime_directory: String(row.runtime_directory ?? ''), dsh_home: effectiveDshHome });
+    const legacyBefore = process.platform === 'win32' && String(row.provider) !== 'dsh'
+      ? this.legacyCleanedRecoverySnapshot(id)
+      : { eligible: false as const };
+    const verified = await verifyLocalRuntimeStopped(
+      { node_id: 'local', provider: String(row.provider),
+        runtime_directory: String(row.runtime_directory ?? ''), dsh_home: effectiveDshHome },
+      legacyBefore.eligible ? { allowCleanedLegacy: true } : {},
+    );
+    if (legacyBefore.eligible && verified.stopped) {
+      if (this.live.has(id)) return { stopped: false, reason: 'RUNTIME_STILL_RUNNING' };
+      const legacyAfter = this.legacyCleanedRecoverySnapshot(id);
+      if (
+        !legacyAfter.eligible ||
+        legacyAfter.status !== legacyBefore.status ||
+        legacyAfter.updated_at !== legacyBefore.updated_at ||
+        legacyAfter.max_seq !== legacyBefore.max_seq ||
+        legacyAfter.event_count !== legacyBefore.event_count
+      )
+        return { stopped: false, reason: 'RUNTIME_OWNER_UNVERIFIED' };
+    }
+    return verified;
   }
 
   private recoveryFacts(id: string, host: Host) {
@@ -2083,16 +2316,20 @@ export class Sessions {
     if (!row || row.project_id !== host.config.workspace.id) fail('SCOPE_DENIED', '恢复会话不属于当前项目。');
     const operations = host.store.db.prepare(`SELECT o.id,o.tool,o.status,
       EXISTS(SELECT 1 FROM reconciliations r WHERE r.operation_id=o.id) reconciled
-      FROM operations o WHERE o.grant_id=? ORDER BY o.id LIMIT 10001`).all(row.grant_id);
+      FROM operations o WHERE o.grant_id=? AND o.status NOT IN ('succeeded','failed','cancelled') ORDER BY o.id LIMIT 10001`).all(row.grant_id);
     const pendingApproval = !!host.store.db.prepare(`SELECT 1 FROM approvals a JOIN operations o ON o.id=a.operation_id
       WHERE o.grant_id=? AND a.state='pending' LIMIT 1`).get(row.grant_id);
     const events = this.db.prepare('SELECT COUNT(*) n,COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) bytes,MAX(seq) last FROM session_events WHERE session_id=?').get(id)!;
-    return { row, operations, pendingApproval, events, retainedCompactContext: this.interruptedCompactParent(row) };
+    const durableTurn = this.db.prepare('SELECT state,updated_at FROM session_durable_turns WHERE session_id=?').get(id) ?? null;
+    return { row, operations, pendingApproval, events, durableTurn, retainedContext: this.interruptedResumeParent(row),
+      retainedFork: interruptedFork(this.db, id) };
   }
 
   async prepareInterruptedRecovery(id: string, host: Host, uncertainInput: boolean): Promise<PreparedSessionRecovery> {
     const eligible = this.recoveryEligibility(id);
-    if (!eligible.available) fail('SESSION_RECOVERY_REQUIRES_REVIEW', '原会话上下文需要核对后才能继续，历史记录已保留。');
+    if (!eligible.available) fail('SESSION_RECOVERY_REQUIRES_REVIEW', eligible.reason === 'native_identity_conflict'
+      ? 'Agent 曾返回另一个会话编号，无法确认哪段上下文属于这个对话。历史记录已保留，可改用新上下文继续。'
+      : '没有找到可续接的原生会话。历史记录已保留，可改用新上下文继续。');
     const stopped = await this.verifyRecoveryWorker(id);
     if (!stopped.stopped && stopped.reason === 'NODE_CONFIG_CHANGED')
       fail('SESSION_RECOVERY_REQUIRES_REVIEW', '原节点身份或运行位置发生变化，请恢复原节点配置后续接。历史记录已保留。');
@@ -2102,7 +2339,7 @@ export class Sessions {
     const facts = this.recoveryFacts(id, host), row = facts.row;
     const result = row.result_json ? JSON.parse(String(row.result_json)) : {};
     const request = JSON.parse(String(row.request_json));
-    const parent = facts.retainedCompactContext?.parent ?? (!row.native_session_id && result.model_started === false && request.resume_from
+    const parent = facts.retainedContext?.parent ?? (!row.native_session_id && result.model_started === false && request.resume_from
       ? this.db.prepare('SELECT native_session_id,runtime_directory FROM agent_sessions WHERE id=?').get(request.resume_from) : null);
     const truncated = Number(facts.events.n) > 20000 || Number(facts.events.bytes) > 32 * 1024 * 1024;
     const payloads = truncated ? [] : this.db.prepare('SELECT payload_json FROM session_events WHERE session_id=? ORDER BY seq').all(id).map(event => String(event.payload_json));
@@ -2110,8 +2347,9 @@ export class Sessions {
       status: String(op.status), reconciled: op.reconciled === 1 }));
     if (operations.length > 10000) fail('SESSION_RECOVERY_REQUIRES_REVIEW', '本轮操作记录较多，需要核对后续接，历史记录已保留。');
     const decision = evaluateSessionRecovery({ status: String(row.status), provider: String(row.provider),
-      native_session_id: String(row.native_session_id ?? parent?.native_session_id ?? '') || null,
+      native_session_id: String(row.native_session_id ?? parent?.native_session_id ?? facts.retainedFork?.native_session_id ?? '') || null,
       runtime_directory: String(row.runtime_directory ?? parent?.runtime_directory ?? '') || null,
+      native_identity_conflict: nativeIdentityConflict(result),
       interruption: classifySessionInterruption(result, result.interrupted_by_restart === true ||
         (result.error?.code === 'STATE_UNKNOWN' && result.error?.message === 'Coordinator restarted. No automatic model replay was attempted.')),
       worker: this.live.has(id) ? 'running' : 'stopped', host_operations: operations,
@@ -2121,6 +2359,12 @@ export class Sessions {
       const pending = decision.state === 'blocked' && ['worker_running', 'operation_active', 'pending_approval'].includes(decision.reason);
       fail(pending ? 'SESSION_RECOVERY_PENDING' : 'SESSION_RECOVERY_REQUIRES_REVIEW',
         pending ? '上次运行仍有命令或审批未结束，处理完成后可续接原会话。' : '上次运行存在尚未核实的操作或输入，请先核对结果；原上下文已保留。');
+    }
+    // The next message repeats this fork. Check its cut before the evidence is settled.
+    if (facts.retainedFork?.fork_from) {
+      const { session_id, boundary } = facts.retainedFork.fork_from, fork = this.forkEligibility(session_id, boundary);
+      if (!fork.allowed) fail(fork.reason === 'BUSY' ? 'SESSION_RECOVERY_PENDING' : 'SESSION_RECOVERY_REQUIRES_REVIEW',
+        `无法从原分支点重新建立会话：${fork.message} 历史记录已保留，可改用新上下文继续。`);
     }
     return { session_id: id, result_json: row.result_json === null ? null : String(row.result_json),
       updated_at: String(row.updated_at), evidence_hash: hash(canonical(facts)), recovery: decision.recovery,
@@ -2133,15 +2377,25 @@ export class Sessions {
     if (this.live.has(prepared.session_id) || hash(canonical(facts)) !== prepared.evidence_hash)
       fail('SESSION_RECOVERY_PENDING', '核对期间会话状态发生变化，请重试续接。');
     const original = prepared.result_json ? JSON.parse(prepared.result_json) : null;
-    const retained = facts.retainedCompactContext?.parent;
+    const retained = facts.retainedContext?.parent, compact = facts.retainedContext?.target.kind === 'compact';
     const recovery = { ...prepared.recovery, recovered_at: now, stopped_reason: prepared.stopped_reason,
       original_result: original,
       ...(retained ? { retained_native_context: { source_session_id: String(retained.id),
-        native_session_id: String(retained.native_session_id), provenance: 'accepted_compact_resume' } } : {}) };
-    const error = { code: 'SESSION_INTERRUPTED_RECOVERED', message: '上次运行意外中断；已核实运行停止并保留原上下文，可继续发送消息。' };
+        native_session_id: String(retained.native_session_id), provenance: compact ? 'accepted_compact_resume' : 'accepted_resume' } } : {}),
+      ...(facts.retainedFork ? { retained_fork: facts.retainedFork } : {}) };
+    const error = { code: 'SESSION_INTERRUPTED_RECOVERED', message: prepared.recovery.unconfirmed
+      ? '上次运行意外中断；已核实运行停止并保留原上下文。这条消息是否送达、部分操作是否完成未能确认，没有自动重发或重做。'
+      : '上次运行意外中断；已核实运行停止并保留原上下文，可继续发送消息。' };
+    // A compact round continues as its own context. A message keeps no identity it never
+    // confirmed; the send path follows its accepted resume_from link to the parent.
     this.db.prepare('UPDATE agent_sessions SET status=?,result_json=?,updated_at=?,native_session_id=COALESCE(native_session_id,?) WHERE id=? AND status=?').run(
       'failed', JSON.stringify({ ...original, error, interruption_recovery: recovery }), now,
-      retained?.native_session_id ?? null, prepared.session_id, 'unknown');
+      compact ? retained?.native_session_id ?? null : null, prepared.session_id, 'unknown');
+    if (prepared.stopped_reason === 'OWNED_RUNTIME_STOPPED') {
+      this.db
+        .prepare("UPDATE session_durable_turns SET state='retired',updated_at=? WHERE session_id=? AND state='interrupted'")
+        .run(now, prepared.session_id);
+    }
     this.db.prepare('INSERT INTO session_events(session_id,kind,payload_json,created_at) VALUES(?,?,?,?)').run(
       prepared.session_id, 'session.interruption_recovered', JSON.stringify({ ...prepared.recovery,
         recovered_at: now, stopped_reason: prepared.stopped_reason, original_error_code: original?.error?.code ?? null,
@@ -2556,7 +2810,7 @@ export class Sessions {
     let agentProfile: AgentRuntimeSnapshot | undefined;
     let inferenceOverride: InferenceOptions | undefined;
     let resumeProviderChange = false;
-    let resumeWebSearchChange = false;
+    let resumeProfileChange = false;
     let args: SessionInput;
     if ('agent_profile_id' in requested) {
       if (!this.profiles)
@@ -2573,17 +2827,18 @@ export class Sessions {
       const inherited = contextSource ? this.inferenceOptions.get('session', contextSource) : null;
       const previous = contextSource
         ? this.db
-            .prepare('SELECT inference_options_json FROM agent_sessions WHERE id=?')
+            .prepare('SELECT inference_options_json,agent_profile_json FROM agent_sessions WHERE id=?')
             .get(contextSource)
         : null;
+      // Saved choices belong to the profile that made them; another profile starts from its own.
+      const sameProfile = !previous?.agent_profile_json ||
+        JSON.parse(String(previous.agent_profile_json))?.profile_id === agent_profile_id;
       const previousOverride = previous?.inference_options_json
         ? inferenceOptionsSchema.parse(JSON.parse(String(previous.inference_options_json)))
         : undefined;
       const options =
-        runtime_options ?? (inherited?.revision ? inherited.options : previousOverride);
+        runtime_options ?? (!sameProfile ? undefined : inherited?.revision ? inherited.options : previousOverride);
       inferenceOverride = options;
-      resumeWebSearchChange =
-        options?.web_search !== undefined || previousOverride?.web_search !== undefined;
       const { revision, created_at, updated_at, archived_at, ...base } = profile;
       const effective = agentProfileSchema.parse({
         ...base,
@@ -2605,23 +2860,7 @@ export class Sessions {
         { ...effective, revision, created_at, updated_at, archived_at },
         this.nodes,
       );
-      if (task.swarm_controls) {
-        const swarmRuntime = { ...agentProfile.runtime, swarm: task.swarm_controls };
-        const swarmBinding = {
-          provider: agentProfile.provider,
-          node_id: agentProfile.node_id,
-          node_runtime_hash: agentProfile.node_runtime_hash,
-          executable: agentProfile.executable,
-          executable_args: agentProfile.executable_args,
-          model: agentProfile.model,
-          runtime: swarmRuntime,
-        };
-        agentProfile = {
-          ...agentProfile,
-          runtime: swarmRuntime,
-          runtime_hash: hash(canonical(swarmBinding)),
-        };
-      }
+      if (task.swarm_controls) agentProfile = withSwarmControls(agentProfile, task.swarm_controls);
       agentProfile.resume_compatibility = buildResumeCompatibility(agentProfile);
       args = sessionSchema.parse({
         ...task,
@@ -2857,10 +3096,13 @@ export class Sessions {
       const resumeNode = this.resumeNodeBinding(args, parent.node_snapshot, recordedNodeHash);
       resumeProviderChange = explicitDshProviderChange(previousProfile, agentProfile,
         'agent_profile_id' in requested ? requested.runtime_options?.model_provider : undefined);
+      // Compaction and swarm members stay bound to the profile that was authorized for them.
+      resumeProfileChange = 'agent_profile_id' in requested && !args.control && !args.swarm_id &&
+        !agentProfile?.runtime.swarm && !previousProfile?.runtime.swarm;
       const compatibility = compareRuntimeCompatibility(previousProfile, agentProfile, {
-        allowInferenceChange: 'agent_profile_id' in requested && inferenceOverride !== undefined,
+        allowInferenceChange: 'agent_profile_id' in requested,
         allowProviderChange: resumeProviderChange,
-        allowWebSearchChange: resumeWebSearchChange,
+        allowProfileChange: resumeProfileChange,
         nodes: resumeNode,
       });
       const allowExecutableUpdate =
@@ -2868,7 +3110,9 @@ export class Sessions {
         sameRuntimeAfterCodexUpdate(
           previousProfile,
           agentProfile,
-          'agent_profile_id' in requested && inferenceOverride !== undefined,
+          'agent_profile_id' in requested,
+          {},
+          resumeProfileChange,
         );
       if (
         !compatibility.compatible &&
@@ -2877,9 +3121,7 @@ export class Sessions {
       )
         fail(
           'AGENT_PROFILE_CHANGED',
-          '会话配置发生变化，无法自动续接：' +
-            compatibilityChanges(compatibility.changed_fields) +
-            '。请确认当前 Agent、账号及运行位置。',
+          resumeRejection(compatibility, '会话配置发生变化，无法自动续接：', '。请确认当前 Agent、账号及运行位置。'),
         );
       if (
         parent.project_id !== args.project_id ||
@@ -2917,10 +3159,18 @@ export class Sessions {
       }
       if ([...this.live.values()].some((s) => s.runtimeDirectory === runtimeDirectory))
         fail('BUSY', 'Another turn is using this native session runtime.');
+      const resumeHistory =
+        args.resume_from && !args.fork_from && !args.materialized_fork
+          ? { source: args.resume_from, native: parent.native_session_id, directory: runtimeDirectory }
+          : args.materialized_fork && !args.fork_from && args.provider === 'antigravity'
+            ? {
+                source: args.materialized_fork.source_session_id,
+                native: args.materialized_fork.native_session_id,
+                directory: args.materialized_fork.runtime_directory,
+              }
+            : undefined;
       if (
-        args.resume_from &&
-        !args.fork_from &&
-        !args.materialized_fork &&
+        resumeHistory &&
         agentProfile &&
         !args.control &&
         !args.native_goal
@@ -2944,7 +3194,8 @@ export class Sessions {
                 agentProfile,
                 args.native_controls,
                 'resume',
-                {source:args.resume_from,native:parent.native_session_id,directory:runtimeDirectory},args.id,
+                resumeHistory,
+                args.id,
               ) ?? runtimeDirectory;
           }
         }
@@ -3038,9 +3289,9 @@ export class Sessions {
       waiting_for_input: false,
       active_tool: false,
       stop_reason: null,
-      resumeInferenceChange: 'agent_profile_id' in requested && inferenceOverride !== undefined,
+      resumeInferenceChange: 'agent_profile_id' in requested,
       resumeProviderChange,
-      resumeWebSearchChange,
+      resumeProfileChange,
     };
     this.live.set(args.id, state);
     const submission = this.sendAdmission.get(args.id);
@@ -3164,9 +3415,6 @@ export class Sessions {
               : 'P0'),
           ...(args.swarm_id ? { swarm_id: args.swarm_id } : {}),
           ...(args.swarm_controls?.role === 'worker' ? { is_swarm_worker: true } : {}),
-          ...(args.swarm_max_active_workers !== undefined
-            ? { swarm_max_active_workers: args.swarm_max_active_workers }
-            : {}),
           ...(initialCheckoutRecord && exclusiveWrite && this.checkoutLeases
             ? {
                 checkout_physical_key: initialCheckoutRecord.physical_key,
@@ -3416,7 +3664,7 @@ export class Sessions {
       const result = compareRuntimeCompatibility(previous, current, {
         allowInferenceChange: state.resumeInferenceChange,
         allowProviderChange: state.resumeProviderChange,
-        allowWebSearchChange: state.resumeWebSearchChange,
+        allowProfileChange: state.resumeProfileChange,
         dshEvidence: evidence.previous ? { previous: evidence.previous, current: evidence.current } : undefined,
         // Recheck the confirmed revision chain now, not the pre-read decision.
         nodes: this.resumeNodeBinding(args, this.get(parentId!).node_snapshot, previous.node_runtime_hash),
@@ -3424,9 +3672,7 @@ export class Sessions {
       if (!result.compatible)
         fail(
           'AGENT_PROFILE_CHANGED',
-          '当前会话的调用配置已改变：' +
-            compatibilityChanges(result.changed_fields) +
-            '。尚未启动模型，请确认后重试或选择新上下文。',
+          resumeRejection(result, '当前会话的调用配置已改变：', '。尚未启动模型，请确认后重试或选择新上下文。'),
         );
       // Only persist independently verified historical evidence.
       if (evidence.previous) {
@@ -4005,8 +4251,17 @@ export class Sessions {
               agent_profile_id: agentProfile?.profile_id ?? null,
               read_only: turnGrant.permission_mode === 'read_only',
               swarm_role: turnGrant.swarm?.role ?? 'none',
+              conversation_id: conversationId ?? null,
             })
           : '';
+      // Like the memory index, this opens a new native history; a resumed or forked one already has it.
+      const projectRules =
+        !resume && !fork && args.control !== 'compact' && !loadsProjectRulesItself(args.provider, agentCwdIsWorkspace)
+          ? await host.checkouts.resolveContext(undefined, boundCheckoutId)
+              .then((context) => projectRulesContext(context.files))
+              .catch(() => undefined)
+          : undefined;
+      const openingContext = (projectRules?.text ?? '') + memoryContext;
       if (agentProfile && (conversationId || args.native_controls || args.provider === 'antigravity' || args.provider === 'minimax' || args.provider === 'zcode' || args.provider === 'grok' || args.provider === 'pi')) {
         // Native team jobs need the same owned control channel as ordinary chats.
         // A job-only runtime is closed after this run; it never becomes another conversation.
@@ -4022,12 +4277,16 @@ export class Sessions {
           agentProfile.runtime.subagent_policy,
           agentProfile.runtime.swarm,
         );
+        const extensionPromptOptions = {
+          canInstallSkills: agentProfile.runtime.swarm?.role !== 'worker',
+        };
         const extensionPrompt = extensionSnapshot
-          ? this.extensions!.prompt(extensionSnapshot, extensionChanges)
+          ? this.extensions!.prompt(extensionSnapshot, extensionChanges, extensionPromptOptions)
           : '';
         this.recordTurnContextHints(args.id, {
           memory_injected: Boolean(memoryContext),
           memory_tokens: memoryContext ? estimateTokensForText(memoryContext) : 0,
+          project_rules: projectRules?.files ?? [],
           extensions_prompt_tokens: extensionPrompt ? estimateTokensForText(extensionPrompt) : 0,
           preamble_tokens: estimateTokensForText(permissionContext + subagentPolicyContext),
           attachment_tokens:
@@ -4050,7 +4309,7 @@ export class Sessions {
             subagentPolicyContext +
             attachmentPrompt +
             extensionPrompt +
-            memoryContext,
+            openingContext,
           images,
           ...(audio.length ? { audio } : {}),
           ...(embeddedContexts.length ? { embeddedContexts } : {}),
@@ -4173,8 +4432,12 @@ export class Sessions {
               args.prompt +
               permissionContext +
               attachmentPrompt +
-              (extensionSnapshot ? this.extensions!.prompt(extensionSnapshot, extensionChanges) : '') +
-              memoryContext,
+              (extensionSnapshot
+                ? this.extensions!.prompt(extensionSnapshot, extensionChanges, {
+                    canInstallSkills: agentProfile?.runtime.swarm?.role !== 'worker',
+                  })
+                : '') +
+              openingContext,
             model: args.model,
             resume,
             monitor_stdin: process.platform !== 'win32',
@@ -4383,8 +4646,12 @@ export class Sessions {
               args.prompt +
               permissionContext +
               attachmentPrompt +
-              (extensionSnapshot ? this.extensions!.prompt(extensionSnapshot, extensionChanges) : '') +
-              memoryContext,
+              (extensionSnapshot
+                ? this.extensions!.prompt(extensionSnapshot, extensionChanges, {
+                    canInstallSkills: agentProfile?.runtime.swarm?.role !== 'worker',
+                  })
+                : '') +
+              openingContext,
             model: args.model,
             resume,
             monitor_stdin: true,
@@ -4673,12 +4940,21 @@ export class Sessions {
   /**
    * Idempotently restore durable checkout write leases and re-attach them onto
    * restart-recovered scheduler slots so surviving durable turns retain their
-   * physical checkout exclusion after Coordinator restart.
+   * physical checkout exclusion after Coordinator restart. A merge ends with the
+   * process that ran it, so its leases are released instead.
    */
   restoreRecoveredCheckoutLeases(): number {
     if (!this.checkoutLeases) return 0;
     let restoredCount = 0;
     for (const lease of this.checkoutLeases.list()) {
+      if (lease.owner_kind === 'git_op') {
+        this.checkoutLeases.completeRelease(lease.physical_checkout_key, lease.owner_id, {
+          grant_revoked: true,
+          host_quiescent: true,
+          worker_stopped_or_reconciled: true,
+        });
+        continue;
+      }
       if (lease.owner_kind !== 'session') continue;
       if (!this.recoveredSlots.has(lease.owner_id)) continue;
       const restored = this.checkoutLeases.restoreRecovered({

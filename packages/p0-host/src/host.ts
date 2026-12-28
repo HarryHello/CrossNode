@@ -23,7 +23,8 @@ import type { RegisterElicitationCompletion } from '../../contracts/src/elicitat
 import { validateElicitationAnswer } from './elicitation-validation.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
-import { Files, decodeTextBytes, inside, type MutationAccessOptions } from './files.ts';
+import { ReleaseWaiters } from '../../contracts/src/release-waiters.ts';
+import { Files, decodeTextBytes, inside, isSensitiveExternalPath, type MutationAccessOptions } from './files.ts';
 import {
   HostCheckouts,
   PRIMARY_CHECKOUT_ID,
@@ -32,7 +33,12 @@ import {
 import { Store } from './store.ts';
 import type { ApprovalEnvelope, ExternalWritePreviewFile, RevocationReason } from './store.ts';
 import { Commands } from './commands.ts';
-import { detectSandboxCapabilities, sandboxModeForGrant, type SandboxCapabilities } from './sandbox.ts';
+import {
+  detectSandboxCapabilities,
+  resolveLinkedWorktreeGitWritableRoots,
+  sandboxModeForGrant,
+  type SandboxCapabilities,
+} from './sandbox.ts';
 import { canonical, hash, tokenHash } from './hash.ts';
 import { acquireHostLock } from './lock.ts';
 import type { HostLock } from './lock.ts';
@@ -68,6 +74,10 @@ interface RunningCommandMeta {
   sandbox_contained: boolean;
 }
 
+/** File changes finish in moments, so the next one waits instead of failing.
+ * Must stay below the 5s the tool transport leaves after a command's wait_ms. */
+const CHECKOUT_WAIT_MS = 4_000;
+
 const UNATTENDED_SWARM_APPROVAL_DENIED =
   'Unattended Swarm worker cannot request interactive user approval; report the blocker to @coordinator on the Swarm board.';
 
@@ -78,11 +88,10 @@ function isUnattendedSwarmWorker(grant: Grant): boolean {
   return grant.swarm?.unattended === true && grant.id !== 'local-owner';
 }
 function canReadExternal(grant: Grant): boolean {
+  if (grant.id === 'local-owner') return true;
+  if (grant.allow_external_read === true) return true;
   if (isWorkspaceJailed(grant)) return false;
-  return (
-    grant.id === 'local-owner' ||
-    ['ask', 'auto', 'full_access'].includes(grant.permission_mode ?? '')
-  );
+  return ['ask', 'auto', 'full_access'].includes(grant.permission_mode ?? '');
 }
 function canWriteExternalDirectly(grant: Grant): boolean {
   if (isWorkspaceJailed(grant)) return false;
@@ -105,11 +114,15 @@ export class Host {
   documents = new Documents();
   /** Partitioned per-physical-checkout active mutation lock (replaces project-wide boolean). */
   private checkoutBusy = new Map<string, string>();
+  private checkoutReleased = new ReleaseWaiters();
   get busy(): boolean {
     return this.checkoutBusy.size > 0;
   }
   set busy(value: boolean) {
-    if (!value) this.checkoutBusy.clear();
+    if (value) return;
+    const keys = [...this.checkoutBusy.keys()];
+    this.checkoutBusy.clear();
+    for (const key of keys) this.checkoutReleased.release(key);
   }
   isCheckoutBusy(checkoutId = PRIMARY_CHECKOUT_ID): boolean {
     const record = this.checkouts.getOptional(checkoutId);
@@ -737,6 +750,17 @@ export class Host {
       sandboxMode !== 'host_contained' && ctx.kind !== 'primary'
         ? { GIT_OPTIONAL_LOCKS: '0' }
         : undefined;
+    const checkoutRecord =
+      ctx.kind !== 'primary' ? this.checkouts.getOptional(ctx.checkout_id) : null;
+    const worktreeGitWritableRoots =
+      sandboxMode !== 'host_contained' && ctx.kind !== 'primary'
+        ? resolveLinkedWorktreeGitWritableRoots(ctx.worktree_root, {
+            expectedCommonDirFsId: checkoutRecord?.git_common_dir_fs_id,
+            expectedGitDirFsId: checkoutRecord?.git_worktree_dir_fs_id,
+          })
+        : [];
+    const configuredWritableRoots = jailed ? [] : (this.config.sandbox_writable_paths ?? []);
+    const extraWritableRoots = [...configuredWritableRoots, ...worktreeGitWritableRoots];
     this.commands.start(
       operationId,
       profile,
@@ -745,7 +769,7 @@ export class Host {
         mode: sandboxMode,
         workspaceRoot: ctx.root,
         stateDir: this.config.state_dir,
-        extraWritableRoots: jailed ? undefined : this.config.sandbox_writable_paths,
+        extraWritableRoots: extraWritableRoots.length > 0 ? extraWritableRoots : undefined,
       },
       extraEnv,
     );
@@ -900,6 +924,7 @@ export class Host {
         artifact_ids: value.artifact_ids ?? [],
         visual_origins: value.visual_origins,
         workspace_jailed: value.workspace_jailed ?? false,
+        allow_external_read: value.allow_external_read ?? false,
         swarm: value.swarm ?? null,
       });
       if (canonical(scope(effectiveCurrent)) !== canonical(scope(grant)))
@@ -1104,7 +1129,9 @@ export class Host {
               blockers
                 .map((blocker) => blocker.operation_id + ' (' + blocker.reason + ')')
                 .join('; ')
-          : 'Resolve active or uncertain operations before approving.',
+          : commandTool && this.commands.running.size >= this.commands.maxConcurrent
+            ? this.commands.busyMessage()
+            : 'Resolve active or uncertain operations before approving.',
       );
     this.store.decideApproval(operationId, true, note);
     if (!this.store.claimApprovedOperation(operationId))
@@ -1534,6 +1561,11 @@ export class Host {
       case 'skills_install_cancel':
         if (!this.scopedResourceTool)
           fail('UNSUPPORTED', 'Managed skill installation requires the Coordinator Host.');
+        if (grant.swarm?.role === 'worker')
+          fail(
+            'SCOPE_DENIED',
+            'Skill installation was not executed: Swarm workers cannot install or cancel project skills. Ask @coordinator via swarm_post(kind="question", mentions=["coordinator"]) to review and install the skill.',
+          );
         return this.mutate(ctx, request.tool, args, () =>
           this.scopedResourceTool!(grant, request.tool, args, () => {
             // Downloads and browser authentication can outlive this tool call.
@@ -1561,6 +1593,7 @@ export class Host {
           fail('UNSUPPORTED', 'Managed extensions require the Coordinator Host.');
         return this.evidence(await this.scopedResourceTool(grant, request.tool, args));
       case 'memory_upsert':
+      case 'memory_archive':
       case 'memory_revert':
         if (!this.scopedResourceTool)
           fail('UNSUPPORTED', 'Persistent memory requires the Coordinator Host.');
@@ -1598,6 +1631,8 @@ export class Host {
               throw error;
             })
             : await ctx.files.resolve(projectPath!);
+          if (path.isAbsolute(input) && nodeAccess && isSensitiveExternalPath(filename, [this.config.state_dir]))
+            fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
           result = await this.documents.read({ filename, name: path.basename(filename) }, args, checkDocumentGrant);
           if (projectPath !== undefined && await ctx.files.resolve(projectPath) !== filename)
             fail('VERSION_CONFLICT', 'The document path changed during reading.');
@@ -1651,6 +1686,11 @@ export class Host {
       case 'browser_navigate':
         if (!this.scopedResourceTool)
           fail('NOT_FOUND', 'Resource tools require the Coordinator Host.');
+        if (grant.swarm?.role === 'worker')
+          fail(
+            'SCOPE_DENIED',
+            'Browser operation was not executed: Swarm workers do not have direct access to the task browser. Ask @coordinator via swarm_post(kind="question", mentions=["coordinator"]) to inspect or operate the browser.',
+          );
         return this.mutate(
           ctx,
           request.tool,
@@ -1670,6 +1710,14 @@ export class Host {
       case 'browser_tabs':
       case 'browser_release':
       case 'browser_screenshot':
+        if (!this.scopedResourceTool)
+          fail('NOT_FOUND', 'Resource tools require the Coordinator Host.');
+        if (grant.swarm?.role === 'worker')
+          fail(
+            'SCOPE_DENIED',
+            'Browser operation was not executed: Swarm workers do not have direct access to the task browser. Ask @coordinator via swarm_post(kind="question", mentions=["coordinator"]) to inspect or operate the browser.',
+          );
+        return this.evidence(await this.scopedResourceTool(grant, request.tool, args));
       case 'artifacts_read':
         if (!this.scopedResourceTool)
           fail('NOT_FOUND', 'Resource tools require the Coordinator Host.');
@@ -2074,6 +2122,10 @@ export class Host {
       }
       case 'changes_apply': {
         const fileArgs = args.files as Parameters<Files['prepareReplacements']>[0];
+        await this.assertNotOtherProjectCheckout(
+          ctx,
+          fileArgs.map((item) => item.path),
+        );
         let mutationOptions: MutationAccessOptions = {
           allowExternal: canWriteExternalDirectly(grant) || Boolean(approvedOperation),
           protectedDirs: [this.config.state_dir],
@@ -2169,6 +2221,7 @@ export class Host {
         const externalRestorePaths = originalChanges
           .map((c) => String(c.path))
           .filter((p) => path.isAbsolute(p));
+        await this.assertNotOtherProjectCheckout(ctx, externalRestorePaths);
         const hasExternal = externalRestorePaths.length > 0;
         const restoreMutationOptions: MutationAccessOptions = {
           allowExternal: canWriteExternalDirectly(grant) || Boolean(approvedOperation),
@@ -2308,6 +2361,11 @@ export class Host {
         if (!grant.command_profiles.includes(profileId))
           fail('SCOPE_DENIED', 'Command profile is not authorized.');
         const profile = this.config.command_profiles.find((item) => item.id === profileId)!;
+        if (approvedOperation || !this.store.lookup(grant.id, String(args.idempotency_key))) {
+          for (const end = Date.now() + CHECKOUT_WAIT_MS; this.checkoutBusy.has(ctx.physical_key) && Date.now() < end; )
+            await this.checkoutReleased.wait(ctx.physical_key, end - Date.now());
+          this.assertMutationAuthority(grant, approvedOperation);
+        }
         const record = this.store.create(
           grant.id,
           request.tool,
@@ -2329,10 +2387,7 @@ export class Host {
             phase: 'workspace_preflight',
             error:
               this.commands.running.size >= this.commands.maxConcurrent
-                ? {
-                    code: 'BUSY',
-                    message: `${this.commands.maxConcurrent} command slots are already occupied.`,
-                  }
+                ? { code: 'BUSY', message: this.commands.busyMessage() }
                 : { code: 'BUSY', message: 'Another mutation is active on this checkout.' },
           });
           return this.evidence(this.store.get(record.operation.id, grant.id));
@@ -2377,6 +2432,8 @@ export class Host {
           ctx.root,
           isWorkspaceJailed(grant),
         );
+        for (const end = Date.now() + CHECKOUT_WAIT_MS; this.checkoutBusy.has(ctx.physical_key) && Date.now() < end; )
+          await this.checkoutReleased.wait(ctx.physical_key, end - Date.now());
         this.assertMutationAuthority(grant, approvedOperation);
         const record = this.store.create(
           grant.id,
@@ -2399,10 +2456,7 @@ export class Host {
             phase: 'workspace_preflight',
             error:
               this.commands.running.size >= this.commands.maxConcurrent
-                ? {
-                    code: 'BUSY',
-                    message: `${this.commands.maxConcurrent} command slots are already occupied.`,
-                  }
+                ? { code: 'BUSY', message: this.commands.busyMessage() }
                 : {
                     code: 'BUSY',
                     message:
@@ -2447,6 +2501,72 @@ export class Host {
         });
     }
   }
+  private async resolveCanonicalTargetPath(rawPath: string): Promise<string> {
+    const abs = path.resolve(rawPath);
+    let current = abs;
+    const suffix: string[] = [];
+    while (true) {
+      try {
+        const real = await fs.realpath(current);
+        return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+      } catch {
+        const parent = path.dirname(current);
+        if (parent === current) return abs;
+        suffix.push(path.basename(current));
+        current = parent;
+      }
+    }
+  }
+
+  private async assertNotOtherProjectCheckout(
+    ctx: CheckoutExecutionContext,
+    rawPaths: readonly string[],
+  ): Promise<void> {
+    if (ctx.grant.swarm?.role !== 'worker' || ctx.checkout_id === PRIMARY_CHECKOUT_ID) return;
+    const absolutePaths = rawPaths.filter((p) => path.isAbsolute(p));
+    if (absolutePaths.length === 0) return;
+    const allCheckouts = this.checkouts.list();
+    if (!allCheckouts.some((record) => record.checkout_id !== ctx.checkout_id)) return;
+    const checkoutRoots: Array<{ checkout_id: string; root: string }> = [];
+    const seen = new Set<string>();
+    const addRoot = async (checkoutId: string, candidate: string | undefined) => {
+      if (!candidate) return;
+      const resolved = await fs.realpath(path.resolve(candidate)).catch(() => path.resolve(candidate));
+      const key = `${checkoutId}\0${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      checkoutRoots.push({ checkout_id: checkoutId, root: resolved });
+    };
+    // Include own checkout roots so nested layouts (e.g. subproject repo where primary.worktree_root
+    // is the repo root containing a sibling/child worktree) attribute the worker's own files to ctx.
+    await addRoot(ctx.checkout_id, ctx.worktree_root);
+    await addRoot(ctx.checkout_id, ctx.root);
+    for (const record of allCheckouts) {
+      await addRoot(record.checkout_id, record.worktree_root);
+      await addRoot(record.checkout_id, record.code_root);
+    }
+    for (const rawPath of absolutePaths) {
+      const target = await this.resolveCanonicalTargetPath(rawPath);
+      let bestMatch: { checkout_id: string; root: string } | null = null;
+      for (const entry of checkoutRoots) {
+        if (!inside(entry.root, target)) continue;
+        if (
+          !bestMatch ||
+          entry.root.length > bestMatch.root.length ||
+          (entry.root.length === bestMatch.root.length && entry.checkout_id === ctx.checkout_id)
+        ) {
+          bestMatch = entry;
+        }
+      }
+      if (bestMatch && bestMatch.checkout_id !== ctx.checkout_id) {
+        fail(
+          'SCOPE_DENIED',
+          `Changes were not applied: worktree worker cannot directly edit another checkout ("${bestMatch.checkout_id}") of this project (${rawPath}). Edit files inside your assigned worktree ("${ctx.checkout_id}") and let @coordinator land them via swarm_land_execute.`,
+        );
+      }
+    }
+  }
+
   private async mutate(
     ctx: CheckoutExecutionContext,
     tool: string,
@@ -2460,9 +2580,25 @@ export class Host {
     const grant = ctx.grant;
     const checkoutMutation =
       tool === 'changes_apply' || tool === 'changes_restore' || tool === 'artifacts_save';
+    // Everything from the last check to checkoutBusy.set below is synchronous, so
+    // several woken writers still enter one at a time.
+    if (checkoutMutation && (approvedOperation || !this.store.lookup(grant.id, String(args.idempotency_key))))
+      for (const end = Date.now() + CHECKOUT_WAIT_MS; this.checkoutBusy.has(ctx.physical_key) && Date.now() < end; )
+        await this.checkoutReleased.wait(ctx.physical_key, end - Date.now());
     if (this.maintenance) fail('BUSY', 'Workspace state is being backed up.');
     this.assertMutationAuthority(grant, approvedOperation);
     if (requireApproval && !approvedOperation && isUnattendedSwarmWorker(grant)) {
+      if (
+        approvalExtra?.approval_reason === 'external_write' &&
+        approvalExtra.external_paths &&
+        approvalExtra.external_paths.length > 0
+      ) {
+        const paths = approvalExtra.external_paths.slice(0, 5).join(', ');
+        fail(
+          'SCOPE_DENIED',
+          `Changes were not executed: unattended Swarm worker cannot write external path(s) outside the project without owner approval (${paths}). Ask @coordinator via swarm_post(kind="question", mentions=["coordinator"]) to handle external edits.`,
+        );
+      }
       fail('SCOPE_DENIED', UNATTENDED_SWARM_APPROVAL_DENIED);
     }
     const intent = executionArguments(tool, args);
@@ -2552,6 +2688,7 @@ export class Host {
     } finally {
       if (checkoutMutation && this.checkoutBusy.get(ctx.physical_key) === record.operation.id) {
         this.checkoutBusy.delete(ctx.physical_key);
+        this.checkoutReleased.release(ctx.physical_key);
       }
     }
     return this.evidence(this.store.get(record.operation.id, grant.id));

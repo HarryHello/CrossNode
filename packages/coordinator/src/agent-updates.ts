@@ -13,14 +13,20 @@ import { resolveRemoteProviderExecutable } from './provider-capabilities.ts';
 import type { Nodes } from './nodes.ts';
 import {
   buildRegistryCheckPlan, buildUpdateCommandPlan, classifyLocalInstallation, classifyRemoteInstallation,
-  compareSemver, extractSemver, installationEntry, isBrokenProbe, isPackageOwner, makeInstallationKey,
-  normalizePathForKey, parseGrokLeaderList, parseGrokUpdateCheckJson, providerDisplayLabel,
-  publicRegistry, resolveCommandOnPath, resolveReinstallMeta,
+  compareSemver, computeInstallationCapabilities, extractSemver, fetchClaudeReleaseChannels, installationEntry,
+  isBrokenProbe, isPackageOwner, makeInstallationKey, normalizePathForKey, parseGrokLeaderList,
+  providerDisplayLabel, publicRegistry, resolveCommandOnPath, resolveReinstallMeta, standaloneCodexToolsRoot,
+  writeClaudeUpdateChannel,
 } from './agent-updates-classify.ts';
+import {
+  fetchAntigravityReleaseChannels, fetchNpmDistTags, inspectGitSourceRepo, installMinimaxPrefixRelease,
+  installStandaloneCodexVersion, queryGrokReleaseChannels, readGrokConfiguredChannel, resolveGrokHome,
+  updateGitSourceRepo,
+} from './agent-updates-providers.ts';
 import type {
-  AgentUpdateBlocker, AgentUpdateInstallation, AgentUpdateJob, AgentUpdateJobItem, AgentUpdateLastKnownMeta,
-  AgentUpdateLastResult, InstallationClassification, RemoteAgentUpdater, RemoteCheckItemResult,
-  RemoteCheckNodeResult, RemoteInspectTarget, RemoteUpdateTargetResult,
+  AgentUpdateBlocker, AgentUpdateChannel, AgentUpdateInstallation, AgentUpdateJob, AgentUpdateJobItem,
+  AgentUpdateLastKnownMeta, AgentUpdateLastResult, InstallationClassification, RemoteAgentUpdater,
+  RemoteCheckItemResult, RemoteCheckNodeResult, RemoteInspectTarget, RemoteUpdateTargetResult,
 } from './agent-updates-types.ts';
 
 export const AGENT_UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000;
@@ -35,6 +41,11 @@ interface StoredUpdateRecord extends Pick<AgentUpdateInstallation,
   last_known_meta: AgentUpdateLastKnownMeta | null;
   classification?: InstallationClassification;
   resolved_path?: string | null;
+  channel_versions?: Record<string, string> | null;
+  source_branch?: string | null;
+  source_commit?: string | null;
+  source_remote_commit?: string | null;
+  source_dirty?: boolean | null;
 }
 
 export interface CommandRunResult {
@@ -83,6 +94,10 @@ export interface AgentUpdatesHooks {
     installDir: string | null;
     packageName: string | null;
   }) => Promise<ExternalProcessMatch[]>;
+  fetchClaudeReleaseChannels?: () => Promise<{ channels: Record<string, string>; error: string | null }>;
+  fetchNpmDistTags?: typeof fetchNpmDistTags;
+  fetchAntigravityReleaseChannels?: typeof fetchAntigravityReleaseChannels;
+  updateProfileExecutable?: (profileIds: readonly string[], nextExecutable: string) => Promise<void> | void;
 }
 
 interface InternalInstallation extends RemoteInspectTarget {
@@ -92,6 +107,11 @@ interface InternalInstallation extends RemoteInspectTarget {
   binding: string | null;
   resolved_path: string | null;
   classification: InstallationClassification;
+  channel_versions?: Record<string, string> | null;
+  source_branch?: string | null;
+  source_commit?: string | null;
+  source_remote_commit?: string | null;
+  source_dirty?: boolean | null;
   profileRecords: AgentProfileRecord[];
 }
 
@@ -188,8 +208,8 @@ async function defaultScanWindowsExternalProcesses(target: { resolvedPath: strin
 }
 
 function remoteTarget(target: InternalInstallation): RemoteInspectTarget {
-  const { installation_key, provider, executable, executable_args } = target;
-  return { installation_key, provider, executable, executable_args };
+  const { installation_key, provider, executable, executable_args, config_dir } = target;
+  return { installation_key, provider, executable, executable_args, ...(config_dir ? { config_dir } : {}) };
 }
 
 function metaFor(classification: InstallationClassification): AgentUpdateLastKnownMeta {
@@ -205,7 +225,8 @@ function versionAvailable(current: string | null, latest: string | null): boolea
 function emptyCheck(): StoredUpdateRecord {
   return { current_version: null, latest_version: null, update_available: null,
     health: 'unknown', check_status: 'unchecked', checked_at: null, check_error: null,
-    last_update_result: null, last_known_meta: null };
+    last_update_result: null, last_known_meta: null, channel_versions: null,
+    source_branch: null, source_commit: null, source_remote_commit: null, source_dirty: null };
 }
 
 export class AgentUpdates {
@@ -378,21 +399,29 @@ export class AgentUpdates {
         } catch { /* An offline profile is still listed. */ }
       }
       const resolved = local ? await this.resolveLocalExecutablePath(profile) : executable;
+      const configDir = profile.native_config?.kind === 'claude' ? profile.native_config.config_dir : null;
       const entry = installationEntry(resolved ?? executable, executable_args);
       const classification = local ? await classifyLocalInstallation({ provider, executable, executableArgs: executable_args,
-        resolvedPath: resolved, platform }) : classifyRemoteInstallation(entry);
+        resolvedPath: resolved, platform, configDir }) : classifyRemoteInstallation(entry);
       const managed = provider === 'claude' && entry ? managedClaudeInstallation(entry, platform) : null;
-      const canonical = managed?.stableExecutable ?? classification.update_executable ?? entry ?? provider;
+      const codexRoot = provider === 'codex' && classification.owner === 'standalone_versioned'
+        ? standaloneCodexToolsRoot(entry, platform) : null;
+      const codexCanonical = codexRoot ? (platform === 'win32' ? path.win32 : path.posix).join(codexRoot, 'codex-cli') : null;
+      const canonical = managed?.stableExecutable ?? codexCanonical ?? classification.update_executable ?? entry ?? provider;
       const key = makeInstallationKey(node_id, provider, local ? canonical : `${binding ?? ''}\0${canonical}`, platform);
       const existing = groups.get(key);
       if (existing) {
         existing.profileRecords.push(profile);
+        if (!existing.config_dir && configDir) existing.config_dir = configDir;
         continue;
       }
       const cached = local ? null : this.readStored(key);
       groups.set(key, { installation_key: key, node_id, node_name, binding, platform, provider,
-        executable, executable_args: [...executable_args], resolved_path: cached?.resolved_path ?? resolved,
-        classification: cached?.classification ?? classification, profileRecords: [profile] });
+        executable, executable_args: [...executable_args], config_dir: configDir, resolved_path: cached?.resolved_path ?? resolved,
+        classification: cached?.classification ?? classification, channel_versions: cached?.channel_versions ?? null,
+        source_branch: cached?.source_branch ?? null, source_commit: cached?.source_commit ?? null,
+        source_remote_commit: cached?.source_remote_commit ?? null, source_dirty: cached?.source_dirty ?? null,
+        profileRecords: [profile] });
     }
     return [...groups.values()].sort((a, b) => Number(b.node_id === 'local') - Number(a.node_id === 'local') ||
       a.node_name.localeCompare(b.node_name) || a.provider.localeCompare(b.provider) || a.installation_key.localeCompare(b.installation_key));
@@ -406,18 +435,39 @@ export class AgentUpdates {
       (classification.owner === 'unknown' || classification.owner === 'native_self_updater') ? stored.last_known_meta : null;
     const owner = recovery?.owner ?? classification.owner;
     const packageName = recovery?.package_name ?? classification.package_name;
-    const canRepair = isPackageOwner(owner) && !!packageName && !!(recovery?.install_dir ?? classification.install_dir);
+    const installDir = recovery?.install_dir ?? classification.install_dir;
+    const canRepairPackage = isPackageOwner(owner) && !!packageName && !!installDir;
+    const canRebuildSource = owner === 'source_checkout' && classification.capability === 'auto_update' && !!installDir;
+    const canReinstall = (stored.health === 'broken' && (canRepairPackage || canRebuildSource))
+      || (canRebuildSource && stored.source_dirty !== true
+        && (stored.last_update_result?.status === 'failed' || stored.last_update_result?.status === 'uncertain'));
+    const channelVersions = stored.channel_versions ?? item.channel_versions ?? null;
+    const effectiveClassification = recovery
+      ? { ...classification, owner, package_name: packageName, capability: 'unsupported' as const }
+      : { ...classification, owner, package_name: packageName };
+    const { supported_channels, supports_version_pin } = computeInstallationCapabilities(
+      item.provider,
+      effectiveClassification,
+      channelVersions,
+    );
     return {
       ...remoteTarget(item), node_id, node_name, resolved_path, ...classification,
       owner, package_name: packageName, install_dir: recovery?.install_dir ?? classification.install_dir,
       ...(recovery ? { capability: 'unsupported' as const, check_mode: 'npm_registry' as const, update_executable: null } : {}),
       registry: publicRegistry(recovery?.registry ?? classification.registry),
       dist_tag: classification.dist_tag ?? (stored.classification?.owner === owner ? stored.classification.dist_tag : null),
+      channel_versions: channelVersions,
+      supported_channels,
+      supports_version_pin,
+      source_branch: stored.source_branch ?? item.source_branch ?? null,
+      source_commit: stored.source_commit ?? item.source_commit ?? null,
+      source_remote_commit: stored.source_remote_commit ?? item.source_remote_commit ?? null,
+      source_dirty: stored.source_dirty ?? item.source_dirty ?? null,
       provider_label: providerDisplayLabel(item.provider), profiles: item.profileRecords.map(({ id, name }) => ({ id, name })),
       current_version: stored.current_version ?? this.readCachedDiscoveryVersion(item),
       latest_version: stored.latest_version, update_available: stored.update_available, health: stored.health,
       check_status: stored.check_status, checked_at: stored.checked_at, check_error: stored.check_error,
-      last_update_result: stored.last_update_result, can_reinstall: stored.health === 'broken' && canRepair,
+      last_update_result: stored.last_update_result, can_reinstall: canReinstall,
       updating: this.activeInstallations.has(item.installation_key),
     };
   }
@@ -448,46 +498,116 @@ export class AgentUpdates {
       return { available: res.exitCode === 0 && !!version, version,
         reason: res.timedOut ? 'EXECUTABLE_CHECK_TIMEOUT' : res.exitCode !== 0 ? 'EXECUTABLE_CHECK_FAILED' : version ? null : 'VERSION_UNRECOGNIZED' };
     }
-    return checkNativeExecutable(effectiveProfile, { timeoutMs: 12000 });
+    // Version probes never require API credentials; passing process.env avoids ENVIRONMENT_UNAVAILABLE crashes.
+    return checkNativeExecutable(effectiveProfile, { environment: process.env, timeoutMs: 12000 });
   }
 
-  private async queryLatest(classification: InstallationClassification) {
+  private async queryLatest(classification: InstallationClassification, target?: Pick<InternalInstallation, 'resolved_path' | 'provider'>) {
     const runner = this.hooks.runCommand ?? defaultRunCommand;
     let distTag = classification.dist_tag;
     let latest: string | null = null;
     let available: boolean | null = null;
     let error: string | null = null;
+    let channelVersions: Record<string, string> | null = null;
+    let sourceBranch: string | null = null;
+    let sourceCommit: string | null = null;
+    let sourceRemoteCommit: string | null = null;
+    let sourceDirty: boolean | null = null;
     if (classification.check_mode === 'npm_registry') {
-      const plan = buildRegistryCheckPlan(classification, this.platform);
-      const result = plan && await runner({ ...plan, timeoutMs: CHECK_TIMEOUT_MS });
-      if (result?.exitCode === 0) latest = extractSemver(result.stdout);
-      if (!latest) error = result?.timedOut ? '查询版本超时，请重试。' : '无法从安装源获取版本，请检查包管理器及网络后重试。';
+      if (classification.package_name && !this.hooks.runCommand) {
+        const httpFetcher = this.hooks.fetchNpmDistTags ?? fetchNpmDistTags;
+        const httpRes = await httpFetcher(classification.package_name, {
+          registry: classification.registry,
+          timeoutMs: CHECK_TIMEOUT_MS,
+        });
+        if (Object.keys(httpRes.channels).length) {
+          channelVersions = httpRes.channels;
+          const tag = distTag || 'latest';
+          latest = httpRes.channels[tag] ?? httpRes.channels.latest ?? null;
+          if (latest) distTag = httpRes.channels[tag] ? tag : 'latest';
+        }
+      } else if (classification.package_name && this.hooks.fetchNpmDistTags) {
+        const httpRes = await this.hooks.fetchNpmDistTags(classification.package_name, {
+          registry: classification.registry,
+          timeoutMs: CHECK_TIMEOUT_MS,
+        });
+        if (Object.keys(httpRes.channels).length) {
+          channelVersions = httpRes.channels;
+          const tag = distTag || 'latest';
+          latest = httpRes.channels[tag] ?? httpRes.channels.latest ?? null;
+          if (latest) distTag = httpRes.channels[tag] ? tag : 'latest';
+        }
+      }
+      if (!latest) {
+        const plan = buildRegistryCheckPlan(classification, this.platform);
+        const result = plan && await runner({ ...plan, timeoutMs: CHECK_TIMEOUT_MS });
+        if (result?.exitCode === 0) latest = extractSemver(result.stdout);
+        if (!latest) error = result?.timedOut ? '查询版本超时，请重试。' : '无法从安装源获取版本，请检查包管理器及网络后重试。';
+      }
     } else if (classification.check_mode === 'grok_cli_json' && classification.update_executable) {
       const executable = classification.update_executable;
-      const attempt = (extra: string[]) => runner({ executable, args: ['update', '--check', '--json', ...extra], timeoutMs: CHECK_TIMEOUT_MS });
-      let result = await attempt([]);
-      if (/defines no custom channel with binary|no\s+channel/i.test(`${result.stdout}\n${result.stderr}`)) {
-        result = await attempt(['--stable']);
-        distTag = 'stable';
-      }
-      const parsed = result.exitCode === 0 && parseGrokUpdateCheckJson(result.stdout || result.stderr);
-      if (parsed) {
-        latest = parsed.latestVersion;
-        available = parsed.updateAvailable;
-      } else error = 'Grok 频道检查失败，请检查配置后重试。';
+      const grokHome = await resolveGrokHome(executable, this.platform);
+      const configuredChannel = await readGrokConfiguredChannel(grokHome, this.platform);
+      const preferred = distTag ?? configuredChannel;
+      const res = await queryGrokReleaseChannels({
+        executable,
+        grokHome,
+        preferredChannel: preferred,
+        runCommand: runner,
+        timeoutMs: CHECK_TIMEOUT_MS,
+      });
+      channelVersions = Object.keys(res.channels).length ? res.channels : null;
+      distTag = res.activeChannel;
+      latest = res.latestVersion;
+      available = res.updateAvailable;
+      if (!latest && res.error) error = res.error;
+    } else if (classification.check_mode === 'claude_native_release') {
+      const fetcher = this.hooks.fetchClaudeReleaseChannels ?? fetchClaudeReleaseChannels;
+      const res = await fetcher();
+      channelVersions = Object.keys(res.channels).length ? res.channels : null;
+      const channel = distTag === 'stable' ? 'stable' : 'latest';
+      distTag = channel;
+      latest = res.channels[channel] ?? res.channels.latest ?? null;
+      if (!latest && res.error) error = res.error;
+    } else if (classification.check_mode === 'antigravity_release') {
+      const fetcher = this.hooks.fetchAntigravityReleaseChannels ?? fetchAntigravityReleaseChannels;
+      const res = await fetcher({ executablePath: target?.resolved_path ?? classification.update_executable });
+      channelVersions = Object.keys(res.channels).length ? res.channels : null;
+      distTag = 'stable';
+      latest = res.channels.stable ?? res.channels.latest ?? null;
+      if (!latest && res.error) error = res.error;
+    } else if (classification.check_mode === 'git_source' && classification.install_dir) {
+      const res = await inspectGitSourceRepo({
+        installDir: classification.install_dir,
+        runCommand: runner,
+        timeoutMs: CHECK_TIMEOUT_MS,
+      });
+      sourceBranch = res.upstream ?? res.branch;
+      sourceCommit = res.localCommit;
+      sourceRemoteCommit = res.remoteCommit;
+      sourceDirty = res.dirty;
+      available = res.updateAvailable;
+      if (res.error) error = res.error;
     }
-    return { latest, available, error, distTag };
+    return {
+      latest, available, error, distTag, channelVersions,
+      sourceBranch, sourceCommit, sourceRemoteCommit, sourceDirty,
+    };
   }
 
   private async checkLocal(target: InternalInstallation): Promise<RemoteCheckItemResult> {
     const probe = await this.runVersionProbe(target);
     const current = probe.available ? probe.version : null;
-    const query = await this.queryLatest(target.classification).catch(() => ({
+    const query = await this.queryLatest(target.classification, target).catch(() => ({
       latest: null, available: null, error: '查询版本失败，请检查更新源后重试。', distTag: target.classification.dist_tag,
+      channelVersions: null, sourceBranch: null, sourceCommit: null, sourceRemoteCommit: null, sourceDirty: null,
     }));
     return { installation_key: target.installation_key, resolved_path: target.resolved_path,
       classification: target.classification, current_version: current, latest_version: query.latest,
       update_available: query.available ?? versionAvailable(current, query.latest), dist_tag: query.distTag,
+      channel_versions: query.channelVersions,
+      source_branch: query.sourceBranch, source_commit: query.sourceCommit,
+      source_remote_commit: query.sourceRemoteCommit, source_dirty: query.sourceDirty,
       available: probe.available, probe_reason: probe.reason, check_error: query.error };
   }
 
@@ -500,6 +620,11 @@ export class AgentUpdates {
       const classification = { ...result.classification, dist_tag: result.dist_tag ?? result.classification.dist_tag };
       stored.classification = classification;
       stored.resolved_path = result.resolved_path ?? stored.resolved_path;
+      if (result.channel_versions !== undefined) stored.channel_versions = result.channel_versions;
+      if (result.source_branch !== undefined) stored.source_branch = result.source_branch;
+      if (result.source_commit !== undefined) stored.source_commit = result.source_commit;
+      if (result.source_remote_commit !== undefined) stored.source_remote_commit = result.source_remote_commit;
+      if (result.source_dirty !== undefined) stored.source_dirty = result.source_dirty;
       if (classification.capability === 'auto_update' && (current || isPackageOwner(classification.owner))) {
         stored.last_known_meta = metaFor(classification);
       }
@@ -507,7 +632,7 @@ export class AgentUpdates {
         stored.current_version = current;
         stored.health = 'ok';
       } else if (isBrokenProbe(result.probe_reason)) stored.health = 'broken';
-      if (!error || result.latest_version) {
+      if (!error || result.latest_version || result.update_available !== null) {
         stored.latest_version = result.latest_version;
         stored.update_available = result.update_available;
       } else stored.update_available = null;
@@ -596,16 +721,37 @@ export class AgentUpdates {
     return structuredClone(job);
   }
 
-  async start(options: { installation_keys: string[]; skip_busy?: boolean; reinstall?: boolean }): Promise<AgentUpdateJob> {
+  async start(options: {
+    installation_keys: string[];
+    skip_busy?: boolean;
+    reinstall?: boolean;
+    target_channel?: AgentUpdateChannel;
+    target_version?: string;
+  }): Promise<AgentUpdateJob> {
     if (this.closing) fail('BUSY', 'Coordinator is shutting down.');
     this.hooks.assertAppUpdateAvailable();
+    const targetChannel = options.target_channel ?? null;
+    const targetVersion = options.target_version?.trim() || null;
+    if (targetVersion && targetVersion !== extractSemver(targetVersion)) {
+      fail('INVALID_REQUEST', '目标版本号格式无效，请使用标准版本号（例如 2.1.354）。');
+    }
+    const uniqueKeys = [...new Set(options.installation_keys)];
+    if ((targetChannel || targetVersion) && uniqueKeys.length !== 1) {
+      fail('INVALID_REQUEST', '指定通道或目标版本时一次只能更新单个安装项。');
+    }
     const byKey = new Map((await this.collectInstallations()).map((item) => [item.installation_key, item]));
-    const targets = [...new Set(options.installation_keys)].map((key) => {
+    const targets = uniqueKeys.map((key) => {
       const target = byKey.get(key);
       if (!target) fail('NOT_FOUND', `Agent installation "${key}" was not found.`);
       const hydrated = this.hydrateInstallation(target);
       if (hydrated.capability !== 'auto_update' && !(options.reinstall && hydrated.can_reinstall)) {
         fail('UNSUPPORTED', `${hydrated.provider_label} (${hydrated.owner}) does not support managed updates.`);
+      }
+      if (targetChannel && !(hydrated.supported_channels ?? []).includes(targetChannel)) {
+        fail('UNSUPPORTED', `${hydrated.provider_label} (${hydrated.owner}) 不支持切换至 ${targetChannel} 通道。`);
+      }
+      if (targetVersion && !hydrated.supports_version_pin) {
+        fail('UNSUPPORTED', `${hydrated.provider_label} (${hydrated.owner}) 不支持指定版本号安装。`);
       }
       return target;
     });
@@ -613,12 +759,16 @@ export class AgentUpdates {
     const now = this.isoNow();
     const job: AgentUpdateJob = {
       id: `agupd_${randomUUID().replaceAll('-', '').slice(0, 16)}`, state: 'running',
-      reinstall: !!options.reinstall, skip_busy: options.skip_busy ?? true, created_at: now, updated_at: now, finished_at: null,
+      reinstall: !!options.reinstall, skip_busy: options.skip_busy ?? true,
+      ...(targetChannel ? { target_channel: targetChannel } : {}),
+      ...(targetVersion ? { target_version: targetVersion } : {}),
+      created_at: now, updated_at: now, finished_at: null,
       items: targets.map((target) => {
         const h = this.hydrateInstallation(target);
+        const plannedVersion = targetVersion ?? (targetChannel ? h.channel_versions?.[targetChannel] ?? null : h.latest_version);
         return { installation_key: target.installation_key, node_id: target.node_id, node_name: target.node_name,
           provider: target.provider, provider_label: h.provider_label, status: 'queued', from_version: h.current_version,
-          to_version: null, target_version: h.latest_version, broken: h.health === 'broken', blockers: [], message: null,
+          to_version: null, target_version: plannedVersion, broken: h.health === 'broken', blockers: [], message: null,
           log: '', started_at: null, finished_at: null };
       }),
     };
@@ -749,12 +899,18 @@ export class AgentUpdates {
         item.status = 'updating';
         this.touch(job, item);
         const repair = job.reinstall && isPackageOwner(hydrated.owner);
+        const exactForRemote = job.target_version
+          ?? (job.target_channel ? null
+            : hydrated.check_mode === 'claude_native_release' ? null
+              : repair ? hydrated.latest_version ?? hydrated.current_version
+                : hydrated.check_status === 'ok' ? hydrated.latest_version : null);
         const result: RemoteUpdateTargetResult = await this.hooks.remoteUpdater!.updateTarget(node_id, {
           ...remoteTarget(target), executable: repair ? target.resolved_path ?? target.executable : target.executable,
           expected_owner: hydrated.owner, expected_package_name: hydrated.package_name,
           expected_install_dir: hydrated.install_dir, expected_registry: hydrated.registry, expected_dist_tag: hydrated.dist_tag,
           expected_update_executable: hydrated.update_executable,
-          exact_version: repair ? hydrated.latest_version ?? hydrated.current_version : hydrated.check_status === 'ok' ? hydrated.latest_version : null,
+          exact_version: exactForRemote,
+          ...(job.target_channel ? { target_channel: job.target_channel } : {}),
           reinstall: job.reinstall,
         }, { onLog });
         item.from_version = result.from_version ?? item.from_version;
@@ -765,6 +921,11 @@ export class AgentUpdates {
         item.status = result.status === 'blocked' && job.skip_busy ? 'skipped' : result.status;
         item.message = sanitizeLogChunk(result.message);
         if (result.classification) target.classification = result.classification;
+        if (result.channel_versions !== undefined) target.channel_versions = result.channel_versions;
+        if (result.source_branch !== undefined) target.source_branch = result.source_branch;
+        if (result.source_commit !== undefined) target.source_commit = result.source_commit;
+        if (result.source_remote_commit !== undefined) target.source_remote_commit = result.source_remote_commit;
+        if (result.source_dirty !== undefined) target.source_dirty = result.source_dirty;
         if (result.resolved_path) target.resolved_path = result.resolved_path;
       } else {
         await this.runLocal(job, item, target, hydrated, onLog, block);
@@ -790,21 +951,61 @@ export class AgentUpdates {
       return block([{ code: 'UNSUPPORTED_TARGET', message: '未能确认原安装位置或包名，未执行更新，请重新检查。' }]);
     }
     target.classification = classification;
+    const grokHome = classification.check_mode === 'grok_cli_json' && classification.update_executable
+      ? await resolveGrokHome(classification.update_executable, this.platform)
+      : null;
     if (classification.check_mode === 'grok_cli_json' && classification.update_executable) {
-      const res = await runner({ executable: classification.update_executable, args: ['leader', 'list'], timeoutMs: 8000 });
+      const leaderEnv = grokHome && !process.env.GROK_HOME ? { ...process.env, GROK_HOME: grokHome } : process.env;
+      const res = await runner({ executable: classification.update_executable, args: ['leader', 'list'], env: leaderEnv, timeoutMs: 8000 });
       const leader = parseGrokLeaderList(res.stdout, res.stderr, res.exitCode);
       if (leader.active) return block([{ code: 'GROK_LEADER_ACTIVE', message: '外部 Grok leader 正在运行，请先结束对应会话后再更新。', detail: leader.summary ?? undefined }]);
     }
+    const targetChannel = job.target_channel ?? null;
+    const explicitTarget = Boolean(job.target_version || targetChannel);
+    const claudeNative = provider === 'claude' && classification.owner === 'native_self_updater';
+    const grokNative = provider === 'grok' && classification.owner === 'native_self_updater';
+    const codexStandalone = provider === 'codex' && classification.owner === 'standalone_versioned';
+    const minimaxPrefix = provider === 'minimax' && classification.owner === 'npm_prefix';
+    const gitSource = classification.owner === 'source_checkout' && (provider === 'dsh' || provider === 'zcode');
+    let switchedChannel: AgentUpdateChannel | null = null;
+    if (claudeNative && (targetChannel === 'stable' || targetChannel === 'latest')) {
+      const previousChannel = classification.dist_tag === 'stable' ? 'stable' : 'latest';
+      try {
+        await writeClaudeUpdateChannel(targetChannel, { configDir: target.config_dir ?? null, platform: this.platform });
+        classification = { ...classification, dist_tag: targetChannel };
+        target.classification = classification;
+        if (previousChannel !== targetChannel) {
+          switchedChannel = targetChannel;
+          onLog(`已将 Claude 更新通道从 ${previousChannel} 切换为 ${targetChannel}。\n`);
+        }
+      } catch (error) {
+        item.status = 'failed';
+        item.message = `切换 Claude 更新通道失败：${error instanceof Error ? error.message : '无法写入 settings.json'}。`;
+        return;
+      }
+    }
+    if (targetChannel && !claudeNative) {
+      if (classification.dist_tag !== targetChannel) switchedChannel = targetChannel;
+      classification = { ...classification, dist_tag: targetChannel };
+      target.classification = classification;
+    }
     const repairVersion = job.reinstall && isPackageOwner(classification.owner)
       ? hydrated.latest_version ?? hydrated.current_version : null;
-    const query = repairVersion ? { latest: repairVersion, available: null, error: null, distTag: classification.dist_tag }
-      : await this.queryLatest(classification);
-    if (query.error) {
+    const query = repairVersion ? {
+      latest: repairVersion, available: null, error: null, distTag: classification.dist_tag, channelVersions: null,
+      sourceBranch: null, sourceCommit: null, sourceRemoteCommit: null, sourceDirty: null,
+    } : await this.queryLatest(classification, target);
+    if (query.channelVersions) target.channel_versions = query.channelVersions;
+    if (query.sourceBranch !== undefined) target.source_branch = query.sourceBranch;
+    if (query.sourceCommit !== undefined) target.source_commit = query.sourceCommit;
+    if (query.sourceRemoteCommit !== undefined) target.source_remote_commit = query.sourceRemoteCommit;
+    if (query.sourceDirty !== undefined) target.source_dirty = query.sourceDirty;
+    if (query.error && !job.target_version) {
       item.status = 'failed';
       item.message = query.error;
       return;
     }
-    classification.dist_tag = query.distTag;
+    classification.dist_tag = targetChannel ?? query.distTag ?? classification.dist_tag;
     const pre = await this.runVersionProbe(target);
     if (pre.available && pre.version) {
       item.from_version = pre.version;
@@ -815,19 +1016,201 @@ export class AgentUpdates {
       item.message = '无法确认当前版本，未执行更新，请重新检查。';
       return;
     }
-    const exact = query.latest;
-    item.target_version = exact;
-    const comparison = compareSemver(item.from_version, exact);
-    if (!job.reinstall && (comparison === 0 || comparison === 1 || (!exact && query.available === false))) {
-      item.status = 'up_to_date';
-      item.to_version = item.from_version;
-      item.message = comparison === 1 ? `当前版本 ${item.from_version} 比目标版本 ${exact} 更新，已跳过。` : `已是最新版本 ${item.from_version}`;
+
+    // Managed Git source checkout update (DSH / ZCode)
+    if (gitSource && classification.install_dir) {
+      if (!job.reinstall && query.available === false && hydrated.last_update_result?.status !== 'failed') {
+        item.status = 'up_to_date';
+        item.to_version = item.from_version;
+        item.message = target.source_commit
+          ? `源码仓库已是最新提交（${target.source_commit}）。`
+          : `已是最新版本 ${item.from_version}`;
+        return;
+      }
+      item.status = 'updating';
+      this.touch(job, item);
+      const gitRes = await updateGitSourceRepo({
+        provider: provider as 'dsh' | 'zcode',
+        installDir: classification.install_dir,
+        platform: this.platform,
+        baseEnv: process.env,
+        runCommand: runner,
+        onLog,
+      });
+      if (gitRes.blockedDirty) {
+        target.source_dirty = true;
+        const stored = this.readStored(target.installation_key);
+        stored.source_dirty = true;
+        this.writeStored(target, stored);
+        return block([{ code: 'SOURCE_DIRTY', message: gitRes.error ?? '源码仓库存在未提交改动，未执行自动更新。' }]);
+      }
+      item.status = 'verifying';
+      this.touch(job, item);
+      const post = await this.runVersionProbe(target);
+      const postGit = await inspectGitSourceRepo({
+        installDir: classification.install_dir,
+        runCommand: runner,
+        timeoutMs: CHECK_TIMEOUT_MS,
+      }).catch(() => null);
+      if (postGit) {
+        target.source_branch = postGit.upstream ?? postGit.branch;
+        target.source_commit = postGit.localCommit;
+        target.source_remote_commit = postGit.remoteCommit;
+        target.source_dirty = postGit.dirty;
+      }
+      item.to_version = post.available ? post.version : null;
+      item.broken = !post.available && isBrokenProbe(post.reason);
+      if (!gitRes.ok || item.broken || !item.to_version) {
+        item.status = 'failed';
+        item.message = gitRes.error ?? (item.broken ? '更新后无法运行 --version，请检查构建产物。' : '源码更新失败，请查看输出日志。');
+        return;
+      }
+      const commitChanged = Boolean(gitRes.beforeCommit && gitRes.afterCommit && gitRes.beforeCommit !== gitRes.afterCommit);
+      const versionChanged = item.to_version !== item.from_version;
+      const noteSuffix = gitRes.note ? `（${gitRes.note}）` : '';
+      item.status = commitChanged || versionChanged || job.reinstall || hydrated.last_update_result?.status === 'failed' ? 'updated' : 'up_to_date';
+      item.message = item.status === 'updated'
+        ? versionChanged && item.from_version
+          ? `已从 ${item.from_version} 升级到 ${item.to_version}${commitChanged ? `（${gitRes.beforeCommit} → ${gitRes.afterCommit}）` : ''}${noteSuffix}`
+          : commitChanged
+            ? `已拉取并构建最新提交（${gitRes.beforeCommit} → ${gitRes.afterCommit}，v${item.to_version}）${noteSuffix}`
+            : `已重新构建源码（${gitRes.afterCommit ?? item.to_version}，v${item.to_version}）${noteSuffix}`
+        : `源码仓库已是最新（${gitRes.afterCommit ?? item.to_version}）。`;
       return;
     }
+
+    let exact: string | null = job.target_version ?? query.latest;
+    if (!job.target_version && targetChannel) {
+      if (query.channelVersions?.[targetChannel]) {
+        exact = query.channelVersions[targetChannel]!;
+      } else if (claudeNative && targetChannel === 'next') {
+        item.status = 'failed';
+        item.message = '未在官方发布源查到 next 预览通道版本，请直接指定版本号安装。';
+        return;
+      } else if (!claudeNative && !grokNative) {
+        item.status = 'failed';
+        item.message = `未在更新源查到 ${targetChannel} 通道版本，请直接指定版本号安装。`;
+        return;
+      }
+    }
+    item.target_version = exact;
+    const activeChannel = claudeNative ? (classification.dist_tag === 'stable' ? 'stable' : 'latest') : classification.dist_tag;
+    const comparison = compareSemver(item.from_version, exact);
+    if (!explicitTarget && !job.reinstall && (comparison === 0 || comparison === 1 || (!exact && query.available === false))) {
+      item.status = 'up_to_date';
+      item.to_version = item.from_version;
+      item.message = claudeNative || grokNative
+        ? comparison === 1
+          ? `当前版本 ${item.from_version} 高于 ${activeChannel} 通道最新 ${exact}，已跳过。`
+          : `当前 ${activeChannel} 通道已是最新（${item.from_version}）。`
+        : comparison === 1 ? `当前版本 ${item.from_version} 比目标版本 ${exact} 更新，已跳过。` : `已是最新版本 ${item.from_version}`;
+      return;
+    }
+    if (explicitTarget && exact && comparison === 0 && !job.reinstall && !(grokNative && switchedChannel)) {
+      item.status = switchedChannel ? 'updated' : 'up_to_date';
+      item.to_version = item.from_version;
+      item.message = switchedChannel
+        ? `已切换至 ${switchedChannel} 通道，当前已是 ${item.from_version}。`
+        : `当前已是目标版本 ${item.from_version}。`;
+      return;
+    }
+
+    // Side-by-side Codex standalone_versioned installer (Crossnode/tools/codex-cli-<ver>)
+    if (codexStandalone) {
+      const toolsRoot = standaloneCodexToolsRoot(entry, this.platform);
+      if (!toolsRoot || !exact) {
+        return block([{ code: 'UNSUPPORTED_TARGET', message: '未能确认 Codex 目标版本或安装目录，请重新检查。' }]);
+      }
+      item.status = 'updating';
+      onLog(`$ install @openai/codex@${exact} -> ${toolsRoot}\n`);
+      this.touch(job, item);
+      const installRes = await installStandaloneCodexVersion({
+        toolsRoot,
+        targetVersion: exact,
+        registry: classification.registry,
+        platform: this.platform,
+        arch: process.arch,
+        reinstall: job.reinstall,
+        runCommand: runner,
+        onLog,
+      });
+      if (!installRes.ok || !installRes.executablePath || !installRes.installDir) {
+        item.status = 'failed';
+        item.message = installRes.error ?? `Codex ${exact} 安装失败，请查看输出日志。`;
+        return;
+      }
+      await this.hooks.updateProfileExecutable?.(target.profileRecords.map((p) => p.id), installRes.executablePath);
+      target.resolved_path = installRes.executablePath;
+      target.executable = installRes.executablePath;
+      target.classification = {
+        ...classification,
+        install_dir: installRes.installDir,
+        display_path: installRes.executablePath,
+      };
+      item.status = 'verifying';
+      this.touch(job, item);
+      const post = await this.runVersionProbe(target);
+      item.to_version = post.available ? post.version : installRes.verifiedVersion;
+      if (!item.to_version || compareSemver(item.to_version, exact) !== 0) {
+        item.status = 'failed';
+        item.message = `更新后版本 ${item.to_version ?? '未知'} 与目标版本 ${exact} 不一致，请检查安装目录。`;
+        return;
+      }
+      item.status = item.to_version !== item.from_version || job.reinstall || !!switchedChannel ? 'updated' : 'up_to_date';
+      const prefix = switchedChannel ? `已切换至 ${switchedChannel} 通道并` : '已';
+      item.message = job.reinstall ? `已重新安装 ${item.to_version}`
+        : item.status === 'updated' ? `${prefix}从 ${item.from_version} 升级到 ${item.to_version}` : `已是目标版本 ${item.to_version}`;
+      return;
+    }
+
+    // Non-interactive side-by-side MiniMax npm-prefix v2 installer (avoids TTY prompt in `mcode update`)
+    if (minimaxPrefix && classification.install_dir && classification.package_name) {
+      if (!exact) {
+        item.status = 'failed';
+        item.message = '未获取到 MiniMax 目标版本号，请重新检查后重试。';
+        return;
+      }
+      item.status = 'updating';
+      onLog(`$ npm install -g --prefix ${classification.install_dir}/releases/${exact} ${classification.package_name}@${exact}\n`);
+      this.touch(job, item);
+      const mmRes = await installMinimaxPrefixRelease({
+        installRoot: classification.install_dir,
+        targetVersion: exact,
+        packageName: classification.package_name,
+        registry: classification.registry,
+        platform: this.platform,
+        reinstall: job.reinstall,
+        runCommand: runner,
+        onLog,
+      });
+      if (!mmRes.ok) {
+        item.status = 'failed';
+        item.message = mmRes.error ?? `MiniMax ${exact} 安装失败，请查看输出日志。`;
+        return;
+      }
+      if (mmRes.cliScriptPath) {
+        target.classification = { ...classification, display_path: mmRes.cliScriptPath };
+      }
+      item.status = 'verifying';
+      this.touch(job, item);
+      const post = await this.runVersionProbe(target);
+      item.to_version = post.available ? post.version : mmRes.verifiedVersion;
+      if (!item.to_version || compareSemver(item.to_version, exact) !== 0) {
+        item.status = 'failed';
+        item.message = `更新后版本 ${item.to_version ?? '未知'} 与目标版本 ${exact} 不一致，请检查安装目录。`;
+        return;
+      }
+      item.status = item.to_version !== item.from_version || job.reinstall || !!switchedChannel ? 'updated' : 'up_to_date';
+      item.message = job.reinstall ? `已重新安装 ${item.to_version}`
+        : item.status === 'updated' ? `已从 ${item.from_version} 升级到 ${item.to_version}` : `已是目标版本 ${item.to_version}`;
+      return;
+    }
+
+    const planExact = grokNative && !job.target_version ? null : exact;
     const plan = buildUpdateCommandPlan({ provider, owner: classification.owner, executable: target.resolved_path,
       updateExecutable: classification.update_executable, packageName: classification.package_name,
       installDir: classification.install_dir, registry: classification.registry, distTag: classification.dist_tag,
-      exactVersion: exact, platform: this.platform, reinstall: job.reinstall });
+      targetChannel, exactVersion: planExact, platform: this.platform, reinstall: job.reinstall });
     if (!plan) return block([{ code: 'UNSUPPORTED_TARGET', message: '没有可用于此安装的受控更新命令，请重新检查。' }]);
     if (this.platform === 'win32' && plan.inPlace && entry && /\.exe$/i.test(entry) && !/^(?:node|nodejs)\.exe$/i.test(path.win32.basename(entry))) {
       const scanner = this.hooks.scanExternalProcesses ?? defaultScanWindowsExternalProcesses;
@@ -840,6 +1223,17 @@ export class AgentUpdates {
     item.log = appendBoundedLog(item.log, `$ ${plan.displayCommand}\n`);
     this.touch(job, item);
     const env = stripEnvCaseInsensitive(process.env, plan.stripEnvKeys);
+    if (plan.extraEnv) Object.assign(env, plan.extraEnv);
+    if (grokHome && !env.GROK_HOME) env.GROK_HOME = grokHome;
+    const paths = this.platform === 'win32' ? path.win32 : path.posix;
+    if (paths.isAbsolute(plan.executable)) {
+      const exeDir = paths.dirname(plan.executable);
+      const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+      const currentPath = env[pathKey] ?? '';
+      if (!currentPath.split(paths.delimiter).some((seg) => normalizePathForKey(seg, this.platform) === normalizePathForKey(exeDir, this.platform))) {
+        env[pathKey] = currentPath ? `${exeDir}${paths.delimiter}${currentPath}` : exeDir;
+      }
+    }
     if (classification.owner === 'bun_global' && classification.install_dir) env.BUN_INSTALL = path.dirname(path.dirname(classification.install_dir));
     const result = await runner({ executable: plan.executable, args: plan.args, cwd: plan.cwd, env,
       timeoutMs: UPDATE_TIMEOUT_MS, onOutput: onLog });
@@ -857,13 +1251,24 @@ export class AgentUpdates {
       item.status = 'failed';
       item.message = item.broken ? '更新后无法运行 --version，请检查安装或重新安装。'
         : `更新命令失败，当前版本为 ${item.to_version}。`;
+    } else if (explicitTarget && exact) {
+      if (compareSemver(item.to_version, exact) !== 0) {
+        item.status = 'failed';
+        item.message = `更新后版本 ${item.to_version} 与目标版本 ${exact} 不一致，请检查安装位置。`;
+      } else {
+        item.status = item.to_version !== item.from_version || job.reinstall || !!switchedChannel ? 'updated' : 'up_to_date';
+        const prefix = switchedChannel ? `已切换至 ${switchedChannel} 通道并` : '已';
+        item.message = job.reinstall ? `已重新安装 ${item.to_version}`
+          : item.status === 'updated' ? `${prefix}从 ${item.from_version} 更新到 ${item.to_version}` : `已是目标版本 ${item.to_version}`;
+      }
     } else if (compareSemver(item.to_version, exact) === -1 || (!job.reinstall && compareSemver(item.to_version, item.from_version) === -1)) {
       item.status = 'failed';
       item.message = `更新后版本 ${item.to_version} 低于预期 ${exact ?? item.from_version}，请检查安装位置。`;
     } else {
       item.status = item.to_version !== item.from_version || job.reinstall ? 'updated' : 'up_to_date';
       item.message = job.reinstall ? `已重新安装 ${item.to_version}`
-        : item.status === 'updated' ? `已从 ${item.from_version} 升级到 ${item.to_version}` : `已是最新版本 ${item.to_version}`;
+        : item.status === 'updated' ? `已从 ${item.from_version} 升级到 ${item.to_version}`
+          : claudeNative ? `当前 ${activeChannel} 通道已是最新（${item.to_version}）。` : `已是最新版本 ${item.to_version}`;
     }
   }
 
@@ -872,8 +1277,19 @@ export class AgentUpdates {
     const classification = target.classification;
     const ok = status === 'updated' || status === 'up_to_date';
     stored.current_version = item.to_version ?? item.from_version ?? stored.current_version;
-    stored.latest_version = item.target_version;
-    stored.update_available = versionAvailable(stored.current_version, stored.latest_version);
+    if (target.channel_versions !== undefined) stored.channel_versions = target.channel_versions;
+    if (target.source_branch !== undefined) stored.source_branch = target.source_branch;
+    if (target.source_commit !== undefined) stored.source_commit = target.source_commit;
+    if (target.source_remote_commit !== undefined) stored.source_remote_commit = target.source_remote_commit;
+    if (target.source_dirty !== undefined) stored.source_dirty = target.source_dirty;
+    const channelKey = classification.dist_tag ?? (classification.check_mode === 'claude_native_release' ? 'latest' : null);
+    const channelLatest = channelKey && stored.channel_versions?.[channelKey]
+      ? stored.channel_versions[channelKey]!
+      : stored.channel_versions?.latest ?? item.target_version;
+    stored.latest_version = channelLatest;
+    stored.update_available = classification.check_mode === 'git_source'
+      ? (stored.source_commit && stored.source_remote_commit ? stored.source_commit !== stored.source_remote_commit : false)
+      : versionAvailable(stored.current_version, stored.latest_version);
     stored.health = item.broken ? 'broken' : item.to_version ? 'ok' : stored.health;
     stored.check_status = ok ? 'ok' : 'error';
     if (ok) stored.checked_at = item.finished_at;

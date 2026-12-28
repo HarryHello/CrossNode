@@ -1,6 +1,5 @@
 export {
   SWARM_COORDINATOR_NAME,
-  SWARM_DEFAULT_MAX_ACTIVE_WORKERS,
   SWARM_DEFAULT_PAIR_HARD_CAP,
   SWARM_DELTA_KEEP_RECENT_POSTS,
   SWARM_DELTA_MAX_CHARS,
@@ -28,7 +27,9 @@ export {
   authorizedSlotInputSchema,
   deriveSwarmMemberAccessScope,
   isSwarmBroadcastDeliveredTo,
+  isSwarmWorkerWorkspaceJailed,
   partitionSwarmMembersByScope,
+  resolveSwarmHostPermissionMode,
   swarmAttestedEvidenceSchema,
   swarmAttestedOperationSchema,
   swarmBaseModeSchema,
@@ -85,6 +86,7 @@ export type {
   SwarmCreateLandingInput,
   SwarmDeliveryReceipt,
   SwarmDeliveryStatus,
+  SwarmHostPermissionMode,
   SwarmKillInput,
   SwarmLandingRecord,
   SwarmLandingStatus,
@@ -123,7 +125,7 @@ export type {
 export {
   SwarmStore,
   adaptiveEpochWakeLimit,
-  canManageSwarmMember,
+  canManageSwarmMembers,
   computeSwarmBudgetSummary,
 } from './store.ts';
 export type {
@@ -174,10 +176,12 @@ export {
   buildSelfHandoffPack,
   buildStructuredHandoffPack,
   formatAuthorizedSlotsXml,
+  formatSubagentAvailabilityXml,
   resolveContextTransfer,
 } from './handoff.ts';
 export type {
   SwarmContextTransferMode,
+  SwarmLimitedSubagentWorker,
   SwarmDirtyFileEntry,
   SwarmForkBoundaryDeltaInput,
   SwarmForkDegradeReason,
@@ -234,7 +238,9 @@ export {
   SWARM_MEMBER_ERROR_ATTR_MAX_CHARS,
   SWARM_MEMBER_ERROR_CODE_MAX_CHARS,
   SWARM_MEMBER_ERROR_MESSAGE_MAX_CHARS,
+  buildWorkerFailureNotice,
+  classifySwarmWorkerFailure,
   formatSwarmMemberErrorSummary,
   sanitizeSwarmMemberError,
 } from './member-error.ts';
-export type { SwarmMemberErrorSummary } from './member-error.ts';
+export type { SwarmMemberErrorSummary, SwarmWorkerFailureKind } from './member-error.ts';

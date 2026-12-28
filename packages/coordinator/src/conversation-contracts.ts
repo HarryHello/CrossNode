@@ -122,6 +122,13 @@ export const conversationProcedures = {
     id,
     interrupt_if_unsteerable: z.boolean().default(true),
   }).strict(),
+  /** Sends every queued input at once. A stale `session_id` never interrupts a newer turn. */
+  'conversations.interjection.flush': z.object({
+    conversation_id: id,
+    interrupt: z.enum(['always', 'if_unsteerable']),
+    session_id: id.optional(),
+  }).strict(),
+  'conversations.interjection.take_back': z.object({ conversation_id: id }).strict(),
   'conversations.goal.get': z.object({conversation_id:id}).strict(),
   'conversations.goal.set': z.object({conversation_id:id,id,expected_revision:z.number().int().positive(),objective:z.string().trim().min(1).max(20000),max_rounds:z.number().int().min(1).max(1000).nullable().default(null)}).strict(),
   'conversations.goal.update': z.object({conversation_id:id,goal_id:id,expected_revision:z.number().int().positive(),action:z.enum(['pause','resume','stop']),interrupt:z.boolean().default(true)}).strict(),
@@ -201,6 +208,8 @@ export const conversationProcedures = {
     })
     .strict(),
   'conversations.unread_counts': z.object({}).strict(),
+  /** What the running turns of the conversation list are doing right now. */
+  'conversations.activity': z.object({ session_ids: z.array(id).min(1).max(100) }).strict(),
   'conversations.list_archived': z
     .object({
       project_id: id.optional(),

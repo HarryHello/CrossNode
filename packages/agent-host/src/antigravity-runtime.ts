@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resumeAcpSession } from './acp-session-resume.ts';
 import os from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AgentAudioInput, AgentEmbeddedContextInput, AgentImageInput } from './image-input.ts';
 import {
   attachmentTransportLimits,
@@ -33,7 +33,6 @@ import { OutputImageCollector } from './output-images.ts';
 import { AntigravityGeneratedImages, antigravityBrainDirectory, isAntigravityImageGeneration } from './antigravity-output-images.ts';
 import {
   AntigravitySubagentTracker,
-  normalizeAntigravitySubagentPolicy,
   normalizeAntigravityWebSearch,
   prepareAntigravityCrossnodeHook,
   createAntigravityToolObserver,
@@ -59,7 +58,7 @@ import {
 } from '../../contracts/src/usage-limit.ts';
 import type { UserAnswer, UserQuestion } from '../../contracts/src/user-input.ts';
 import type { NativeForkSpec } from './native-fork.ts';
-import type { SwarmRuntimeControls } from './swarm-controls.ts';
+import { resolveEffectiveSubagentPolicy, type SwarmRuntimeControls } from './swarm-controls.ts';
 
 type ObjectValue = Record<string, unknown>;
 const record = (value: unknown): value is ObjectValue => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -258,6 +257,8 @@ export interface AntigravityRuntimeOptions {
   mcpServers?: AntigravityMcpServer[];
   resume?: string;
   fork?: NativeForkSpec;
+  /** Lightweight one-shot eager fork: skip MCP/Hook scans, model checks, and brain baselines. */
+  forkOnly?: boolean;
   model?: string;
   reasoningEffort?: string;
   webSearch?: 'disabled' | 'live';
@@ -366,7 +367,7 @@ function hookOptions(options: AntigravityRuntimeOptions, policy: NonNullable<Ant
   subagentPolicy = options.subagentPolicy, webSearch = options.webSearch) {
   return {
     webSearch: normalizeAntigravityWebSearch(webSearch),
-    subagentPolicy: options.swarm?.role === 'worker' ? 'off' as const : subagentPolicy,
+    subagentPolicy: resolveEffectiveSubagentPolicy(subagentPolicy, options.swarm),
     mcpSchemaRoot: path.join(policy.geminiDir, policy.appDataDir, 'mcp'),
     brainRoot: path.join(policy.geminiDir, policy.appDataDir, 'brain'),
     swarm: options.swarm,
@@ -385,6 +386,10 @@ export interface AntigravityRuntime {
   stopSubagent(nativeId: string, signal?: AbortSignal, expectedAttemptId?: string): Promise<void>;
   prompt(options: AntigravityRuntimePrompt): Promise<AntigravityRuntimeResult>;
   control(options: AntigravityRuntimeControl): Promise<AntigravityRuntimeResult>;
+  forkSession?(
+    options: { sourceNativeSessionId: string; cwd: string },
+    signal?: AbortSignal,
+  ): Promise<{ native_session_id: string }>;
   close(): Promise<void>;
 }
 export type PreparedAntigravityRuntime = {
@@ -397,6 +402,10 @@ export type PreparedAntigravityRuntime = {
 export const ANTIGRAVITY_UNIFIED_SESSION_FLAG = 'antigravity-unified-session';
 export const ANTIGRAVITY_LEGACY_TOKEN_FILE = 'antigravity-oauth-token';
 export const ANTIGRAVITY_UNIFIED_TOKEN_FILE = 'antigravity-unified-oauth-token';
+/** File-based credential storage (SSH / WSL / headless Linux), measured on agy 1.6.4: `agy login`
+ * writes this pair to `antigravity-cli`, while `agy acp` reads it only from its own app directory. */
+export const ANTIGRAVITY_FILE_LOGIN_TOKEN = 'antigravity-oauth-token-unified';
+export const ANTIGRAVITY_FILE_LOGIN_MARKER = 'antigravity-oauth-token-unified-session';
 
 const MAX_ANTIGRAVITY_TOKEN_FILE_BYTES = 65536;
 const LINUX_SESSION_ENV_KEYS = [
@@ -466,6 +475,55 @@ async function isValidAntigravityTokenFile(filePath: string): Promise<boolean> {
     return stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= MAX_ANTIGRAVITY_TOKEN_FILE_BYTES;
   } catch {
     return false;
+  }
+}
+
+/** Directory holding the `agy login` files this profile should use, if any. */
+export async function findAntigravityFileLogin(
+  ownerHome: string,
+  geminiDir: string,
+  appDataDir: string,
+): Promise<string | undefined> {
+  const signedInAt = async (directory: string): Promise<number | undefined> => {
+    const token = path.join(directory, ANTIGRAVITY_FILE_LOGIN_TOKEN);
+    if (!(await isValidAntigravityUnifiedSessionFlag(path.join(directory, ANTIGRAVITY_FILE_LOGIN_MARKER)))) return undefined;
+    if (!(await isValidAntigravityTokenFile(token))) return undefined;
+    return (await fs.lstat(token).catch(() => null))?.mtimeMs;
+  };
+  const own = path.resolve(geminiDir, appDataDir);
+  const cli = path.resolve(geminiDir, 'antigravity-cli');
+  const ownerCli = path.resolve(ownerHome, '.gemini', 'antigravity-cli');
+  // `agy login` always writes to antigravity-cli, so it outranks the copy made for ACP earlier.
+  if ((await signedInAt(cli)) !== undefined) return cli;
+  const ownTime = await signedInAt(own);
+  if (cli === ownerCli) return ownTime === undefined ? undefined : own;
+  // A custom gemini_dir may hold a separate account: the default login only fills in
+  // when that directory has none, or replaces an older `agy login` copy.
+  if (ownTime === undefined && await isValidAntigravityTokenFile(path.join(own, ANTIGRAVITY_LEGACY_TOKEN_FILE))) return undefined;
+  const ownerTime = await signedInAt(ownerCli);
+  if (ownerTime !== undefined && (ownTime === undefined || ownerTime > ownTime)) return ownerCli;
+  return ownTime === undefined ? undefined : own;
+}
+
+/** Copy the token first and the marker last, so agy never sees a marker without its token. */
+export async function copyAntigravityFileLogin(source: string, target: string): Promise<void> {
+  if (path.resolve(source) === path.resolve(target)) return;
+  await fs.mkdir(target, { recursive: true, mode: 0o700 });
+  for (const name of [ANTIGRAVITY_FILE_LOGIN_TOKEN, ANTIGRAVITY_FILE_LOGIN_MARKER]) {
+    const bytes = await fs.readFile(path.join(source, name));
+    const file = path.join(target, name);
+    const existing = await fs.lstat(file).catch(() => null);
+    if (existing) {
+      if (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1) return;
+      if (bytes.equals(await fs.readFile(file))) continue;
+    }
+    const staging = `${file}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(staging, bytes, { mode: 0o600, flag: 'wx' });
+      await fs.rename(staging, file);
+    } finally {
+      await fs.rm(staging, { force: true }).catch(() => {});
+    }
   }
 }
 
@@ -573,7 +631,18 @@ export async function prepareAntigravityChildEnvironment(cwd: string, source: No
       stageFileTokens = true;
     }
   }
-  if (stageFileTokens && auth?.policy) {
+  const fileLogin = stageFileTokens && auth?.policy
+    ? await findAntigravityFileLogin(ownerHome, auth.policy.geminiDir, auth.policy.appDataDir)
+    : undefined;
+  if (fileLogin && auth?.policy) {
+    for (const target of [
+      path.join(auth.policy.geminiDir, auth.policy.appDataDir),
+      path.join(home, '.gemini', 'antigravity-cli'),
+    ]) {
+      // Non-fatal: let agy proceed and report auth state cleanly.
+      await copyAntigravityFileLogin(fileLogin, target).catch(() => {});
+    }
+  } else if (stageFileTokens && auth?.policy) {
     const policyTokenPath = path.join(auth.policy.geminiDir, auth.policy.appDataDir, ANTIGRAVITY_LEGACY_TOKEN_FILE);
     const cliTokenPaths = [
       path.join(auth.policy.geminiDir, 'antigravity-cli', ANTIGRAVITY_LEGACY_TOKEN_FILE),
@@ -990,9 +1059,10 @@ async function startAntigravityProcess(
   let initialDefaultModel: string | undefined;
   let initialDefaultThoughtLevel: string | undefined;
   let explicitThoughtLevelApplied = false;
-  let activeSubagentPolicy: AntigravitySubagentPolicy = options.swarm?.role === 'worker'
-    ? 'off'
-    : normalizeAntigravitySubagentPolicy(options.subagentPolicy);
+  let activeSubagentPolicy: AntigravitySubagentPolicy = resolveEffectiveSubagentPolicy(
+    options.subagentPolicy,
+    options.swarm,
+  );
   let activeWebSearch: 'disabled' | 'live' = normalizeAntigravityWebSearch(options.webSearch);
   type PendingQuestion = { toolCallId: string; questions: UserQuestion[]; bufferedChunks: ObjectValue[] };
   type PromptFlight = {
@@ -1162,6 +1232,17 @@ async function startAntigravityProcess(
   };
   // Owned bridge servers as ACP exposes their tools: mcp_<server>_<tool>.
   let ownedServers: string[] = [];
+  // Child session IDs forked in-process from this resident runtime; agy may emit a late
+  // available_commands_update for them even after session/close(childId).
+  const forkedChildSessionIds = new Set<string>();
+  const rememberForkedChild = (childId: string) => {
+    forkedChildSessionIds.delete(childId);
+    forkedChildSessionIds.add(childId);
+    if (forkedChildSessionIds.size > 64) {
+      const oldest = forkedChildSessionIds.values().next().value;
+      if (oldest !== undefined) forkedChildSessionIds.delete(oldest);
+    }
+  };
   const observeTools = () => unverifiedVersion
     ? createAntigravityToolObserver(ownedServers, hookOptions(options, policy, activeSubagentPolicy, activeWebSearch))
     : undefined;
@@ -1403,6 +1484,16 @@ async function startAntigravityProcess(
           throw error('ACP_PROTOCOL_ERROR', 'Invalid ACP session update.');
         const update = value.params.update;
         const childUpdate = sessionId && value.params.sessionId !== sessionId;
+        if (childUpdate && forkedChildSessionIds.has(value.params.sessionId)) {
+          if (
+            update.sessionUpdate === 'available_commands_update' ||
+            update.sessionUpdate === 'config_option_update' ||
+            update.sessionUpdate === 'current_mode_update' ||
+            update.sessionUpdate === 'session_info_update'
+          ) {
+            return;
+          }
+        }
         if (childUpdate && !subagents?.isKnownChildSession(value.params.sessionId))
           throw error('NATIVE_SESSION_MISMATCH', 'Antigravity update belongs to another native context.');
         if (active && !replaying && unverifiedVersion && active.toolBypassed?.(value.params.sessionId, update)) {
@@ -1737,9 +1828,10 @@ async function startAntigravityProcess(
           return false;
         }
       }
-      if (settings.subagentPolicy !== undefined && options.swarm?.role !== 'worker') {
-        await writeAntigravitySubagentPolicy(options.cwd, settings.subagentPolicy);
-        activeSubagentPolicy = normalizeAntigravitySubagentPolicy(settings.subagentPolicy);
+      if (settings.subagentPolicy !== undefined) {
+        const nextPolicy = resolveEffectiveSubagentPolicy(settings.subagentPolicy, options.swarm);
+        await writeAntigravitySubagentPolicy(options.cwd, nextPolicy);
+        activeSubagentPolicy = nextPolicy;
       }
       if (settings.webSearch !== undefined) {
         await writeAntigravityWebSearchPolicy(options.cwd, settings.webSearch);
@@ -2521,6 +2613,46 @@ async function startAntigravityProcess(
         }
       } finally { preparingPrompt = false; }
     },
+    async forkSession(forkOpts, signal) {
+      signal?.throwIfAborted();
+      if (closed || closing || poisoned || active || initializing || preparingPrompt || !sessionId || sessionId !== forkOpts.sourceNativeSessionId) {
+        throw error('RESIDENT_FORK_UNAVAILABLE', 'Antigravity resident runtime is busy or does not own the requested session.');
+      }
+      const agentCapabilities = initialized.agentCapabilities as ObjectValue;
+      const sessionCapabilities = record(agentCapabilities.sessionCapabilities)
+        ? agentCapabilities.sessionCapabilities
+        : record(agentCapabilities.session_capabilities)
+          ? agentCapabilities.session_capabilities
+          : {};
+      if (!record(sessionCapabilities.fork)) {
+        throw error('NATIVE_FORK_UNAVAILABLE', 'Installed Antigravity CLI does not advertise ACP session/fork (requires agy >= 1.5.23).');
+      }
+      let created: unknown;
+      try {
+        created = await request('session/fork', {
+          cwd: forkOpts.cwd,
+          mcpServers: [],
+          sessionId: forkOpts.sourceNativeSessionId,
+        }, 25000);
+      } catch (cause) {
+        if (record(cause) && cause.code === 'ACP_RPC_ERROR') {
+          if (cause.rpcCode === -32601)
+            throw error('NATIVE_FORK_UNAVAILABLE', 'Installed Antigravity CLI does not implement ACP session/fork.');
+          if (cause.rpcCode === -32002)
+            throw error('NATIVE_FORK_UNAVAILABLE', 'Source Antigravity native session was not found on the execution node.');
+        }
+        throw cause;
+      }
+      if (!record(created) || !id(created.sessionId) || created.sessionId === forkOpts.sourceNativeSessionId) {
+        throw error('NATIVE_SESSION_MISMATCH', 'Antigravity did not confirm a distinct forked native session.');
+      }
+      const childSessionId = created.sessionId;
+      rememberForkedChild(childSessionId);
+      if (record(sessionCapabilities.close)) {
+        await request('session/close', { sessionId: childSessionId }, 5000).catch(() => {});
+      }
+      return { native_session_id: childSessionId };
+    },
     close,
   };
 
@@ -2539,9 +2671,10 @@ async function startAntigravityProcess(
     let hasModelOption = false;
     try {
       options = turnOptions;
-      activeSubagentPolicy = options.swarm?.role === 'worker'
-        ? 'off'
-        : normalizeAntigravitySubagentPolicy(options.subagentPolicy);
+      activeSubagentPolicy = resolveEffectiveSubagentPolicy(
+        options.subagentPolicy,
+        options.swarm,
+      );
       activeWebSearch = normalizeAntigravityWebSearch(options.webSearch);
       dashboard?.close();
       dashboard = createDashboard();
@@ -2606,6 +2739,10 @@ async function startAntigravityProcess(
       }
       const announced = session.availableCommands;
       session = created as ObjectValue; sessionId = options.resume ?? (created as ObjectValue).sessionId as string;
+      if (options.forkOnly && options.fork) {
+        initializing = false;
+        return runtimeHandle;
+      }
       dashboard?.setSession(sessionId);
       if (Array.isArray(announced)) {
         session.availableCommands = announced;
@@ -2698,19 +2835,22 @@ export async function prepareAntigravityRuntime(options: AntigravityRuntimeOptio
 export async function createAntigravityRuntime(options: AntigravityRuntimeOptions): Promise<AntigravityRuntime> {
   options.signal?.throwIfAborted();
   validateAntigravitySessionOptions(options);
+  const forkOnly = Boolean(options.forkOnly && options.fork);
   const [mcpServers, policy] = await Promise.all([
-    servers(options),
+    forkOnly ? Promise.resolve([] as AntigravityMcpServer[]) : servers(options),
     options.preparedPolicy ? Promise.resolve(options.preparedPolicy) : prepareAntigravityCrossnodePolicy(options),
   ]);
   const ownedServerNames = mcpServers.map(server => server.name);
-  await assertAntigravityMcpIsolation({
-    geminiDir: policy.geminiDir,
-    cwd: options.cwd,
-    ownedServerNames,
-  });
+  if (!forkOnly) {
+    await assertAntigravityMcpIsolation({
+      geminiDir: policy.geminiDir,
+      cwd: options.cwd,
+      ownedServerNames,
+    });
+  }
   const [environment] = await Promise.all([
     prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy }),
-    prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, hookOptions(options, policy)),
+    ...(forkOnly ? [] : [prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, hookOptions(options, policy))]),
   ]);
   assertValidAntigravityExecutableArgs(options.executableArgs);
   options.signal?.throwIfAborted();

@@ -21,6 +21,7 @@ import {
 } from './lib-elicitation.ts';
 import { t as tr, useLocale } from './lib-i18n.ts';
 import { useStore } from './lib-store.ts';
+import { keepsUnsent } from './lib-unsent.ts';
 import { currentQuestionRecord } from './lib-user-questions.ts';
 import { Button, ErrorNote, Notice, useAction } from './ui-kit.tsx';
 import './styles-elicitation.css';
@@ -29,6 +30,7 @@ import { Select } from './ui-select.tsx';
 // Like ordinary question drafts, these survive conversation switches in memory only.
 // URL requests never enter this map; neither signed URLs nor answers go to localStorage.
 const drafts = new Map<string, ElicitationDrafts>();
+keepsUnsent(() => drafts.size > 0);
 
 export function ElicitationCard({ record, name, onChanged }: {
   record: UserInputRecord & { elicitation: Elicitation };

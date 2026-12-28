@@ -14,6 +14,7 @@ import {
 import type { NativeDiagnosticResult } from '../../agent-host/src/native-diagnostics.ts';
 import { agentEnvironment, runtimeSettings } from '../../agent-host/src/runtime-settings.ts';
 import { swarmRuntimeControlsSchema } from '../../agent-host/src/swarm-controls.ts';
+import type { SwarmRuntimeControls } from '../../agent-host/src/swarm-controls.ts';
 import { nativeAgentEnvironment } from '../../agent-host/src/native-config.ts';
 import { dshNativeResolutionOptions } from '../../agent-host/src/dsh-native.ts';
 import { resolveAgentExecutable } from '../../agent-host/src/quota-executable.ts';
@@ -132,6 +133,24 @@ export type AgentRuntimeSnapshot = ReturnType<typeof previewAgentProfile> & {
   resume_compatibility?: ResumeCompatibility;
 };
 
+/** Bind Swarm launch controls. Sending and speculative startup must produce the same hash. */
+export function withSwarmControls(
+  snapshot: AgentRuntimeSnapshot,
+  swarm: SwarmRuntimeControls,
+): AgentRuntimeSnapshot {
+  const runtime = { ...snapshot.runtime, swarm };
+  const binding = {
+    provider: snapshot.provider,
+    node_id: snapshot.node_id,
+    node_runtime_hash: snapshot.node_runtime_hash,
+    executable: snapshot.executable,
+    executable_args: snapshot.executable_args,
+    model: snapshot.model,
+    runtime,
+  };
+  return { ...snapshot, runtime, runtime_hash: hash(canonical(binding)) };
+}
+
 /** Reconstruct the exact launch binding, including keys omitted by JSON persistence. */
 function verifiedRuntimeBinding(snapshot: AgentRuntimeSnapshot) {
   const { swarm: rawSwarm, ...profileRuntime } = snapshot.runtime as typeof snapshot.runtime & {
@@ -168,6 +187,25 @@ function verifiedRuntimeBinding(snapshot: AgentRuntimeSnapshot) {
 export function claudeLiveRuntimeHash(snapshot: AgentRuntimeSnapshot): string | undefined {
   if (snapshot.provider !== 'claude') return undefined;
   return liveInferenceRuntimeHash(snapshot);
+}
+
+/** The live key of the providers whose old chats are resumed before a message arrives. */
+export function historyLiveRuntimeHash(snapshot: AgentRuntimeSnapshot): string | undefined {
+  return claudeLiveRuntimeHash(snapshot) ?? antigravityLiveRuntimeHash(snapshot);
+}
+
+/** True when a resumed process launched for one snapshot can serve the other:
+ * identical, or different only in choices it can switch before the next input. */
+export function historyLiveCompatible(left: AgentRuntimeSnapshot, right: AgentRuntimeSnapshot): boolean {
+  if (left.runtime_hash === right.runtime_hash) return true;
+  const live = historyLiveRuntimeHash(left);
+  return live !== undefined && live === historyLiveRuntimeHash(right);
+}
+
+/** Conversation options without the model and effort, which a resumed process can switch. */
+export function withoutLiveInference(options: object): object {
+  const { model: _model, reasoning_effort: _effort, ...fixed } = options as Record<string, unknown>;
+  return fixed;
 }
 
 export function codexLiveRuntimeHash(snapshot: AgentRuntimeSnapshot): string | undefined {
@@ -209,6 +247,7 @@ function liveInferenceRuntimeHash(snapshot: AgentRuntimeSnapshot): string | unde
       reasoning_effort: _effort,
       subagent_policy: _subagentPolicy,
       web_search: _webSearch,
+      max_turns: _maxTurns,
       ...restRuntime
     } = binding.runtime;
     const runtime =
@@ -225,8 +264,9 @@ export function sameRuntimeAfterCodexUpdate(
   current: AgentRuntimeSnapshot | null | undefined,
   allowInferenceChange = false,
   options: ExecutableResolutionOptions = {},
+  allowProfileChange = false,
 ) {
-  if (!previous || !current || previous.profile_id !== current.profile_id) return false;
+  if (!previous || !current || (!allowProfileChange && previous.profile_id !== current.profile_id)) return false;
   if (previous.executable === current.executable) return false;
   const recovered = resolveAgentExecutable(previous, options);
   if (recovered === previous.executable || recovered !== current.executable) return false;
