@@ -1,4 +1,6 @@
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { noClockSubscription, serverClockSnapshot, sharedClock } from './lib-clock.ts';
+import { isPowerPaused } from './lib-power.ts';
 import { useLocale } from './lib-i18n.ts';
 import { formatClaudeDuration, formatClaudeTokens } from './lib-claude-spinner.ts';
 import {
@@ -16,7 +18,19 @@ const DWELL_MS = 140;
 type ShardStyle = CSSProperties & Record<`--${string}`, string>;
 
 const AntigravitySpiritCrystal = memo(function AntigravitySpiritCrystal() {
+  const stageRef = useRef<HTMLSpanElement>(null);
   const uid = useId().replace(/:/g, '');
+  useEffect(() => {
+    const node = stageRef.current;
+    if (!node || typeof IntersectionObserver !== 'function') return;
+    const observer = new IntersectionObserver((entries) => {
+      const visible = entries.some((entry) => entry.isIntersecting);
+      if (visible) node.removeAttribute('data-offscreen');
+      else node.setAttribute('data-offscreen', '1');
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   const dreamGlowId = `ag-dream-glow-${uid}`;
   const voidFlashId = `ag-void-${uid}`;
   const bodyMaskId = `ag-mask-${uid}`;
@@ -50,7 +64,7 @@ const AntigravitySpiritCrystal = memo(function AntigravitySpiritCrystal() {
     });
 
   return (
-    <span className="ag-gem-stage" aria-hidden="true">
+    <span ref={stageRef} className="ag-gem-stage" aria-hidden="true">
       <svg className="ag-gem-svg" viewBox="0 0 30 30" focusable="false">
         <defs>
           <radialGradient id={dreamGlowId} cx="50%" cy="50%" r="50%">
@@ -277,7 +291,7 @@ function useAnimatedTokens(target: number, seed: string, reducedMotion: boolean)
       setUpdating(false);
       return;
     }
-    if (reducedMotion || target <= currentRef.current) {
+    if (reducedMotion || isPowerPaused() || target <= currentRef.current) {
       currentRef.current = target;
       setDisplayed(target);
       setUpdating(false);
@@ -291,6 +305,12 @@ function useAnimatedTokens(target: number, seed: string, reducedMotion: boolean)
     setUpdating(true);
 
     const tick = (now: number) => {
+      if (isPowerPaused()) {
+        currentRef.current = target;
+        setDisplayed(target);
+        setUpdating(false);
+        return;
+      }
       const progress = Math.min(1, (now - start) / duration);
       const eased = 1 - (1 - progress) ** 3;
       const next = progress >= 1 ? target : Math.round(from + delta * eased);
@@ -334,14 +354,13 @@ export function AntigravityLiveSpinner({
     const parsed = Date.parse(startedAt);
     return Number.isFinite(parsed) ? parsed : mountTime;
   }, [startedAt, mountTime]);
-  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
-
-  useEffect(() => {
-    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
-    update();
-    const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
-  }, [startMs]);
+  const clock = sharedClock(1000);
+  const nowMs = useSyncExternalStore(
+    hideElapsed ? noClockSubscription : clock.subscribe,
+    hideElapsed ? serverClockSnapshot : clock.getSnapshot,
+    serverClockSnapshot,
+  );
+  const elapsedSec = hideElapsed ? 0 : Math.max(0, Math.floor(((nowMs || Date.now()) - startMs) / 1000));
 
   const verb = resolveAntigravitySpinnerText(seed, activity);
   const outputTokens = tokens?.outputTokens ?? 0;

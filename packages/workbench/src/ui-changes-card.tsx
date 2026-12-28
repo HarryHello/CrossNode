@@ -3,6 +3,7 @@ import {useEffect, useId, useMemo, useRef, useState, type ReactNode} from 'react
 import {intents, newId, ownerToolMutation, read, replayIntent, toApiError, ApiError, type Data} from './lib-api.ts';
 import {useResource} from './lib-hooks.ts';
 import {useOnChange} from './lib-hooks2.ts';
+import {getPowerState, subscribePowerState} from './lib-power.ts';
 import {getLocale, t, useLocale} from './lib-i18n.ts';
 import {toast} from './lib-store.ts';
 import {changeDiffLines, changePathParts, pendingRestoreIntent} from './lib-changes-card.ts';
@@ -109,10 +110,25 @@ export function useConversationChanges({
   }, [conversationId, team, triggerReload]);
   useEffect(() => {
     if (!active || !conversationId) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && !loading.current) reloadRef.current();
-    }, 3000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const sync = () => {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      const state = getPowerState();
+      if (state === 'paused') return;
+      const ms = state === 'background' ? 9000 : 3000;
+      timer = setInterval(() => {
+        if (getPowerState() !== 'paused' && !loading.current) reloadRef.current();
+      }, ms);
+    };
+    sync();
+    const unsub = subscribePowerState(sync);
+    return () => {
+      if (timer !== undefined) clearInterval(timer);
+      unsub();
+    };
   }, [active, conversationId, sessionId, team]);
   return {
     ...summary,

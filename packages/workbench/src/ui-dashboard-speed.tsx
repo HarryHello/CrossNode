@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, type CSSProperties } from 'react';
 import type { ClawdMood, SpeedMascot } from './lib-clawd.ts';
 import { catFrames, catPaths, type CatFrame, type CatIdlePose } from './lib-cat-sprite.ts';
 import { DRAGON_BOX, DRAGON_GRID, DRAGON_K, dragonPicture, paintDragon } from './lib-dragon-sprite.ts';
+import { isPowerBackground, isPowerPaused, subscribePowerState } from './lib-power.ts';
 
 // Clawd, cell for cell from Claude Code's welcome art:  ▐▛███▜▌ / ▝▜█████▛▘ / ▘▘ ▝▝
 // Quadrant blocks are half a cell wide and half a cell tall, so one pixel is 1 wide and 2 tall.
@@ -196,18 +197,72 @@ export function DragonSprite({ x, y, mood, stride }: { x: number; y: number; moo
     // below that the dragon is rasterised again at one pixel per design unit instead of smearing.
     const density = dpr >= 1.75 ? 2 : 1;
     const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const cadenceMs = mood === 'sleep' ? 250 : mood === 'idle' ? 100 : 70;
     const start = performance.now();
-    let shown = '', frame = 0;
-    const draw = () => {
+    let shown = '';
+    let timer: number | undefined;
+    let inView = true;
+    const shouldAnimate = () => {
+      if (still || !inView) return false;
+      if (isPowerPaused()) return false;
+      if (isPowerBackground() && (mood === 'sleep' || mood === 'idle')) return false;
+      return true;
+    };
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const paint = () => {
       const picture = dragonPicture(mood, still ? 0 : (performance.now() - start) / 1000, stride, density);
       if (picture.key !== shown) {
         shown = picture.key;
         paintDragon(ctx, picture.grid(), dpr / density);
       }
-      if (!still) frame = requestAnimationFrame(draw);
     };
-    draw();
-    return () => cancelAnimationFrame(frame);
+    const schedule = () => {
+      clearTimer();
+      if (!shouldAnimate()) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        if (!shouldAnimate()) return;
+        paint();
+        schedule();
+      }, cadenceMs);
+    };
+    paint();
+    schedule();
+    const unsubPower = subscribePowerState(() => {
+      if (shouldAnimate()) {
+        if (timer === undefined) {
+          paint();
+          schedule();
+        }
+      } else {
+        clearTimer();
+      }
+    });
+    const observer =
+      typeof IntersectionObserver === 'function'
+        ? new IntersectionObserver((entries) => {
+            inView = entries.some((entry) => entry.isIntersecting);
+            if (shouldAnimate()) {
+              if (timer === undefined) {
+                paint();
+                schedule();
+              }
+            } else {
+              clearTimer();
+            }
+          })
+        : null;
+    observer?.observe(node);
+    return () => {
+      clearTimer();
+      unsubPower();
+      observer?.disconnect();
+    };
   }, [mood, stride, width, height]);
   return (
     <foreignObject className="dashboard-dragon" data-mood={mood} x={x - DRAGON_BOX.width / 2 - DRAGON_BOX.left}

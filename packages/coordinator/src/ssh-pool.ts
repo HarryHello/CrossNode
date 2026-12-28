@@ -36,7 +36,7 @@ export class SshPool {
   private lastProject = '';
   private closed = false;
   private generation = 0;
-  private timer: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setInterval>;
   private factory: (signal: AbortSignal) => Promise<Client>;
   private lastError: { code: string; message: string; at: string } | null = null;
   policy: SshPoolPolicy;
@@ -60,8 +60,16 @@ export class SshPool {
   ) {
     this.factory = factory;
     this.policy = sshPoolPolicySchema.parse(policy);
-    this.timer = setInterval(() => this.reap(), 1000);
-    this.timer.unref();
+  }
+  private syncTimer() {
+    const needed = !this.closed && this.entries.length > 0;
+    if (needed && !this.timer) {
+      this.timer = setInterval(() => this.reap(), 1000);
+      this.timer.unref();
+    } else if (!needed && this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
   }
   adopt(client: Client, lane: Lane = 'control') {
     if (this.closed) {
@@ -75,6 +83,7 @@ export class SshPool {
     }
     const entry: Entry = { client, lane, active: 0, idle: performance.now(), retiring: false, quarantined: false };
     this.entries.push(entry);
+    this.syncTimer();
     // ssh2 publishes a connection error before its asynchronous close event.
     // Forward observers may already be rebinding in that interval: fence new
     // admissions now, retaining existing leases until their own cleanup ends.
@@ -84,6 +93,7 @@ export class SshPool {
     });
     client.once('close', () => {
       this.entries = this.entries.filter((e) => e !== entry);
+      this.syncTimer();
       this.pump();
       this.onChange?.();
     });
@@ -110,6 +120,7 @@ export class SshPool {
     // A black-holed socket may never acknowledge end()/close. Release its
     // bounded pool slot after its last owned channel, then destroy locally.
     this.entries=this.entries.filter(item=>item!==entry);
+    this.syncTimer();
     entry.client.destroy();
   }
   configure(input: unknown) {
@@ -311,6 +322,7 @@ export class SshPool {
       entry.retiring = excess > 0;
       if (entry.retiring) excess--;
     }
+    this.syncTimer();
     this.onChange?.();
   }
   snapshot() {
@@ -335,7 +347,7 @@ export class SshPool {
   close() {
     this.closed = true;
     this.generation++;
-    clearInterval(this.timer);
+    this.syncTimer();
     for (const waiter of this.waiting.splice(0)) {
       this.clean(waiter);
       waiter.reject(new CrossnodeError('DISCONNECTED', 'SSH pool has closed.'));

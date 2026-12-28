@@ -34,6 +34,9 @@ mod startup;
 mod external_links;
 mod protected;
 mod window_state;
+mod power_state;
+#[cfg(target_os = "macos")]
+mod macos_power;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod macos_host;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -643,6 +646,10 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         let allowed_origin: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
         let nav_origin = allowed_origin.clone();
         let load_origin = allowed_origin.clone();
+        let power_tracker = Arc::new(Mutex::new(crate::power_state::PowerTracker::new()));
+        let power_ready = Arc::new(AtomicBool::new(false));
+        let power_after_load = power_tracker.clone();
+        let power_ready_after_load = power_ready.clone();
         let stop_state = setup_state.clone();
         let smoke_started = AtomicBool::new(false);
         let native_caption = Arc::new(AtomicBool::new(false));
@@ -662,6 +669,7 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             .initialization_script("window.__crossnodeCustomChrome = true;")
             .initialization_script(include_str!("../theme-bridge.js"))
             .initialization_script(include_str!("../update-bridge.js"))
+            .initialization_script(include_str!("../power-bridge.js"))
             .initialization_script(include_str!("../resize-bridge.js"))
             .initialization_script(if protected::is_protected() {
                 include_str!("../protected-bridge.js")
@@ -674,6 +682,15 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 None => url.as_str() == "about:blank",
             })
             .on_page_load(move |webview, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && load_origin.get().is_some_and(|origin| payload.url().origin().ascii_serialization() == *origin)
+                {
+                    power_ready_after_load.store(true, Ordering::Release);
+                    if let Some(window) = webview.app_handle().get_webview_window("main") {
+                        let next = crate::power_state::sample_tauri_power_state(&window, None);
+                        crate::power_state::push_power_state(&window, &power_after_load, next, true);
+                    }
+                }
                 if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                     && load_origin.get().is_some_and(|origin| payload.url().origin().ascii_serialization() == *origin)
                     && switch_caption.swap(false, Ordering::AcqRel)
@@ -745,6 +762,9 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         let close_single_instance = setup_single_instance.clone();
         let closing = Arc::new(AtomicBool::new(false));
         let launch_closing = closing.clone();
+        let power_events = power_tracker.clone();
+        let power_ready_events = power_ready.clone();
+        let closing_power = closing.clone();
         let last_maximized = Arc::new(AtomicBool::new(saved_size.is_some_and(|size| size.maximized)));
         let last_state = Arc::new(Mutex::new((
             window.is_maximized().unwrap_or_else(|_| saved_size.is_some_and(|size| size.maximized)),
@@ -752,6 +772,23 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             window.is_focused().unwrap_or(!smoke),
         )));
         window.on_window_event(move |event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::Focused(_)
+            ) && power_ready_events.load(Ordering::Acquire)
+                && !closing_power.load(Ordering::Acquire)
+            {
+                let focused_override = match event {
+                    tauri::WindowEvent::Focused(focused) => Some(*focused),
+                    _ => None,
+                };
+                if let Some(window) = browser_dock::shell_window(&handle, "main") {
+                    let next = crate::power_state::sample_tauri_power_state(&window, focused_override);
+                    crate::power_state::push_power_state(&window, &power_events, next, false);
+                }
+            }
             if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) {
                 if let Some(window) = browser_dock::shell_window(&handle,"main") {
                     if matches!(window.is_minimized(), Ok(false)) {

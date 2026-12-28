@@ -37,6 +37,7 @@ import {
   readStoredTypography,
 } from './lib-typography.ts';
 import { isStrayArrowControlInsert } from './lib-composer-keys.ts';
+import { initPowerLifecycle } from './lib-power.ts';
 
 // Set the saved theme before the first paint so the page and the desktop shell (which
 // observes <html data-theme>) never start in a different mode than the stored choice.
@@ -51,6 +52,7 @@ try {
   document.documentElement.dataset.lightPalette = lightPalette(null);
 }
 applyTypographyToDocument(readStoredTypography());
+initPowerLifecycle();
 
 const root = document.getElementById('root');
 function EntryPoint() {

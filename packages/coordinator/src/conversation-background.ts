@@ -395,6 +395,16 @@ export class ConversationBackground {
       );
     this.ports.emit(chat.id, this.state(chat.id)!);
   }
+  hasPendingWork(): boolean {
+    if (this.closed) return false;
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM conversation_background_continuations WHERE state IN ('waiting','preparing') LIMIT 1",
+        )
+        .get(),
+    );
+  }
   reconcile(): Promise<void> {
     if (this.reconciliation) return this.reconciliation;
     const work = Promise.resolve().then(() => this.run());

@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { noClockSubscription, serverClockSnapshot, sharedClock } from './lib-clock.ts';
+import { isPowerPaused, subscribePowerState } from './lib-power.ts';
 import { useLocale } from './lib-i18n.ts';
 import {
   formatClaudeDuration,
@@ -20,10 +22,24 @@ function ClaudeSparkGlyph({ reducedMotion }: { reducedMotion: boolean }) {
 
   useEffect(() => {
     if (reducedMotion) return;
-    const timer = window.setInterval(() => {
-      setStep((value) => (value + 1) % SPARK_SEQUENCE.length);
-    }, 150);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const sync = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+      if (!isPowerPaused()) {
+        timer = window.setInterval(() => {
+          setStep((value) => (value + 1) % SPARK_SEQUENCE.length);
+        }, 150);
+      }
+    };
+    sync();
+    const unsub = subscribePowerState(sync);
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      unsub();
+    };
   }, [reducedMotion]);
 
   const frame = reducedMotion ? 5 : SPARK_SEQUENCE[step];
@@ -242,7 +258,7 @@ export function useAnimatedTokens(target: number, seed: string, reducedMotion: b
       setUpdating(false);
       return;
     }
-    if (reducedMotion || target <= currentRef.current) {
+    if (reducedMotion || isPowerPaused() || target <= currentRef.current) {
       currentRef.current = target;
       setDisplayed(target);
       setUpdating(false);
@@ -256,6 +272,12 @@ export function useAnimatedTokens(target: number, seed: string, reducedMotion: b
     setUpdating(true);
 
     const tick = (now: number) => {
+      if (isPowerPaused()) {
+        currentRef.current = target;
+        setDisplayed(target);
+        setUpdating(false);
+        return;
+      }
       const progress = Math.min(1, (now - start) / duration);
       const eased = 1 - (1 - progress) ** 3;
       const next = progress >= 1 ? target : Math.round(from + delta * eased);
@@ -299,14 +321,13 @@ export function ClaudeLiveSpinner({
     const parsed = Date.parse(startedAt);
     return Number.isFinite(parsed) ? parsed : mountTime;
   }, [startedAt, mountTime]);
-  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
-
-  useEffect(() => {
-    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
-    update();
-    const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
-  }, [startMs]);
+  const clock = sharedClock(1000);
+  const nowMs = useSyncExternalStore(
+    hideElapsed ? noClockSubscription : clock.subscribe,
+    hideElapsed ? serverClockSnapshot : clock.getSnapshot,
+    serverClockSnapshot,
+  );
+  const elapsedSec = hideElapsed ? 0 : Math.max(0, Math.floor(((nowMs || Date.now()) - startMs) / 1000));
 
   // Concrete tool/lifecycle phases display their real status; thinking/waiting keeps one verb per turn.
   const verb = resolveClaudeSpinnerText(seed, activity);

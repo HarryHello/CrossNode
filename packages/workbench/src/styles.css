@@ -2401,3 +2401,38 @@ summary {
 html[lang='en'] .flavor::before { content: 'Aside'; letter-spacing: 0; }
 
 html[lang='en'] .ticket.cancel-req::after { content: 'Stopping'; }
+
+/* ---------- Power efficiency lifecycle ---------- */
+:root[data-power-paused='true'] *,
+:root[data-power-paused='true'] *::before,
+:root[data-power-paused='true'] *::after {
+  animation-play-state: paused !important;
+}
+
+:root[data-power-state='background'] .dashboard-clawd,
+:root[data-power-state='background'] .dashboard-clawd *,
+:root[data-power-state='background'] .dashboard-whale,
+:root[data-power-state='background'] .dashboard-whale *,
+:root[data-power-state='background'] .dashboard-cat,
+:root[data-power-state='background'] .dashboard-cat *,
+:root[data-power-state='background'] .dashboard-minimax,
+:root[data-power-state='background'] .dashboard-minimax *,
+:root[data-power-state='background'] .dashboard-grok,
+:root[data-power-state='background'] .dashboard-grok *,
+:root[data-power-state='background'] [class*='agy-'],
+:root[data-power-state='background'] [class*='agy-']::before,
+:root[data-power-state='background'] [class*='agy-']::after,
+:root[data-power-state='background'] .cl-glint,
+:root[data-power-state='background'] .gx-sheen,
+:root[data-power-state='background'] [class^='es-'],
+:root[data-power-state='background'] [class*=' es-'],
+:root[data-power-state='background'] .chat-jump-halo,
+:root[data-power-state='background'] .swarm-figure::after,
+:root[data-power-state='background'] .swarm-graph path,
+:root[data-power-state='background'] .ag-px-dust,
+:root[data-power-state='background'] .ag-gem-dream-blur,
+:root[data-power-state='background'] .ag-px-sheen,
+:root[data-power-state='background'] .ag-px-twinkle-1,
+:root[data-power-state='background'] .ag-px-twinkle-2 {
+  animation-play-state: paused !important;
+}

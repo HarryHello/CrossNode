@@ -403,7 +403,9 @@ export class Sessions {
   primaryWritePolicy?: (projectId: string) => 'parallel' | 'exclusive';
   /** Hosts of leases that ended their turn while the checkout was not yet quiescent. */
   private drainingLeaseHosts = new Map<string, Host>();
-  private leaseSweepTimer: ReturnType<typeof setInterval> | undefined;
+  private leaseSweepTimer: ReturnType<typeof setTimeout> | undefined;
+  private leaseSweepIntervalMs = CHECKOUT_LEASE_SWEEP_MS;
+  private leaseSweeperActive = false;
   private durableNotifications:Array<{id:string;kind:string;payload:unknown}>|undefined;
   readonly presentationTime = {messages:0,detail:0,lists:0};
   readonly sendAdmission = new Map<string, {
@@ -4703,6 +4705,7 @@ export class Sessions {
    */
   releaseSettledCheckoutLeases(): number {
     if (!this.checkoutLeases) return 0;
+    if (!this.checkoutLeases.hasLeases() && this.drainingLeaseHosts.size === 0) return 0;
     let released = 0;
     for (const lease of this.checkoutLeases.list()) {
       if (lease.owner_kind !== 'session') continue;
@@ -4740,21 +4743,35 @@ export class Sessions {
 
   /** Start periodic release of settled leases; also runs one startup pass immediately. */
   startCheckoutLeaseSweeper(intervalMs = CHECKOUT_LEASE_SWEEP_MS) {
-    if (this.leaseSweepTimer) return;
-    const sweep = () => {
+    if (this.leaseSweeperActive) return;
+    this.leaseSweeperActive = true;
+    this.leaseSweepIntervalMs = intervalMs;
+    const runAndSchedule = () => {
+      if (!this.leaseSweeperActive) return;
       try {
         this.releaseSettledCheckoutLeases();
       } catch {
         /* A failed sweep keeps leases locked; the next pass retries. */
       }
+      const busy =
+        this.drainingLeaseHosts.size > 0 ||
+        Boolean(this.checkoutLeases?.hasLeases()) ||
+        this.live.size > 0;
+      const delayMs = busy
+        ? this.leaseSweepIntervalMs
+        : Math.max(this.leaseSweepIntervalMs * 7, 15_000);
+      this.leaseSweepTimer = setTimeout(() => {
+        this.leaseSweepTimer = undefined;
+        runAndSchedule();
+      }, delayMs);
+      this.leaseSweepTimer.unref?.();
     };
-    sweep();
-    this.leaseSweepTimer = setInterval(sweep, intervalMs);
-    this.leaseSweepTimer.unref?.();
+    runAndSchedule();
   }
 
   async close() {
-    if (this.leaseSweepTimer) clearInterval(this.leaseSweepTimer);
+    this.leaseSweeperActive = false;
+    if (this.leaseSweepTimer) clearTimeout(this.leaseSweepTimer);
     this.leaseSweepTimer = undefined;
     this.scheduler.close();
     for (const [id, state] of this.live) {

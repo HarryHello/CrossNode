@@ -149,7 +149,8 @@ function boundedResult(value: unknown): unknown {
 export class TeamScheduler {
   readonly store: TeamSchedulerStore;
   readonly ports: TeamSchedulerPorts;
-  private interval?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private started = false;
   private processing?: Promise<void>;
   private closing?: Promise<void>;
   private stopped = false;
@@ -187,50 +188,81 @@ export class TeamScheduler {
 
   start() {
     if (this.stopped) fail('STATE_UNKNOWN', 'This team scheduler has already stopped.');
-    if (this.interval) return;
-    this.interval = setInterval(() => this.wake(), this.intervalMs);
-    this.interval.unref();
+    if (this.started) return;
+    this.started = true;
     this.wake();
+  }
+
+  private scheduleNext(hasActiveWork: boolean) {
+    if (!this.started || this.stopped) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    const delayMs = hasActiveWork ? this.intervalMs : Math.max(this.intervalMs * 40, 15_000);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.wake();
+    }, delayMs);
+    this.timer.unref();
   }
 
   wake() {
     if (this.stopped) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
     void this.tick().catch((error) => {
       this.last_error = publicError(error);
       this.ports.onError?.(this.last_error);
+      this.scheduleNext(false);
     });
   }
 
   tick(): Promise<void> {
     if (this.stopped) return Promise.resolve();
     if (this.processing) return this.processing;
-    const processing = Promise.resolve().then(() => this.runTick());
+    let hasActiveWork = false;
+    const processing = Promise.resolve().then(async () => {
+      hasActiveWork = await this.runTick();
+    });
     this.processing = processing;
     void processing.then(
       () => {
         if (this.processing === processing) this.processing = undefined;
+        this.scheduleNext(hasActiveWork);
       },
       () => {
         if (this.processing === processing) this.processing = undefined;
+        this.scheduleNext(hasActiveWork);
       },
     );
     return processing;
   }
 
-  private async runTick() {
-    for (const team of this.store.list()) {
+  private async runTick(): Promise<boolean> {
+    const initialTeams = this.store.list();
+    if (!initialTeams.length) return false;
+    let hasActiveWork = false;
+    let reconciledAny = false;
+    for (const team of initialTeams) {
       for (const job of this.store.jobs(team.definition.id)) {
         if (!activeJobs.has(job.status) || this.stopped) continue;
+        hasActiveWork = true;
+        reconciledAny = true;
         await this.reconcile(team, job);
       }
     }
-    if (this.stopped) return;
-    for (const team of this.store.list().filter((entry) => entry.status === 'running'))
-      this.ensureSupervisorRound(team);
-    if (this.stopped) return;
-
+    if (this.stopped) return false;
+    const afterReconcile = reconciledAny ? this.store.list() : initialTeams;
+    const runningBeforeEnsure = afterReconcile.filter((entry) => entry.status === 'running');
+    if (!runningBeforeEnsure.length) return hasActiveWork;
+    hasActiveWork = true;
+    for (const team of runningBeforeEnsure) this.ensureSupervisorRound(team);
+    if (this.stopped) return false;
     const teams = this.store.list().filter((team) => team.status === 'running');
-    if (!teams.length) return;
+    if (!teams.length) return hasActiveWork;
     const start = this.cursor++ % teams.length;
     const ordered = [...teams.slice(start), ...teams.slice(0, start)];
     const attempted = new Set<string>();
@@ -240,7 +272,7 @@ export class TeamScheduler {
       let madeProgress = false;
       const projects = new Set<string>();
       for (const original of ordered) {
-        if (this.stopped || dispatched >= this.maxDispatch || this.freeSlots() <= 0) return;
+        if (this.stopped || dispatched >= this.maxDispatch || this.freeSlots() <= 0) return hasActiveWork;
         const team = this.store.get(original.definition.id);
         if (projects.has(team.definition.project_id)) continue;
         if (team.status !== 'running') continue;
@@ -260,6 +292,7 @@ export class TeamScheduler {
       }
       if (!madeProgress) break;
     }
+    return hasActiveWork;
   }
 
   private freeSlots() {
@@ -676,7 +709,11 @@ export class TeamScheduler {
   }
   private async closeOwnedWork() {
     this.stopped = true;
-    clearInterval(this.interval);
+    this.started = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
     this.closeSignal.abort();
     const teams = this.store.list();
     for (const team of teams)

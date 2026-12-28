@@ -12,10 +12,28 @@ use std::{
 use serde_json::{Value, json};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use crate::{macos_host::{HostProcess, read_frame}, window_state};
+use crate::power_state::{DesktopPowerState, PowerTracker, push_power_state};
 #[cfg(target_os = "macos")]
 use crate::macos_platform as platform;
 #[cfg(target_os = "linux")]
 use crate::linux_platform as platform;
+
+fn sample_power_state(window: &tauri::WebviewWindow, focused_override: Option<bool>) -> DesktopPowerState {
+    #[cfg(target_os = "macos")]
+    { crate::macos_power::sample_power_state(window, focused_override) }
+    #[cfg(not(target_os = "macos"))]
+    { crate::power_state::sample_tauri_power_state(window, focused_override) }
+}
+
+fn refresh_power_state(
+    window: &tauri::WebviewWindow,
+    tracker: &Arc<Mutex<PowerTracker>>,
+    force: bool,
+    focused_override: Option<bool>,
+) {
+    let state = sample_power_state(window, focused_override);
+    push_power_state(window, tracker, state, force);
+}
 
 // PageLoadFinished can precede React's preference-restoring passive effect.
 // Drive the real preference/bridge and reconcile late startup writes only in
@@ -221,6 +239,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let exit_control = control;
     let shared: Arc<Mutex<Option<Arc<Shell>>>> = Arc::new(Mutex::new(None));
     let setup_shared = shared.clone();
+    let power_tracker = Arc::new(Mutex::new(PowerTracker::new()));
+    let power_ready = Arc::new(AtomicBool::new(false));
+    let setup_power = power_tracker.clone();
+    let setup_power_ready = power_ready.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![update_status,update_check,update_download,update_install,update_cancel,update_restart,update_reveal_checkpoint,update_list_orphans])
@@ -237,6 +259,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 preference, control: setup_control, normal: Mutex::new(saved),
                 last_maximized: AtomicBool::new(saved.is_some_and(|size| size.maximized)), smoke });
             *setup_shared.lock().unwrap() = Some(shell.clone());
+            let power = setup_power;
+            let power_ready_flag = setup_power_ready;
+            let load_power = power.clone();
+            let load_power_ready = power_ready_flag.clone();
             let load_once = AtomicBool::new(false);
             let stop_after_load = shell.clone();
             let load_report = smoke_file.clone();
@@ -250,6 +276,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .disable_drag_drop_handler()
                 .initialization_script(include_str!("../theme-bridge.js"))
                 .initialization_script(include_str!("../update-bridge.js"))
+                .initialization_script(include_str!("../power-bridge.js"))
                 .initialization_script(if crate::protected::is_protected() {
                     include_str!("../protected-bridge.js")
                 } else {
@@ -261,6 +288,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     None => url.as_str() == "about:blank",
                 })
                 .on_page_load(move |webview, payload| {
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                        && load_origin.get().is_some_and(|origin| payload.url().origin().ascii_serialization() == *origin)
+                    {
+                        load_power_ready.store(true, Ordering::Release);
+                        if let Some(window) = webview.app_handle().get_webview_window("main") {
+                            refresh_power_state(&window, &load_power, true, None);
+                        }
+                    }
                     if smoke
                         && load_origin.get().is_some_and(|origin| payload.url().origin().ascii_serialization() == *origin)
                         && payload.url().path() == "/"
@@ -304,6 +339,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let monitor = app.primary_monitor().ok().flatten();
             window_state::place(&window, monitor.as_ref(), saved)?;
             *shell.normal.lock().unwrap() = window_state::capture(&window, false).ok().or(saved);
+            #[cfg(target_os = "macos")]
+            {
+                let observer_handle = app.handle().clone();
+                let observer_power = power.clone();
+                let observer_ready = power_ready_flag.clone();
+                let observer_shell = shell.clone();
+                crate::macos_power::observe_power_notifications(
+                    &window,
+                    Arc::new(move || {
+                        if !observer_ready.load(Ordering::Acquire)
+                            || observer_shell.closing.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if let Some(window) = observer_handle.get_webview_window("main") {
+                            refresh_power_state(&window, &observer_power, false, None);
+                        }
+                    }),
+                );
+            }
             let host_wait_started = Instant::now();
             let (first, mut output, host_ready_ms) = match rx.recv_timeout(Duration::from_secs(60)) {
                 Ok(ready) => ready,
@@ -336,7 +391,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             window.navigate(launch)?;
             let event_shell = shell.clone();
             let handle = app.handle().clone();
+            let power_events = power.clone();
+            let power_ready_events = power_ready_flag.clone();
             window.on_window_event(move |event| {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::Resized(_)
+                        | tauri::WindowEvent::Moved(_)
+                        | tauri::WindowEvent::Focused(_)
+                ) && power_ready_events.load(Ordering::Acquire)
+                    && !event_shell.closing.load(Ordering::Acquire)
+                {
+                    let focused_override = match event {
+                        tauri::WindowEvent::Focused(focused) => Some(*focused),
+                        _ => None,
+                    };
+                    if let Some(window) = handle.get_webview_window("main") {
+                        refresh_power_state(&window, &power_events, false, focused_override);
+                    }
+                }
                 if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)) {
                     if let Some(window) = handle.get_webview_window("main") {
                         if let Ok(value) = window.is_maximized() { event_shell.last_maximized.store(value, Ordering::Release); }
@@ -352,6 +425,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 window.show()?;
                 if saved.is_some_and(|size| size.maximized) { window.maximize()?; }
                 window.set_focus()?;
+                if power_ready_flag.load(Ordering::Acquire) {
+                    refresh_power_state(&window, &power, false, None);
+                }
                 let window_shown_ms = launch_started.elapsed().as_millis() as u64;
                 let diag_log = shell.control.join("desktop-host.log");
                 std::thread::spawn(move || {
@@ -391,10 +467,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         tauri::RunEvent::Reopen { .. } => {
             let is_closing = shared.lock().unwrap().as_ref().is_some_and(|shell| shell.closing.load(Ordering::Acquire));
             if !is_closing {
-                if let Some(window) = handle.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); }
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                    if power_ready.load(Ordering::Acquire) {
+                        refresh_power_state(&window, &power_tracker, false, None);
+                    }
+                }
             }
         }
-        tauri::RunEvent::Exit => { host.stop(); if !smoke { crate::closing_handoff::clear_closing(&exit_control); } }
+        tauri::RunEvent::Exit => {
+            host.stop();
+            if !smoke { crate::closing_handoff::clear_closing(&exit_control); }
+            #[cfg(target_os = "macos")]
+            crate::macos_power::cleanup_power_observers();
+        }
         _ => {}
     });
     Ok(())

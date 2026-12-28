@@ -913,9 +913,10 @@ export class Backend {
   onShutdownStage?: (stage: string, phase: 'begin' | 'end') => void;
   connectionServiceDirectory: string;
   defaultConnectionService: boolean;
-  private resourceTimer?: ReturnType<typeof setInterval>;
-  private goalTimer?: ReturnType<typeof setInterval>;
+  private resourceTimer?: ReturnType<typeof setTimeout>;
+  private goalTimer?: ReturnType<typeof setTimeout>;
   private usageLimitTimer?: ReturnType<typeof setInterval>;
+  wakeGoalLoop: () => void = () => {};
   private streamPruneTimer?: ReturnType<typeof setTimeout>;
   catalogRefresh?: ModelCatalogRefreshLoop;
   accountRefresh?: ModelCatalogRefreshLoop<AgentProfileRecord>;
@@ -2132,40 +2133,55 @@ export class Backend {
     this.revokeUncertainSessions(host);
     void this.swarmService.recoverProject(host.config.workspace.id).catch(() => {});
     this.swarmService.startWatchdog();
-    this.goalTimer = setInterval(() => {
-      if (this.updates.gated) return;
-      if (!this.closing)
-        void this.conversations.reconcileBackgroundCommands().catch((error) => {
-          if (!this.closing)
-            try {
-              this.db
-                .prepare(
-                  'INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)',
-                )
-                .run(
-                  'conversation.background.error',
-                  JSON.stringify(publicError(error)),
-                  new Date().toISOString(),
-                );
-            } catch {}
-        });
-      if (!this.closing)
-        void this.conversationGoals.tick().catch((error) => {
-          if (!this.closing)
-            try {
-              this.db
-                .prepare(
-                  'INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)',
-                )
-                .run(
-                  'conversation.goal_error',
-                  JSON.stringify(publicError(error)),
-                  new Date().toISOString(),
-                );
-            } catch {}
-        });
-    }, 1000);
-    this.goalTimer.unref();
+    const scheduleGoalTick = (delayMs: number) => {
+      if (this.closing) return;
+      if (this.goalTimer) {
+        clearTimeout(this.goalTimer);
+        this.goalTimer = undefined;
+      }
+      this.goalTimer = setTimeout(() => {
+        this.goalTimer = undefined;
+        if (this.closing) return;
+        if (!this.updates.gated) {
+          void this.conversations.reconcileBackgroundCommands().catch((error) => {
+            if (!this.closing)
+              try {
+                this.db
+                  .prepare(
+                    'INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)',
+                  )
+                  .run(
+                    'conversation.background.error',
+                    JSON.stringify(publicError(error)),
+                    new Date().toISOString(),
+                  );
+              } catch {}
+          });
+          void this.conversationGoals.tick().catch((error) => {
+            if (!this.closing)
+              try {
+                this.db
+                  .prepare(
+                    'INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)',
+                  )
+                  .run(
+                    'conversation.goal_error',
+                    JSON.stringify(publicError(error)),
+                    new Date().toISOString(),
+                  );
+              } catch {}
+          });
+        }
+        const active =
+          this.sessions.live.size > 0 ||
+          this.conversationGoals.hasActiveGoals() ||
+          this.conversations.hasPendingBackgroundWork();
+        scheduleGoalTick(active ? 1_000 : 10_000);
+      }, delayMs);
+      this.goalTimer.unref();
+    };
+    this.wakeGoalLoop = () => scheduleGoalTick(250);
+    scheduleGoalTick(1_000);
     this.usageLimitTimer = setInterval(() => {
       if (this.updates.gated || this.closing) return;
       void this.conversations.usageLimitContinue.reconcile().catch((error) => {
@@ -2184,50 +2200,69 @@ export class Backend {
       });
     }, 10_000);
     this.usageLimitTimer.unref();
-    this.resourceTimer = setInterval(() => {
-      if (this.updates.gated) return;
-      if (!this.closing) void this.conversations.interjections.reconcile().catch(() => {});
-      if (!this.closing)
-        void this.conversations.reconcileApprovals().catch((error) => {
-          if (!this.closing)
-            try {
-              this.db
-                .prepare(
-                  'INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)',
-                )
-                .run(
-                  'conversation.approval_resume_error',
-                  JSON.stringify(publicError(error)),
-                  new Date().toISOString(),
-                );
-            } catch {}
-        });
-      if (this.closing || this.resourceSampling) return;
-      const trackedNodes = new Set<string>([
-        ...[...this.sessions.live.values()].map((s) => s.node_id),
-        ...this.sessions.scheduler.activeAndQueuedNodeIds(),
-      ]);
-      if (trackedNodes.has('local')) sampleLocal();
-      const ids = [...trackedNodes].filter((id) => id !== 'local');
-      this.resourceSampling = Promise.allSettled(
-        ids.map(async (id) => {
-          const generation = this.nodes.connectionGeneration(id);
-          const view = await this.nodeTelemetry.get(id);
-          if (view.snapshot && !view.stale && view.received_at && this.nodes.connectionGeneration(id) === generation)
-            this.sessions.scheduler.sample(id, {
-              received_at: view.received_at,
-              cpu_percent: view.snapshot.cpu.used_percent,
-              available_bytes: view.snapshot.memory?.available_bytes ?? null,
-              generation,
-            });
-        }),
-      )
-        .then(() => {})
-        .finally(() => {
-          this.resourceSampling = undefined;
-        });
-    }, 5000);
-    this.resourceTimer.unref();
+    const scheduleResourceTick = (delayMs: number) => {
+      if (this.closing) return;
+      if (this.resourceTimer) {
+        clearTimeout(this.resourceTimer);
+        this.resourceTimer = undefined;
+      }
+      this.resourceTimer = setTimeout(() => {
+        this.resourceTimer = undefined;
+        if (this.closing) return;
+        const trackedNodes = new Set<string>([
+          ...[...this.sessions.live.values()].map((s) => s.node_id),
+          ...this.sessions.scheduler.activeAndQueuedNodeIds(),
+        ]);
+        if (!this.updates.gated) {
+          void this.conversations.interjections.reconcile().catch(() => {});
+          void this.conversations.reconcileApprovals().catch((error) => {
+            if (!this.closing)
+              try {
+                this.db
+                  .prepare(
+                    'INSERT INTO management_events(kind,payload_json,created_at) VALUES(?,?,?)',
+                  )
+                  .run(
+                    'conversation.approval_resume_error',
+                    JSON.stringify(publicError(error)),
+                    new Date().toISOString(),
+                  );
+              } catch {}
+          });
+          if (!this.resourceSampling) {
+            if (trackedNodes.has('local')) sampleLocal();
+            const ids = [...trackedNodes].filter((id) => id !== 'local');
+            if (ids.length > 0) {
+              this.resourceSampling = Promise.allSettled(
+                ids.map(async (id) => {
+                  const generation = this.nodes.connectionGeneration(id);
+                  const view = await this.nodeTelemetry.get(id);
+                  if (
+                    view.snapshot &&
+                    !view.stale &&
+                    view.received_at &&
+                    this.nodes.connectionGeneration(id) === generation
+                  )
+                    this.sessions.scheduler.sample(id, {
+                      received_at: view.received_at,
+                      cpu_percent: view.snapshot.cpu.used_percent,
+                      available_bytes: view.snapshot.memory?.available_bytes ?? null,
+                      generation,
+                    });
+                }),
+              )
+                .then(() => {})
+                .finally(() => {
+                  this.resourceSampling = undefined;
+                });
+            }
+          }
+        }
+        scheduleResourceTick(trackedNodes.size > 0 ? 5_000 : 20_000);
+      }, delayMs);
+      this.resourceTimer.unref();
+    };
+    scheduleResourceTick(5_000);
     this.startup = bootstrapRemoved
       ? host.close()
       : this.pruneRevokedGrants(host).then(() => {}, () => {});
@@ -4588,8 +4623,8 @@ export class Backend {
     await Promise.allSettled([...this.compactReconciliations.values()]);
     this.nodes.stopRecovery();
     this.conversations.stopPending();
-    clearInterval(this.resourceTimer);
-    clearInterval(this.goalTimer);
+    if (this.resourceTimer) clearTimeout(this.resourceTimer);
+    if (this.goalTimer) clearTimeout(this.goalTimer);
     clearInterval(this.usageLimitTimer);
     if (this.streamPruneTimer) clearTimeout(this.streamPruneTimer);
     await this.shutdownStage('resource_sampling', async () => {

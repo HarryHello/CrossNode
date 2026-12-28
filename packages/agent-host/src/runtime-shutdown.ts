@@ -30,20 +30,35 @@ export class RuntimeShutdownInbox {
     const name = runtimeShutdownFilename(lease);
     const inbox = new RuntimeShutdownInbox(path.join(directory, name), lease, stop);
     // Watch before the initial read so a close published during startup is not lost.
+    let watcherHealthy = false;
+    const armFallbackPoll = (intervalMs: number) => {
+      if (inbox.closed || inbox.consumed) return;
+      clearInterval(inbox.poll);
+      inbox.poll = setInterval(() => void inbox.check(), intervalMs);
+      inbox.poll.unref?.();
+    };
     try {
       inbox.watcher = watch(directory, (_event, filename) => {
         if (filename === null || filename.toString() === name) void inbox.check();
       });
-      inbox.watcher.on('error', () => inbox.watcher?.close());
+      watcherHealthy = true;
+      const escalateFallback = () => {
+        if (inbox.closed || inbox.consumed) return;
+        inbox.watcher?.close();
+        inbox.watcher = undefined;
+        armFallbackPoll(1000);
+      };
+      inbox.watcher.on('error', escalateFallback);
+      inbox.watcher.on('close', escalateFallback);
     } catch {
       // Exhausted or unsupported OS watchers must not remove the explicit
       // stop channel. The same validated inbox is read below and by the poll.
     }
     // Filesystem notifications can be dropped or the watch can fail. A user
     // close request must remain deliverable while this owned runtime is busy.
-    // This only checks the existing lease-bound inbox; it never stops on age.
-    inbox.poll = setInterval(() => void inbox.check(), 1000);
-    inbox.poll.unref?.();
+    // Use a 10s safety fallback while OS watching is healthy (escalating to 1s
+    // on watcher error) so idle warm agent workers do not wake every second.
+    armFallbackPoll(watcherHealthy ? 10_000 : 1000);
     await inbox.check();
     return inbox;
   }

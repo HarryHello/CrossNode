@@ -73,13 +73,30 @@ export class RuntimeIdleRetirementInbox {
     canStop: (expected: IdleRetirementExpected) => boolean, stop: () => void) {
     const name = runtimeIdleRetirementFilename(lease);
     const inbox = new RuntimeIdleRetirementInbox(path.join(directory, name), lease, canStop, stop);
+    let watcherHealthy = false;
+    const armFallbackPoll = (intervalMs: number) => {
+      if (inbox.closed) return;
+      clearInterval(inbox.timer);
+      inbox.timer = setInterval(() => void inbox.check(), intervalMs);
+      inbox.timer.unref?.();
+    };
     try {
       inbox.watcher = watch(directory, (_event, filename) => {
         if (filename === null || filename.toString() === name) void inbox.check();
       });
-      inbox.watcher.on('error', () => inbox.watcher?.close());
+      watcherHealthy = true;
+      const escalateFallback = () => {
+        if (inbox.closed) return;
+        inbox.watcher?.close();
+        inbox.watcher = undefined;
+        armFallbackPoll(1000);
+      };
+      inbox.watcher.on('error', escalateFallback);
+      inbox.watcher.on('close', escalateFallback);
     } catch { /* Poll preserves delivery when OS file watchers are unavailable. */ }
-    inbox.timer = setInterval(() => void inbox.check(), 1000); inbox.timer.unref?.();
+    // When OS file watching is active, use a low-frequency 10s safety fallback to avoid
+    // waking every warm agent process once per second; escalate to 1s if watching fails.
+    armFallbackPoll(watcherHealthy ? 10_000 : 1000);
     await inbox.check(); return inbox;
   }
   close() { this.closed = true; this.watcher?.close(); clearInterval(this.timer); }

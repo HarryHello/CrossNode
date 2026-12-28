@@ -1,18 +1,21 @@
+import { isPowerPaused, subscribePowerState } from './lib-power.ts';
+
 // UI clocks only. Transport heartbeats and recovery polling retain their own lifecycle.
 const clocks = new Map<number, ReturnType<typeof createClock>>();
 
 function createClock(ms: number) {
   let now = Date.now();
   let timer: ReturnType<typeof setInterval> | undefined;
+  let unsubPower: (() => void) | undefined;
   const listeners = new Set<() => void>();
   const tick = () => {
     now = Date.now();
     for (const listener of listeners) listener();
   };
-  const visibility = () => {
+  const sync = () => {
     clearInterval(timer);
     timer = undefined;
-    if (!document.hidden && listeners.size) {
+    if (!isPowerPaused() && listeners.size) {
       tick();
       timer = setInterval(tick, ms);
     }
@@ -22,15 +25,16 @@ function createClock(ms: number) {
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       if (listeners.size === 1) {
-        document.addEventListener('visibilitychange', visibility);
-        visibility();
+        unsubPower = subscribePowerState(sync);
+        sync();
       }
       return () => {
         listeners.delete(listener);
         if (!listeners.size) {
           clearInterval(timer);
           timer = undefined;
-          document.removeEventListener('visibilitychange', visibility);
+          unsubPower?.();
+          unsubPower = undefined;
         }
       };
     },

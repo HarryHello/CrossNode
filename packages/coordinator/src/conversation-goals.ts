@@ -700,6 +700,12 @@ export class ConversationGoals {
       pauseOrigin: observed?.goal?.status === 'paused' ? observed.pause_origin : undefined,
     };
   }
+  hasActiveGoals(): boolean {
+    if (this.closed) return false;
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM conversation_goals WHERE status='active' LIMIT 1").get(),
+    );
+  }
   tick(): Promise<void> {
     if (this.ticking) return this.ticking;
     if (this.closed || !this.ports.canRun()) return Promise.resolve();
