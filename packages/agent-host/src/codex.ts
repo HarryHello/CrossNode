@@ -17,7 +17,13 @@ import { sanitizeToolEvent, toolCodexResult, sharedToolDescriptions } from '../.
 import { imageLimitsForProvider, validateNativeImageInputs } from './image-input.ts';
 import { OutputImageCollector } from './output-images.ts';
 import type { AgentImageInput } from './image-input.ts';
-import type { NativeConfig, SubagentPolicy } from './profile.ts';
+import type { NativeComputerUsePolicy, NativeConfig, SubagentPolicy } from './profile.ts';
+import {
+  codexComputerUseConfigOverrides,
+  codexComputerUseExecutionScope,
+  isCodexComputerUseElicitation,
+  shouldDisableCodexComputerUse,
+} from './codex-computer-use.ts';
 import type { NativeControls, NativeApprovalHandler } from './native-controls.ts';
 import {prepareCodexPermissionsApproval, denyCodexPermissionsApproval} from './codex-permission-approval.ts';
 import { normalizeNativeQuestions, nativeAnswerValues, type NativeUserInputHandler } from './native-user-input.ts';
@@ -40,7 +46,7 @@ import { codexNativeTurnError } from './codex-native-error.ts';
 import {CodexGoalExecution} from './codex-goal.ts';
 import {terminateOwned} from './owned-process.ts';
 import {codexPermissionPlan,codexPermissionThreadParams,codexPermissionTurnParams,confirmCodexPermissions,
-  matchesCodexPermissions,readCodexPermissionDefault,type CodexPermissionConfirmation,type CodexPermissionPlan} from './codex-native-permissions.ts';
+  matchesCodexPermissions,readCodexPermissionDefault,readCodexPermissionProfile,type CodexPermissionConfirmation,type CodexPermissionPlan} from './codex-native-permissions.ts';
 import type {CodexNativeGoalResult} from '../../contracts/src/codex-native-goal.ts';
 import type {NativeMcpOAuthResult} from '../../contracts/src/native-mcp-oauth.ts';
 import type { NativeMcpStatusResult, NativeMcpReloadResult } from '../../contracts/src/native-mcp.ts';
@@ -178,6 +184,8 @@ export interface CodexRuntimeOptions {
   accountChanged?: () => void;
   mcpOAuthChanged?:(id:string,result:NativeMcpOAuthResult)=>void;
   nativeControls?: NativeControls;
+  nativeComputerUse?: NativeComputerUsePolicy;
+  executionNode?: string;
   swarm?: SwarmRuntimeControls;
   nativeApproval?: NativeApprovalHandler;
   nativeUserInput?: NativeUserInputHandler;
@@ -251,6 +259,7 @@ export interface CodexRuntimeControl {
 export interface CodexRuntime {
   readonly alive: boolean;
   readonly sessionId: string | undefined;
+  readonly computerUseEnabled?: boolean;
   readonly interjectionCapability: NativeInterjectionCapability;
   readonly modelCatalog: ModelCatalog | undefined;
   readModelCatalog(signal?: AbortSignal): Promise<ModelCatalog | undefined>;
@@ -293,6 +302,18 @@ function codexConfigOverrides(options: CodexRuntimeOptions): Record<string, unkn
   Object.assign(overrides, codexSwarmConfigOverrides(options.swarm));
   if (options.subagentPolicy === 'off') {
     overrides['features.multi_agent'] = false;
+  }
+  if (
+    shouldDisableCodexComputerUse({
+      nativeControls: options.nativeControls,
+      executionNode: options.executionNode,
+      nativeComputerUse: options.nativeComputerUse,
+      swarm: options.swarm,
+      mode: options.initialMode,
+      allowUnresolvedCodexPermissions: Boolean(options.nativeControls?.codex_permissions),
+    })
+  ) {
+    overrides['features.computer_use'] = false;
   }
   return overrides;
 }
@@ -424,6 +445,7 @@ async function bootCodexRuntime(
     closed = false,
     closing: Promise<void> | undefined;
   let threadHasName = false;
+  let threadComputerUseEnabled = false;
   let effectiveModel = options.model;
   let confirmedPermissions:CodexPermissionConfirmation|undefined;
   let permissionBaseline:CodexPermissionConfirmation|undefined;
@@ -888,6 +910,38 @@ async function bootCodexRuntime(
         if (options.swarm?.unattended === true) {
           send({ id: message.id, result: { action: 'decline', content: null } });
           return;
+        }
+        if (isCodexComputerUseElicitation(message.params)) {
+          const turnControls = active?.options.nativeControls ?? options.nativeControls;
+          const turnMode = active?.options.mode ?? currentMode;
+          const turnPlan = turnControls
+            ? codexPermissionPlan(turnControls, turnMode, permissionBaseline)
+            : undefined;
+          let turnSandbox: string | undefined;
+          if (turnPlan?.kind === 'legacy') {
+            turnSandbox = turnPlan.sandbox;
+          } else if (turnPlan?.kind === 'profile') {
+            turnSandbox =
+              confirmedPermissions?.activePermissionProfile?.id === turnPlan.profileId
+                ? confirmedPermissions?.sandbox
+                : undefined;
+          } else if (turnPlan?.kind === 'default') {
+            turnSandbox = confirmedPermissions?.sandbox ?? permissionBaseline?.sandbox;
+          }
+          if (
+            !threadComputerUseEnabled ||
+            shouldDisableCodexComputerUse({
+              nativeControls: turnControls,
+              executionNode: options.executionNode,
+              nativeComputerUse: options.nativeComputerUse,
+              swarm: options.swarm,
+              mode: turnMode,
+              sandbox: turnSandbox,
+            })
+          ) {
+            send({ id: message.id, result: { action: 'decline', content: null } });
+            return;
+          }
         }
         const turn=active, requestId=String(message.id);
         if(inputRequests.has(requestId))return;
@@ -1494,6 +1548,29 @@ async function bootCodexRuntime(
         turnOptions.signal.throwIfAborted();
       }
       permissionPlan=permissions;
+      if (threadComputerUseEnabled) {
+        const turnSandbox =
+          permissions.kind === 'legacy'
+            ? permissions.sandbox
+            : confirmedPermissions?.sandbox;
+        if (
+          shouldDisableCodexComputerUse({
+            nativeControls: selectedControls,
+            executionNode: options.executionNode,
+            nativeComputerUse: options.nativeComputerUse,
+            swarm: options.swarm,
+            mode,
+            sandbox: turnSandbox,
+          })
+        ) {
+          throw Object.assign(
+            new Error(
+              'Cannot run a read-only or plan turn on a live Codex thread with Computer Use enabled; restart the runtime.',
+            ),
+            { code: 'CODEX_COMPUTER_USE_DOWNGRADE_REQUIRES_RESTART' },
+          );
+        }
+      }
       if (mode === 'plan') {
         if (!(await capabilities(turnOptions.signal)).plan)
           codexControlUnavailable('planning mode');
@@ -1687,6 +1764,9 @@ async function bootCodexRuntime(
     },
     get sessionId() {
       return threadId;
+    },
+    get computerUseEnabled() {
+      return threadComputerUseEnabled;
     },
     get modelCatalog() { return catalogueSnapshot(); },
     readModelCatalog,
@@ -1960,19 +2040,82 @@ async function bootCodexRuntime(
         });
 
       if (options.swarm?.role === 'worker') assertCodexMultiAgentDisabled(read);
-      const config: Record<string, unknown> = { ...codexConfigOverrides(options) };
+      if(options.nativeControls?.codex_permissions&&(options.resume||options.fork)){
+        permissionProbe=true;
+        try{permissionBaseline=await readCodexPermissionDefault((method,params)=>rpc(method,params,8000),{cwd:options.cwd,model:options.model,signal:options.signal});}
+        finally{permissionProbe=false;}
+        initialPermissions=codexPermissionPlan(options.nativeControls,options.initialMode,permissionBaseline);permissionPlan=initialPermissions;
+      }
+      const staticallyDisabled = shouldDisableCodexComputerUse({
+        nativeControls: options.nativeControls,
+        executionNode: options.executionNode,
+        nativeComputerUse: options.nativeComputerUse,
+        swarm: options.swarm,
+        mode: options.initialMode,
+        allowUnresolvedCodexPermissions: true,
+      });
+      let initialSandbox: string | undefined;
+      if (initialPermissions.kind === 'legacy') {
+        initialSandbox = initialPermissions.sandbox;
+      } else if (!staticallyDisabled) {
+        if (initialPermissions.kind === 'default') {
+          if (permissionBaseline) {
+            initialSandbox = permissionBaseline.sandbox;
+          } else if (read.config?.sandbox_mode === 'read-only') {
+            initialSandbox = 'read-only';
+          } else {
+            permissionProbe = true;
+            try {
+              permissionBaseline = await readCodexPermissionDefault(
+                (method, params) => rpc(method, params, 8000),
+                { cwd: options.cwd, model: options.model, signal: options.signal },
+              );
+              initialSandbox = permissionBaseline.sandbox;
+            } catch {
+              initialSandbox = undefined;
+            } finally {
+              permissionProbe = false;
+            }
+          }
+        } else if (initialPermissions.kind === 'profile' && initialPermissions.profileId) {
+          permissionProbe = true;
+          try {
+            const probed = await readCodexPermissionProfile(
+              (method, params) => rpc(method, params, 8000),
+              {
+                cwd: options.cwd,
+                profileId: initialPermissions.profileId,
+                model: options.model,
+                signal: options.signal,
+              },
+            );
+            initialSandbox = probed.sandbox;
+          } catch {
+            initialSandbox = undefined;
+          } finally {
+            permissionProbe = false;
+          }
+        }
+      }
+      const computerUseDisabled = shouldDisableCodexComputerUse({
+        nativeControls: options.nativeControls,
+        executionNode: options.executionNode,
+        nativeComputerUse: options.nativeComputerUse,
+        swarm: options.swarm,
+        mode: options.initialMode,
+        sandbox: initialSandbox,
+      });
+      threadComputerUseEnabled = !computerUseDisabled;
+      const config: Record<string, unknown> = {
+        ...codexConfigOverrides(options),
+        ...codexComputerUseConfigOverrides(read.config, computerUseDisabled),
+      };
       if (options.reasoningEffort) config.model_reasoning_effort = options.reasoningEffort;
       if (!options.nativeControls) {
         for (const name of Object.keys(read.config?.mcp_servers ?? {}))
           config['mcp_servers.' + name + '.enabled'] = false;
         for (const name of Object.keys(read.config?.plugins ?? {}))
           config['plugins.' + name + '.enabled'] = false;
-      }
-      if(options.nativeControls?.codex_permissions&&(options.resume||options.fork)){
-        permissionProbe=true;
-        try{permissionBaseline=await readCodexPermissionDefault((method,params)=>rpc(method,params,8000),{cwd:options.cwd,model:options.model,signal:options.signal});}
-        finally{permissionProbe=false;}
-        initialPermissions=codexPermissionPlan(options.nativeControls,options.initialMode,permissionBaseline);permissionPlan=initialPermissions;
       }
       const initialServiceTier = codexServiceTier(previousFastMode);
       const params = {
@@ -2165,6 +2308,7 @@ async function bootCodexRuntime(
   const threadKey = (o: CodexRuntimeOptions) => JSON.stringify([
     o.executable,o.executableArgs??[],o.cwd,o.nativeConfig,o.nativeControls,o.initialMode??'default',
     o.model,o.reasoningEffort,o.subagentPolicy,o.webSearch,o.respectSystemProxy,o.resume,
+    o.nativeComputerUse,codexComputerUseExecutionScope(o.executionNode),
   ]);
   const beginThread = (target: {kind:'fresh'} | {kind:'resume';thread_id:string}) => {
     if (standby || activated || singleTurn || options.fork || options.swarm || options.probeOnly ||

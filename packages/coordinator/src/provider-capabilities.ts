@@ -18,10 +18,16 @@ export interface ProviderSubagentCapability {
 /** Single-source-of-truth immutable capability snapshot per Agent provider.
  * Centralizes provider feature gates so runtime launch, retirement, UI controls,
  * and diagnostics do not drift across ad-hoc `provider === ...` checks. */
+export type ProviderNativeComputerUseCapability =
+  | 'native_local_interactive'
+  | 'unsupported_in_headless_runtime'
+  | 'unsupported';
+
 export interface ProviderCapabilitySnapshot {
   readonly provider: AgentProvider;
   readonly supported_platforms: readonly ProviderPlatform[];
   readonly native_web_search: 'adapter_configurable' | 'unsupported';
+  readonly native_computer_use: ProviderNativeComputerUseCapability;
   readonly live_inference_update: boolean;
   readonly idle_retirement: boolean;
   readonly fresh_prewarm: boolean;
@@ -45,6 +51,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'claude',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'adapter_configurable',
+    native_computer_use: 'unsupported_in_headless_runtime',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: true,
@@ -72,6 +79,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'codex',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'adapter_configurable',
+    native_computer_use: 'native_local_interactive',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: true,
@@ -99,6 +107,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'dsh',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'unsupported',
+    native_computer_use: 'unsupported',
     live_inference_update: false,
     idle_retirement: true,
     fresh_prewarm: false,
@@ -131,6 +140,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'antigravity',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'adapter_configurable',
+    native_computer_use: 'unsupported',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: true,
@@ -158,6 +168,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'minimax',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'unsupported',
+    native_computer_use: 'unsupported',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: true,
@@ -185,6 +196,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'zcode',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'unsupported',
+    native_computer_use: 'unsupported',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: true,
@@ -212,6 +224,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'grok',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'unsupported',
+    native_computer_use: 'unsupported',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: true,
@@ -239,6 +252,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<AgentProvider, Readonly<ProviderCap
     provider: 'pi',
     supported_platforms: Object.freeze(['linux', 'darwin', 'win32'] as const),
     native_web_search: 'unsupported',
+    native_computer_use: 'unsupported',
     live_inference_update: true,
     idle_retirement: true,
     fresh_prewarm: false,

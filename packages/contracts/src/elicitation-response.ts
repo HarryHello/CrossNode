@@ -1,16 +1,22 @@
 import type {
   Elicitation,
+  ElicitationApprovalMeta,
+  ElicitationApprovalParam,
   ElicitationCompletion,
   ElicitationField,
   ElicitationFormSchema,
+  ElicitationPersistScope,
   ElicitationResponse,
 } from './elicitation.ts';
 
 export type {
   Elicitation,
+  ElicitationApprovalMeta,
+  ElicitationApprovalParam,
   ElicitationCompletion,
   ElicitationField,
   ElicitationFormSchema,
+  ElicitationPersistScope,
   ElicitationResponse,
 };
 
@@ -24,12 +30,18 @@ function parseElicitationResponseShape(input: unknown): ElicitationResponse {
   const invalidShape = () => new Error('The response has an unsupported shape.');
   if (!isPlainRecord(input)) throw invalidShape();
   for (const key of Object.keys(input)) {
-    if (key !== 'action' && key !== 'content') throw invalidShape();
+    if (key !== 'action' && key !== 'content' && key !== 'persist') throw invalidShape();
   }
   const action = input.action;
   if (action !== 'accept' && action !== 'decline' && action !== 'cancel') throw invalidShape();
+  const rawPersist = input.persist;
+  let persist: ElicitationPersistScope | undefined;
+  if (rawPersist !== undefined) {
+    if (rawPersist !== 'session' && rawPersist !== 'always') throw invalidShape();
+    persist = rawPersist;
+  }
   const rawContent = input.content;
-  if (rawContent === undefined) return { action };
+  if (rawContent === undefined) return persist === undefined ? { action } : { action, persist };
   if (!isPlainRecord(rawContent)) throw invalidShape();
   const entries: Array<[string, string | number | boolean | string[]]> = [];
   for (const [key, value] of Object.entries(rawContent)) {
@@ -52,7 +64,8 @@ function parseElicitationResponseShape(input: unknown): ElicitationResponse {
       throw invalidShape();
     }
   }
-  return { action, content: Object.fromEntries(entries) };
+  const content = Object.fromEntries(entries);
+  return persist === undefined ? { action, content } : { action, content, persist };
 }
 
 /** No answer values enter errors. Regex checks belong in an isolated Host worker. */
@@ -63,6 +76,14 @@ export function validateElicitationResponse(
 ): ElicitationResponse {
   const response = parseElicitationResponseShape(input);
   if (JSON.stringify(response).length > 1024 * 1024) throw new Error('The response is too large.');
+  if (response.persist !== undefined) {
+    if (
+      response.action !== 'accept' ||
+      request.mode !== 'form' ||
+      !request.approval?.persist_options?.includes(response.persist)
+    )
+      throw new Error('This persistence scope is not offered for this request.');
+  }
   if (response.action !== 'accept' || request.mode === 'url') {
     if (response.content !== undefined) throw new Error('This response must not include form values.');
     return response;

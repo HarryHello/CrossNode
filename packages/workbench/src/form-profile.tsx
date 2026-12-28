@@ -36,6 +36,7 @@ interface Draft {
   model_provider: string;
   reasoning_effort: string;
   subagent_policy: "" | "off" | "balanced" | "aggressive";
+  native_computer_use: "" | "auto" | "disabled";
   web_search: WebSearch;
   max_turns: string;
   environment_keys: string;
@@ -114,6 +115,7 @@ function fromProfile(p: Profile | InitialProfile | null): Draft {
     model_provider: p?.model_provider ?? "",
     reasoning_effort: p?.reasoning_effort ?? "",
     subagent_policy: p?.subagent_policy ?? "",
+    native_computer_use: provider === "codex" ? (p?.native_computer_use ?? "") : "",
     web_search: (p?.web_search as WebSearch) ?? defaultWebSearchForProvider(provider),
     max_turns: p?.max_turns ? String(p.max_turns) : "",
     environment_keys: (p?.environment_keys ?? []).join("\n"),
@@ -343,6 +345,9 @@ function toProfile(d: Draft): Params<"agent_profiles.create"> {
     ...(d.subagent_policy
       ? { subagent_policy: d.subagent_policy }
       : {}),
+    ...(d.provider === "codex" && d.native_computer_use
+      ? { native_computer_use: d.native_computer_use }
+      : {}),
     web_search: d.web_search,
     ...(d.provider === "claude" && d.max_turns
       ? { max_turns: Number(d.max_turns) }
@@ -487,6 +492,7 @@ function AdvancedProfileEditor({
           ? "live"
           : base.web_search,
     max_turns: provider === "claude" ? base.max_turns : "",
+    native_computer_use: provider === "codex" ? base.native_computer_use : "",
     ...(provider !== base.provider
       ? {
           executable: "",
@@ -704,6 +710,26 @@ function AdvancedProfileEditor({
             <option value="live">{agentT("实时", "Live")}</option>
           </Select>
         </Field>
+        {draft.provider === "codex" ? (
+          <Field
+            label={agentT("原生桌面控制（Computer Use）", "Native Computer Use")}
+            hint={agentT(
+              "仅在本机交互式普通对话生效；远程节点、只读/规划模式及 Swarm 后台 Worker 自动禁用。",
+              "Applies only to local interactive conversations; automatically disabled on remote nodes, read-only/plan modes, and unattended Swarm workers.",
+            )}
+          >
+            <Select
+              className="select"
+              value={draft.native_computer_use === "disabled" ? "disabled" : ""}
+              onChange={(e) =>
+                set("native_computer_use", e.target.value === "disabled" ? "disabled" : "")
+              }
+            >
+              <option value="">{agentT("跟随本机 Codex 配置（按需弹窗授权）", "Follow local Codex config (ask per app)")}</option>
+              <option value="disabled">{agentT("禁用", "Disabled")}</option>
+            </Select>
+          </Field>
+        ) : null}
         {draft.provider === "claude" ? (
           <Field label={agentT("最大轮数（可选）", "Maximum turns (optional)")} hint="1–1000">
             <input

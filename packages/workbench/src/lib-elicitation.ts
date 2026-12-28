@@ -1,10 +1,20 @@
 import {
   validateElicitationResponse,
   type Elicitation,
+  type ElicitationApprovalMeta,
   type ElicitationField,
   type ElicitationFormSchema,
+  type ElicitationPersistScope,
   type ElicitationResponse,
 } from '../../contracts/src/elicitation-response.ts';
+
+export type ApprovalElicitation = Extract<Elicitation, { mode: 'form' }> & {
+  approval: ElicitationApprovalMeta;
+};
+
+export function isApprovalElicitation(request: Elicitation): request is ApprovalElicitation {
+  return request.mode === 'form' && request.approval?.kind === 'mcp_tool_call';
+}
 
 export interface ElicitationFieldDraft {
   included: boolean;
@@ -62,6 +72,15 @@ export function elicitationDraftResponse(
     } else entries.push([name, draft.value]);
   }
   return { action: 'accept', content: Object.fromEntries(entries) };
+}
+
+export function elicitationAcceptResponse(
+  request: Extract<Elicitation, { mode: 'form' }>,
+  drafts: ElicitationDrafts,
+  persist?: ElicitationPersistScope,
+): ElicitationResponse {
+  const base = elicitationDraftResponse(request.requested_schema, drafts);
+  return persist === undefined ? base : { ...base, persist };
 }
 
 /** Reuse the shared validator to identify fields without exposing answer values in errors. */

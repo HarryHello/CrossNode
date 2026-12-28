@@ -561,3 +561,29 @@ test('explicit per-conversation web_search toggle is compatible with allowWebSea
     { compatible: true, reason: 'COMPATIBLE', changed_fields: [] },
   );
 });
+
+test('Codex native_computer_use setting passes runtime compatibility validation and detects policy changes', () => {
+  const defaultCodex = snapshot('codex', { executable: process.execPath });
+  const autoCodex = snapshot('codex', { executable: process.execPath, native_computer_use: 'auto' });
+  const disabledCodex = snapshot('codex', { executable: process.execPath, native_computer_use: 'disabled' });
+
+  defaultCodex.resume_compatibility = buildResumeCompatibility(defaultCodex);
+  autoCodex.resume_compatibility = buildResumeCompatibility(autoCodex);
+  disabledCodex.resume_compatibility = buildResumeCompatibility(disabledCodex);
+
+  assert.deepEqual(compareRuntimeCompatibility(disabledCodex, disabledCodex), {
+    compatible: true,
+    reason: 'COMPATIBLE',
+    changed_fields: [],
+  });
+  assert.deepEqual(compareRuntimeCompatibility(autoCodex, autoCodex), {
+    compatible: true,
+    reason: 'COMPATIBLE',
+    changed_fields: [],
+  });
+
+  const diff = compareRuntimeCompatibility(defaultCodex, disabledCodex, { allowInferenceChange: true });
+  assert.equal(diff.compatible, false);
+  assert.equal(diff.reason, 'RUNTIME_CHANGED');
+  assert.deepEqual(diff.changed_fields, ['runtime.native_computer_use']);
+});

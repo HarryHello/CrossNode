@@ -60,6 +60,7 @@ const runtimeFieldsV1 = new Set([
   'environment_keys',
   'native_config',
   'model_provider',
+  'native_computer_use',
   'dsh',
   'swarm',
 ]);
@@ -147,6 +148,7 @@ function exactHashMatches(snapshot: AgentRuntimeSnapshot) {
     ...(profile.native_config === undefined ? {} : { native_config: profile.native_config }),
     ...(profile.model_provider === undefined ? {} : { model_provider: profile.model_provider }),
     ...(profile.subagent_policy === undefined ? {} : { subagent_policy: profile.subagent_policy }),
+    ...(profile.native_computer_use === undefined ? {} : { native_computer_use: profile.native_computer_use }),
     ...(snapshot.runtime.swarm === undefined ? {} : { swarm: snapshot.runtime.swarm }),
   };
   return hash(canonical({ ...exact, runtime: legacyRuntime })) === snapshot.runtime_hash;

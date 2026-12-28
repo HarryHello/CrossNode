@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
 import { nativeControlsSchema, type NativeControls, type NativeApprovalHandler } from './native-controls.ts';
+import { codexComputerUseExecutionScope, shouldDisableCodexComputerUse } from './codex-computer-use.ts';
 import { dshControlIntentSchema, type DshControlIntent } from './dsh-control-state.ts';
 import { nativeApprovalBroker } from './native-approval.ts';
 import { nativeUserInputBroker, type NativeUserInputHandler } from './native-user-input.ts';
@@ -184,6 +185,7 @@ interface Runtime {
   readonly capabilities?:
     { compact: boolean; plan: boolean } | (() => Promise<{ compact: boolean; plan: boolean }>);
   readonly interjectionCapability?: NativeInterjectionCapability;
+  readonly computerUseEnabled?: boolean;
   interject?(input: NativeInterjectionInput): Promise<NativeInterjectionResult>;
   stopSubagent?(nativeId: string, signal?: AbortSignal, expectedAttemptId?: string): Promise<void>;
   controlGoal?(action:'pause'|'clear',signal?:AbortSignal,interrupt?:boolean):Promise<void>;
@@ -271,6 +273,7 @@ let runtimeStamp: string | undefined;
 let runtimeInferenceInvariant: string | undefined;
 let runtimeLiveScope: string | null | undefined;
 let runtimeCodexConfiguration: CodexConfigurationEvidence | undefined;
+let runtimeCodexCuContext: string | undefined;
 let catalogReader: (() => Promise<ModelCatalog | null>) | undefined;
 let accountReader:((signal:AbortSignal)=>Promise<AgentAccount|null>)|undefined;
 let quotaReader: ((signal: AbortSignal) => Promise<QuotaReaderResult | null>) | undefined;
@@ -626,6 +629,8 @@ async function create(
       onThreadStandby: options?.onThreadStandby,
       env: environment,
       webSearch: input.runtime?.web_search,
+      nativeComputerUse: input.runtime?.native_computer_use,
+      executionNode: input.execution_node,
       subagentPolicy: input.runtime?.swarm?.role === 'worker' ? ('off' as const) : input.runtime?.subagent_policy,
       knownSubagents: input.known_subagents,
       onIdleTitle: (title: string, nativeId: string) => {
@@ -999,6 +1004,11 @@ function startPrewarm() {
             reasoningEffort: request.input.runtime?.reasoning_effort,
             subagentPolicy: request.input.runtime?.swarm?.role === 'worker' ? ('off' as const) : request.input.runtime?.subagent_policy,
             webSearch: request.input.runtime?.web_search,
+            nativeComputerUse: request.input.runtime?.native_computer_use,
+            executionNode:
+              request.input.native_cwd && request.input.native_cwd !== bootstrap.runtime_directory
+                ? 'local'
+                : 'remote',
             env: environment,
             nativeConfig: request.input.runtime?.native_config,
             nativeControls: request.input.native_controls,
@@ -1694,7 +1704,39 @@ async function execute(command: Command): Promise<void> {
         });
       }
     }
-    if (runtime && (!runtime.alive || runtimeStamp !== nextStamp || command.input.fork)) {
+    const nextCodexCuContext =
+      command.input.provider === 'codex'
+        ? JSON.stringify({
+            mode: command.input.mode ?? 'default',
+            controls: command.input.native_controls ?? null,
+            executionScope: codexComputerUseExecutionScope(command.input.execution_node),
+            nativeComputerUse: command.input.runtime?.native_computer_use ?? null,
+            unattended: command.input.runtime?.swarm?.unattended === true,
+          })
+        : undefined;
+    const codexComputerUseTransition = (() => {
+      if (command.input.provider !== 'codex' || !runtime?.alive) return false;
+      const nextCuStaticDisabled = shouldDisableCodexComputerUse({
+        nativeControls: command.input.native_controls,
+        executionNode: command.input.execution_node,
+        nativeComputerUse: command.input.runtime?.native_computer_use,
+        swarm: command.input.runtime?.swarm,
+        mode: command.input.mode,
+        allowUnresolvedCodexPermissions: Boolean(command.input.native_controls?.codex_permissions),
+      });
+      const contextChanged = nextCodexCuContext !== runtimeCodexCuContext;
+      if (runtime.computerUseEnabled) {
+        return (
+          nextCuStaticDisabled ||
+          (contextChanged && Boolean(command.input.native_controls?.codex_permissions))
+        );
+      }
+      return !nextCuStaticDisabled && contextChanged;
+    })();
+    if (
+      runtime &&
+      (!runtime.alive || runtimeStamp !== nextStamp || command.input.fork || codexComputerUseTransition)
+    ) {
       emit({ method: 'crossnode/runtimeDecision', params: {
         decision: 'replace', provider: command.input.provider,
         reason: !runtime.alive ? 'dead' : command.input.fork ? 'fork' : 'configuration_changed',
@@ -1702,6 +1744,7 @@ async function execute(command: Command): Promise<void> {
       dashboardGeneration++;
       catalogReader = undefined;
       quotaReader = undefined;
+      runtimeCodexCuContext = undefined;
       await runtime.close();
       runtime = undefined;
     }
@@ -1769,6 +1812,7 @@ async function execute(command: Command): Promise<void> {
     }
     runtimeStamp = nextStamp;
     runtimeInferenceInvariant = nextInvariant;
+    if (command.input.provider === 'codex') runtimeCodexCuContext = nextCodexCuContext;
     if(command.input.provider==='codex'&&runtime?.readAccount) {
       const owner=runtime,evidence=runtimeCodexConfiguration,expected=nextStamp;
       accountReader=async(requestSignal)=>{
