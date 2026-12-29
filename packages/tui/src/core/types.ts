@@ -6,11 +6,25 @@ export type ConnectionPhase =
   | 'disconnected'
   | 'error';
 
+export interface DaemonRuntimeMismatch {
+  expectedVersion: string;
+  actualVersion: string | null;
+  expectedBuildId?: string | null;
+  actualBuildId?: string | null;
+  expectedRuntimeRoot?: string | null;
+  actualRuntimeRoot?: string | null;
+  reason: string;
+}
+
 export interface DaemonStatus {
   origin: string;
   pid: number | null;
   headless: boolean;
   version: string | null;
+  buildId?: string | null;
+  runtimeRoot?: string | null;
+  canStopIdle?: boolean;
+  runtimeMismatch?: DaemonRuntimeMismatch | null;
   activeClients: number;
   hasActiveWork: boolean;
   idleDurationMs: number;
@@ -35,6 +49,9 @@ export type OverlayKind =
   | 'background_supervisor'
   | 'quota_dashboard'
   | 'memory_history'
+  | 'side_questions'
+  | 'plugins'
+  | 'archive'
   | 'model_picker'
   | 'node_picker'
   | 'help';
@@ -331,6 +348,15 @@ export interface TuiSwarmMemberSession {
   preview?: string;
 }
 
+export interface TuiSwarmAuthorizedSlot {
+  slotId: string;
+  provider: string;
+  model?: string;
+  reasoningEffort?: string;
+  displayLabel?: string;
+  spawnedCount?: number;
+}
+
 export interface TuiSwarmSnapshot {
   id: string;
   title: string;
@@ -343,7 +369,57 @@ export interface TuiSwarmSnapshot {
   workstreams: TuiSwarmWorkstream[];
   members: TuiSwarmMember[];
   recentMessages: TuiSwarmBoardMessage[];
+  authorizedSlots?: TuiSwarmAuthorizedSlot[];
   landings?: Array<Record<string, unknown>>;
+}
+
+export interface TuiSessionTaskItem {
+  id?: string;
+  text: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'failed';
+  activeForm?: string;
+}
+
+export interface TuiSessionTaskPlan {
+  scope: 'session' | 'turn';
+  title?: string;
+  items: TuiSessionTaskItem[];
+}
+
+export interface TuiSideQuestionMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt?: string;
+}
+
+export interface TuiSideQuestion {
+  id: string;
+  conversationId: string;
+  title: string;
+  status: string;
+  updatedAt?: string;
+  messages: TuiSideQuestionMessage[];
+}
+
+export interface TuiPluginItem {
+  id: string;
+  name: string;
+  version?: string;
+  description?: string;
+  enabled: boolean;
+  source?: string;
+  status?: string;
+  error?: string | null;
+}
+
+export interface TuiMarketPluginItem {
+  id: string;
+  name: string;
+  version?: string;
+  description?: string;
+  source?: string;
+  installed?: boolean;
 }
 
 export interface TuiBackgroundRun {
@@ -462,6 +538,16 @@ export interface TuiState {
   historyHits: TuiHistoryHit[];
   selectedHistory: TuiHistoryHit | null;
   memoryLoading: boolean;
+
+  sessionPlan?: TuiSessionTaskPlan | null;
+  sessionPlanOpen?: boolean;
+  sideQuestions?: TuiSideQuestion[];
+  sideQuestionsLoading?: boolean;
+  plugins?: TuiPluginItem[];
+  marketPlugins?: TuiMarketPluginItem[];
+  pluginsLoading?: boolean;
+  archivedConversations?: TuiConversation[];
+  archiveLoading?: boolean;
 }
 
 export interface TuiActions {
@@ -543,6 +629,22 @@ export interface TuiActions {
   searchMemoryAndHistory(query: string): Promise<void>;
   readMemory(scopeKind: 'project' | 'profile' | 'global', slug: string): Promise<void>;
   readHistory(docId: string): Promise<void>;
+
+  toggleSessionPlan(): void;
+  refreshSideQuestions(conversationId?: string): Promise<void>;
+  createSideQuestion(prompt: string, quoteText?: string): Promise<void>;
+  sendSideQuestion(sideQuestionId: string, prompt: string): Promise<void>;
+  cancelSideQuestion(sideQuestionId: string): Promise<void>;
+  deleteSideQuestion(sideQuestionId: string): Promise<void>;
+  refreshPlugins(includeMarket?: boolean): Promise<void>;
+  setPluginEnabled(pluginId: string, enabled: boolean): Promise<void>;
+  reloadPlugin(pluginId: string): Promise<void>;
+  installPlugin(source: string): Promise<void>;
+  removePlugin(pluginId: string): Promise<void>;
+  refreshArchivedConversations(): Promise<void>;
+  archiveConversation(conversationId: string): Promise<void>;
+  restoreConversation(conversationId: string): Promise<void>;
+  clearArchivedConversations(): Promise<void>;
 }
 
 export interface TuiStore {

@@ -7,6 +7,7 @@ import type { TuiActions, TuiState } from '../core/types.js';
 import type { SlashCommandItem } from './PromptBox.js';
 import { renderMarkdownAnsi } from './markdown.js';
 import { AgentsManagerOverlay, ProjectManagerOverlay } from './ManagersOverlays.js';
+import { ArchiveOverlay, PluginsOverlay, SideQuestionsOverlay } from './FeatureOverlays.js';
 import { NewSessionModal } from './NewSessionModal.js';
 import {
   THEME,
@@ -335,6 +336,17 @@ export function Overlays({
         }
         if (input === 'r') {
           void actions.registerCwdProject();
+          return;
+        }
+        if (input === 'a' && sessionTab === 'conversations') {
+          const conv = filteredConversations[safeSessionIdx];
+          if (conv) {
+            void Promise.resolve(actions.archiveConversation?.(conv.id))
+              .then(() =>
+                actions.showToast(`已归档「${conv.title || conv.id}」`, 'success'),
+              )
+              .catch(() => {});
+          }
           return;
         }
         return;
@@ -702,6 +714,16 @@ export function Overlays({
     );
   }
 
+  if (overlay === 'side_questions') {
+    return <SideQuestionsOverlay state={state} actions={actions} columns={columns} rows={rows} />;
+  }
+  if (overlay === 'plugins') {
+    return <PluginsOverlay state={state} actions={actions} columns={columns} rows={rows} />;
+  }
+  if (overlay === 'archive') {
+    return <ArchiveOverlay state={state} actions={actions} columns={columns} rows={rows} />;
+  }
+
   return (
     <Box flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center" paddingX={1}>
       <Box
@@ -772,9 +794,11 @@ export function Overlays({
           const tabsWidth = stringWidth(convTabLabel) + stringWidth(projTabLabel) + 2;
           const rightHintMax = Math.max(14, innerWidth - tabsWidth - 2);
           const rightHint =
-            innerWidth >= 76
-              ? 'Tab 切标签 · Ctrl+N 新对话 · Ctrl+R 注册当前目录'
-              : 'Tab 切标签 · Ctrl+N 新建 · Ctrl+R 注册';
+            innerWidth >= 90
+              ? 'Ctrl+A 归档 · Tab 切标签 · Ctrl+N 新对话 · Ctrl+R 注册当前目录'
+              : innerWidth >= 76
+                ? 'Tab 切标签 · Ctrl+N 新对话 · Ctrl+R 注册当前目录'
+                : 'Tab 切标签 · Ctrl+N 新建 · Ctrl+R 注册';
           const convLeftMax = Math.floor(innerWidth * 0.62);
           const convRightMax = Math.max(12, innerWidth - convLeftMax - 2);
           const projLeftMax = Math.floor(innerWidth * 0.4);
@@ -1261,6 +1285,8 @@ export function Overlays({
                 <Text>  /swarm [任务]               打开蜂群面板或发送任务（@ 指定成员）</Text>
                 <Text>  /context (/usage) · /diff   查看上下文用量或会话改动</Text>
                 <Text>  /plan · /goal · /compact    规划、持续目标、压缩（按成员能力提供）</Text>
+                <Text>  /tasks                     展开/收起当前会话任务清单（Ctrl+Shift+T）</Text>
+                <Text>  /side · /plugins · /archive  旁路提问 / 插件市场 / 已归档会话</Text>
                 <Text>  /nodes (/ssh)               管理本地与 SSH 远程节点（CLI: crossnode nodes）</Text>
                 <Text>  /bg (/ps) · Ctrl+G/O        全局后台任务监管与跳转返回</Text>
                 <Text>  /quota · /memory · /home    额度面板(Ctrl+D) / 记忆搜索(Ctrl+M) / 返回首页</Text>

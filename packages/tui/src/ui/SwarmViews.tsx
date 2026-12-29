@@ -380,6 +380,7 @@ export function SwarmViews({
     `跟随活跃: ${state.inspectorFollowActive ? '开' : '关'} (F)`,
     inspectorInnerWidth,
   );
+  const authorizedSlots = snapshot?.authorizedSlots ?? [];
   const chatHdr = chatTargetMember
     ? fitHeaderPair(`给 @${chatTargetMember} 发消息`, 'Enter 发送 · Esc 取消', cardInnerWidth)
     : { left: '', right: '' };
@@ -467,6 +468,29 @@ export function SwarmViews({
               </Text>
             </Box>
           </Box>
+
+          {authorizedSlots.length > 0 ? (
+            <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">
+              <Text bold={true} color={THEME.cyan}>
+                {`已授权跨厂商槽位 (${authorizedSlots.length})`}
+              </Text>
+              {authorizedSlots.slice(0, 6).map((slot, index) => (
+                <Box key={slot.slotId || index} flexDirection="row" gap={1}>
+                  <Text wrap="truncate-end">
+                    {fitWidth(
+                      `${slot.displayLabel ? `${slot.displayLabel} · ` : ''}${slot.provider} · ${slot.model ?? '—'} · ${slot.reasoningEffort ?? '—'} · spawned ${slot.spawnedCount ?? 0}`,
+                      cardInnerWidth,
+                    )}
+                  </Text>
+                </Box>
+              ))}
+              {authorizedSlots.length > 6 ? (
+                <Text dim={true} wrap="truncate-end">
+                  {fitWidth(`  … 还有 ${authorizedSlots.length - 6} 个槽位`, cardInnerWidth)}
+                </Text>
+              ) : null}
+            </Box>
+          ) : null}
 
           {snapshot.workstreams.length > 0 ? (
             <Box borderStyle="round" borderColor={THEME.border} paddingX={1} flexDirection="column">

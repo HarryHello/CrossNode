@@ -250,15 +250,45 @@ export function App({
         run: () => handleRequestNewSession(undefined),
       },
       ...(state.view === 'chat'
-        ? sessionCommands(state.controls).map((item): SlashCommandItem => ({
-            cmd: '/' + item.name,
-            aliases: item.aliases?.map((alias) => '/' + alias),
-            desc: item.description,
-            required: item.required,
-            noArgs: item.noArgs,
-            run: (arg) => store.actions.runCommand(item.name, arg),
-          }))
+        ? sessionCommands(state.controls)
+            .filter((item) => item.name !== 'side')
+            .map((item): SlashCommandItem => ({
+              cmd: '/' + item.name,
+              aliases: item.aliases?.map((alias) => '/' + alias),
+              desc: item.description,
+              required: item.required,
+              noArgs: item.noArgs,
+              run: (arg) => store.actions.runCommand(item.name, arg),
+            }))
         : []),
+      {
+        cmd: '/side',
+        desc: '旁路提问面板 · /side <问题> 快速提问',
+        run: (argsText?: string) => store.actions.runCommand('side', argsText?.trim() ?? ''),
+      },
+      {
+        cmd: '/tasks',
+        desc: '展开或收起当前会话任务清单 (Ctrl+Shift+T)',
+        run: () => {
+          if (!state.sessionPlan || state.sessionPlan.items.length === 0) {
+            store.actions.showToast('当前会话暂无任务清单', 'info');
+            return;
+          }
+          store.actions.toggleSessionPlan?.();
+        },
+      },
+      {
+        cmd: '/plugins',
+        aliases: ['/plugin'],
+        desc: '插件与插件市场',
+        run: () => store.actions.setOverlay('plugins'),
+      },
+      {
+        cmd: '/archive',
+        aliases: ['/archived'],
+        desc: '查看与恢复已归档会话',
+        run: () => store.actions.setOverlay('archive'),
+      },
       {
         cmd: '/resume',
         aliases: ['/sessions', '/ls'],
@@ -338,7 +368,7 @@ export function App({
       },
       {
         cmd: '/bg',
-        aliases: ['/background', '/ps', '/tasks'],
+        aliases: ['/background', '/ps'],
         desc: '全局后台任务监管 (Ctrl+G)',
         run: () => store.actions.setOverlay('background_supervisor'),
       },
@@ -397,6 +427,7 @@ export function App({
       draftFiles,
       state.controls,
       state.view,
+      state.sessionPlan,
       handleRequestNewSession,
       store.actions,
       handleOpenModelPicker,
@@ -472,7 +503,11 @@ export function App({
           ? THEME.emerald
           : THEME.cyan;
 
-  const viewRows = Math.max(1, rows - (state.connectionError || state.toast ? 1 : 0));
+  const runtimeMismatch = state.daemonStatus?.runtimeMismatch ?? null;
+  const viewRows = Math.max(
+    1,
+    rows - (state.connectionError || state.toast || runtimeMismatch ? 1 : 0),
+  );
   const overlayActive = state.overlay !== null;
 
   return (
@@ -557,6 +592,15 @@ export function App({
           <Box flexShrink={0} height={1} paddingX={2} justifyContent="center">
             <Text color={toastColor}>
               {fitWidth(`● ${state.toast.text}`, Math.max(1, columns - 6))}
+            </Text>
+          </Box>
+        ) : runtimeMismatch ? (
+          <Box flexShrink={0} height={1} paddingX={2}>
+            <Text color={THEME.amber}>
+              {fitWidth(
+                `▲ Host 与 TUI ${runtimeMismatch.reason}（Host ${runtimeMismatch.actualVersion ?? '未知'} / TUI ${runtimeMismatch.expectedVersion}）`,
+                Math.max(1, columns - 6),
+              )}
             </Text>
           </Box>
         ) : null}

@@ -31,6 +31,7 @@ export function sessionCommands(caps?: Controls) {
     { name: 'diff', description: '查看会话改动 [文件路径]' },
     { name: 'rename', description: '重命名会话 <新标题>', required: true },
     { name: 'btw', description: '旁路提问 [问题]，留空查看记录' },
+    { name: 'side', description: '旁路提问面板，或 /side <问题> 快速提问' },
   ];
   const add = (name: string, description: string, required = false) =>
     list.push({ name, description, required });
@@ -143,7 +144,7 @@ export async function executeSessionCommand(
     await client.call('conversations.update', { ...base, title: arg });
     return;
   }
-  if (name === 'btw') {
+  if (name === 'btw' || name === 'side') {
     if (!arg) {
       const { items } = await client.call('conversations.side_questions.list', params);
       const latest = items.at(-1);

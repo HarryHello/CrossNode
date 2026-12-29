@@ -214,6 +214,10 @@ export function ChatView({
       }
     }
 
+    if (key.ctrl && key.shift && input.toLowerCase() === 't') {
+      actions.toggleSessionPlan?.();
+      return true;
+    }
     if (key.ctrl && !key.meta && input === 'p') {
       setContextExpanded(prev => !prev);
       return true;
@@ -448,8 +452,22 @@ export function ChatView({
         : null;
 
   const showExtras = rows >= 16 && !activeQuestion;
+  const taskPlan = state.sessionPlan ?? null;
+  const taskItems = taskPlan?.items ?? [];
+  const taskDone = taskItems.filter(item => item.status === 'completed').length;
+  const taskActive = taskItems.find(item => item.status === 'in_progress');
+  const taskSummary = taskItems.length
+    ? `Tasks ${taskDone}/${taskItems.length}${taskActive ? ` · ▸ ${taskActive.activeForm ?? taskActive.text}` : taskPlan?.title ? ` · ${taskPlan.title}` : ''}`
+    : '';
+  const showTaskStrip = showExtras && taskItems.length > 0;
+  const taskStripLimit = Math.max(2, rows - 12);
+  const taskExpandedCount = showTaskStrip && state.sessionPlanOpen
+    ? Math.min(taskItems.length, taskStripLimit)
+    : 0;
+  const taskOverflow = showTaskStrip && state.sessionPlanOpen && taskItems.length > taskStripLimit;
   const stripRows = (showExtras && swarmStats ? 1 : 0) +
     (showExtras && state.interjections.length ? 1 + Math.min(2, state.interjections.length) : 0) +
+    (showTaskStrip ? 1 + taskExpandedCount + (taskOverflow ? 1 : 0) : 0) +
     (activeApproval ? 3 : 0);
   const optionRows = Math.max(1, rows - stripRows - 11);
   const promptRows = activeQuestion ? 3 : Math.max(3, rows - stripRows - 5);
@@ -847,6 +865,67 @@ export function ChatView({
             </>
           ) : null}
         </Box>
+        );
+      })() : null}
+
+      {/* On-demand Session Task List strip */}
+      {showTaskStrip ? (() => {
+        const taskPair = fitHeaderPair(
+          taskSummary,
+          state.sessionPlanOpen ? '[Ctrl+Shift+T / /tasks 收起]' : '[Ctrl+Shift+T / /tasks 展开]',
+          Math.max(20, columns - 4),
+        );
+        return (
+          <Box
+            flexShrink={0}
+            marginX={1}
+            paddingX={1}
+            flexDirection="column"
+            onClick={() => actions.toggleSessionPlan?.()}
+          >
+            <Box flexDirection="row" justifyContent="space-between" gap={1}>
+              <Text color={THEME.cyan} wrap="truncate-end">
+                {taskPair.left}
+              </Text>
+              <Text dim={true} wrap="truncate-end">
+                {taskPair.right}
+              </Text>
+            </Box>
+            {state.sessionPlanOpen
+              ? taskItems.slice(0, taskExpandedCount).map((item, idx) => {
+                  const symbol =
+                    item.status === 'completed'
+                      ? '✓'
+                      : item.status === 'in_progress'
+                        ? '▸'
+                        : item.status === 'pending'
+                          ? '○'
+                          : '×';
+                  const color =
+                    item.status === 'completed'
+                      ? THEME.emerald
+                      : item.status === 'in_progress'
+                        ? THEME.accent
+                        : item.status === 'failed'
+                          ? THEME.coral
+                          : THEME.muted;
+                  const label =
+                    item.status === 'in_progress' && item.activeForm
+                      ? item.activeForm
+                      : item.text;
+                  return (
+                    <Text key={item.id ?? idx} color={color} wrap="truncate-end">
+                      {fitWidth(`  ${symbol} ${label}`, contentWidth)}
+                    </Text>
+                  );
+                })
+              : null}
+            {taskOverflow ? (
+              <Text dim={true} wrap="truncate-end">
+                {fitWidth(`  … 还有 ${taskItems.length - taskExpandedCount} 项`, contentWidth)}
+              </Text>
+            ) : null}
+          </Box>
         );
       })() : null}
 

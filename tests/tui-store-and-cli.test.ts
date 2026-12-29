@@ -45,7 +45,7 @@ function fixture() {
     status: active_session_id ? 'running' : 'idle',
     runtime_options: {},
   });
-  const chats = [
+  const chats: Array<Record<string, any>> = [
     chat('one', 'solo', 'live'),
     chat('two', 'parent', null),
   ];
@@ -71,6 +71,79 @@ function fixture() {
       node_id: 'local',
       model: 'model',
       reasoning_effort: 'high',
+    },
+  ];
+  const sideQuestions: Array<Record<string, any>> = [];
+  const sideTurns: Array<Record<string, unknown>> = [];
+  const plugins: Array<Record<string, any>> = [
+    {
+      id: 'demo-plugin',
+      name: 'Demo Plugin',
+      version: '1.0.0',
+      description: 'Demo',
+      author: null,
+      homepage: null,
+      source: 'ATtacK030130/CrossNode',
+      kind: 'git',
+      path: '/plugins/demo',
+      commit: 'abc',
+      enabled: true,
+      revision: 'r1',
+      client: null,
+      style: null,
+      host: 'running',
+      error: null,
+      installed_at: '2026-12-14T00:00:00Z',
+      updated_at: '2026-12-14T00:00:00Z',
+    },
+  ];
+  const market = [
+    {
+      id: 'demo-plugin',
+      name: 'Demo Plugin',
+      version: '1.0.0',
+      description: 'Demo',
+      author: null,
+      homepage: null,
+      icon: null,
+      icon_url: null,
+      cover: null,
+      cover_url: null,
+      screenshots: [],
+      screenshot_urls: [],
+      tags: [],
+      preview: '',
+      min_crossnode: null,
+      path: 'plugins/demo',
+      install_source: 'ATtacK030130/CrossNode/plugins/demo',
+      web_url: null,
+    },
+    {
+      id: 'new-plugin',
+      name: 'New Plugin',
+      version: '1.2.0',
+      description: 'Market only',
+      author: null,
+      homepage: null,
+      icon: null,
+      icon_url: null,
+      cover: null,
+      cover_url: null,
+      screenshots: [],
+      screenshot_urls: [],
+      tags: [],
+      preview: '',
+      min_crossnode: null,
+      path: 'plugins/new',
+      install_source: 'owner/new-plugin',
+      web_url: null,
+    },
+  ];
+  const archived: Array<Record<string, any>> = [
+    {
+      ...chat('old', 'solo', null),
+      archived: true,
+      archived_at: '2026-12-13T00:00:00Z',
     },
   ];
   const swarm = {
@@ -134,10 +207,197 @@ function fixture() {
       }
       case 'conversations.list':
         return chats;
-      case 'conversations.get':
-        return chats.find((c) => c.id === params.conversation_id);
+      case 'conversations.get': {
+        const found =
+          chats.find((c) => c.id === params.conversation_id) ??
+          archived.find((c) => c.id === params.conversation_id);
+        return found;
+      }
       case 'conversations.messages':
+        if (String(params.conversation_id).startsWith('side-'))
+          return sideTurns.filter((t) => t.conversation_id === params.conversation_id);
         return turns;
+      case 'conversations.side_questions.list':
+        return {
+          items: sideQuestions.filter(
+            (q) => q.host_conversation_id === params.conversation_id,
+          ),
+        };
+      case 'conversations.side_questions.create': {
+        const existing = sideQuestions.find((q) => q.id === params.id);
+        if (existing) return existing;
+        const created = {
+          id: String(params.id),
+          project_id: 'solo',
+          host_conversation_id: String(params.conversation_id),
+          sidecar_conversation_id: 'side-' + params.id,
+          agent_profile_id: 'profile',
+          agent_name: 'Local',
+          provider: 'codex',
+          source_turn_id: null,
+          source_role: null,
+          quoted_text: String(params.quoted_text ?? ''),
+          title: String(params.title ?? '旁路提问'),
+          title_is_default: true,
+          status: 'empty',
+          turn_count: 0,
+          active_session_id: null,
+          last_session_id: null,
+          runtime_options: {},
+          created_at: '2026-12-14T00:00:00Z',
+          updated_at: '2026-12-14T00:00:00Z',
+        };
+        sideQuestions.push(created);
+        return created;
+      }
+      case 'conversations.side_questions.send': {
+        const q = sideQuestions.find((item) => item.id === params.side_question_id);
+        if (!q) throw Error('side question not found');
+        q.status = 'running';
+        q.turn_count = Number(q.turn_count) + 1;
+        q.title =
+          q.title === '旁路提问' ? String(params.text).slice(0, 44) : q.title;
+        q.updated_at = '2026-12-14T00:01:00Z';
+        const turn = {
+          id: String(params.id),
+          conversation_id: q.sidecar_conversation_id,
+          session_id: String(params.id),
+          text: String(params.text),
+          assistant_text: 'side answer',
+          status: 'succeeded',
+          created_at: '2026-12-14T00:01:00Z',
+          updated_at: '2026-12-14T00:02:00Z',
+        };
+        sideTurns.push(turn);
+        return { side_question: { ...q }, turn };
+      }
+      case 'conversations.side_questions.cancel': {
+        const q = sideQuestions.find((item) => item.id === params.side_question_id);
+        if (q) {
+          q.status = 'cancelled';
+          q.active_session_id = null;
+          q.updated_at = '2026-12-14T00:03:00Z';
+        }
+        return q;
+      }
+      case 'conversations.side_questions.delete': {
+        const idx = sideQuestions.findIndex((item) => item.id === params.side_question_id);
+        const q = idx >= 0 ? sideQuestions[idx]! : null;
+        if (idx >= 0) sideQuestions.splice(idx, 1);
+        return {
+          id: String(params.side_question_id),
+          host_conversation_id: String(q?.host_conversation_id ?? params.conversation_id),
+          deleted: true,
+        };
+      }
+      case 'conversations.list_archived':
+        return archived.filter(
+          (c) => !params.project_id || c.project_id === params.project_id,
+        );
+      case 'conversations.archive': {
+        const id = String(params.conversation_id);
+        if (params.archived) {
+          const idx = chats.findIndex((c) => c.id === id);
+          const c = idx >= 0 ? chats[idx]! : archived.find((v) => v.id === id);
+          if (!c) throw Error('conversation not found');
+          if (idx >= 0) chats.splice(idx, 1);
+          c.revision = Number(c.revision) + 1;
+          c.archived = true;
+          c.archived_at = '2026-12-15T00:00:00Z';
+          if (!archived.some((v) => v.id === id)) archived.push(c);
+          return c;
+        }
+        const idx = archived.findIndex((c) => c.id === id);
+        const c = idx >= 0 ? archived[idx]! : chats.find((v) => v.id === id);
+        if (!c) throw Error('conversation not found');
+        if (idx >= 0) archived.splice(idx, 1);
+        c.revision = Number(c.revision) + 1;
+        c.archived = false;
+        c.archived_at = null;
+        if (!chats.some((v) => v.id === id)) chats.push(c);
+        return c;
+      }
+      case 'conversations.restore': {
+        const c =
+          chats.find((v) => v.id === params.conversation_id) ??
+          archived.find((v) => v.id === params.conversation_id);
+        if (c) c.revision = Number(c.revision) + 1;
+        return c;
+      }
+      case 'conversations.delete': {
+        const idx = archived.findIndex((c) => c.id === params.conversation_id);
+        const c =
+          idx >= 0
+            ? archived[idx]!
+            : chats.find((v) => v.id === params.conversation_id);
+        if (!c) throw Error('conversation not found');
+        return { ...c, revision: Number(c.revision) + 1 };
+      }
+      case 'conversations.purge': {
+        const id = String(params.conversation_id);
+        let idx = archived.findIndex((c) => c.id === id);
+        if (idx >= 0) archived.splice(idx, 1);
+        idx = chats.findIndex((c) => c.id === id);
+        if (idx >= 0) chats.splice(idx, 1);
+        return { id, purged: true };
+      }
+      case 'plugins.list':
+        return plugins;
+      case 'plugins.market.list':
+        return {
+          source: null,
+          default_source: 'ATtacK030130/CrossNode',
+          effective_source: 'ATtacK030130/CrossNode',
+          repository: 'ATtacK030130/CrossNode',
+          branch: 'main',
+          plugins: market,
+        };
+      case 'plugins.set_enabled': {
+        const plugin = plugins.find((item) => item.id === params.id);
+        if (!plugin) throw Error('plugin not found');
+        plugin.enabled = Boolean(params.enabled);
+        return plugin;
+      }
+      case 'plugins.reload': {
+        const plugin = plugins.find((item) => item.id === params.id);
+        if (!plugin) throw Error('plugin not found');
+        plugin.revision = 'r2';
+        plugin.host = 'running';
+        return plugin;
+      }
+      case 'plugins.install': {
+        const source = String(params.source);
+        const id = source.split('/').pop() || 'new-plugin';
+        const existing = plugins.find((item) => item.id === id);
+        if (existing) return existing;
+        const created = {
+          id,
+          name: id,
+          version: '2.0.0',
+          description: 'installed',
+          author: null,
+          homepage: null,
+          source,
+          kind: 'git',
+          path: '/plugins/' + id,
+          commit: null,
+          enabled: true,
+          revision: 'r1',
+          client: null,
+          style: null,
+          host: 'running',
+          error: null,
+          installed_at: '2026-12-14T00:00:00Z',
+          updated_at: '2026-12-14T00:00:00Z',
+        };
+        plugins.push(created);
+        return created;
+      }
+      case 'plugins.remove': {
+        const idx = plugins.findIndex((item) => item.id === params.id);
+        if (idx >= 0) plugins.splice(idx, 1);
+        return { id: String(params.id), removed: true };
+      }
       case 'agent_profiles.list':
         return agentProfiles;
       case 'agent_profiles.discover':
@@ -227,6 +487,22 @@ function fixture() {
         return { swarms: [swarm] };
       case 'swarm.snapshot':
         return { swarm, members: [member], recent_messages: [], landings: [],
+          authorized_slots: [
+            {
+              slot_id: 'slot-1',
+              swarm_id: 'sw',
+              epoch: 1,
+              agent_profile_id: 'other',
+              provider: 'claude',
+              node_id: 'local',
+              model: 'claude-opus',
+              reasoning_effort: 'high',
+              max_instances: 1,
+              spawned_count: 2,
+              display_label: 'Claude Opus',
+              created_at: '2026-12-14T00:00:00Z',
+            },
+          ],
           member_summaries: { worker: { access_scope: { filesystem_scope: 'project' } } } };
       case 'swarm.board_read':
         return { messages: [{ seq: 1, body: 'ready', sender_name: 'worker', mentions: [] }] };
@@ -1022,4 +1298,232 @@ test('TUI discards late profile capabilities after navigation and respects Host 
   assert.equal(store.getState().controls?.functions.plan.supported,true);
   store.actions.setView('launchpad');
   assert.equal(store.getState().controls,undefined);
+});
+
+test('TUI session task plans resolve from turns, toggle, follow live events and clear on navigation', async (t) => {
+  const { client, events, turns } = fixture();
+  turns.splice(0, turns.length, {
+    id: 't1',
+    session_id: 'live',
+    conversation_id: 'one',
+    text: 'build',
+    assistant_text: 'done',
+    status: 'succeeded',
+    model: 'model',
+    created_at: '2026-12-14T00:00:00Z',
+    updated_at: '2026-12-14T00:01:00Z',
+    context_reset: false,
+    error: null,
+    assistant_output: {
+      plan: {
+        id: 'plan:1',
+        sequence: 1,
+        scope: 'session',
+        items: [
+          { key: 'task:1', taskId: '1', text: 'Write tests', status: 'in_progress' },
+          { key: 'task:2', taskId: '2', text: 'Run tests', status: 'pending' },
+          { key: 'task:3', taskId: '3', text: 'Finish', status: 'completed' },
+        ],
+      },
+    },
+  });
+  const store = createTuiStore({ client, conversation: 'one' });
+  t.after(() => store.dispose());
+  await store.start();
+  assert.deepEqual(store.getState().sessionPlan, {
+    scope: 'session',
+    items: [
+      { id: '1', text: 'Write tests', status: 'in_progress' },
+      { id: '2', text: 'Run tests', status: 'pending' },
+      { id: '3', text: 'Finish', status: 'completed' },
+    ],
+  });
+  store.actions.toggleSessionPlan?.();
+  assert.equal(store.getState().sessionPlanOpen, true);
+  store.actions.toggleSessionPlan?.();
+  assert.equal(store.getState().sessionPlanOpen, false);
+  store.actions.toggleSessionPlan?.();
+  store.actions.setView('launchpad');
+  assert.equal(store.getState().sessionPlan, null);
+  assert.equal(store.getState().sessionPlanOpen, false);
+
+  const liveFixture = fixture();
+  liveFixture.turns.splice(0, liveFixture.turns.length, {
+    id: 't1',
+    session_id: 'live',
+    conversation_id: 'one',
+    text: 'go',
+    assistant_text: '',
+    status: 'running',
+    model: 'model',
+    created_at: '2026-12-14T00:00:00Z',
+    updated_at: '2026-12-14T00:00:00Z',
+    context_reset: false,
+    error: null,
+  });
+  const liveStore = createTuiStore({ client: liveFixture.client, conversation: 'one' });
+  t.after(() => liveStore.dispose());
+  await liveStore.start();
+  assert.equal(liveStore.getState().sessionPlan, null);
+  liveFixture.events.emit('live', {
+    sequence: 1,
+    kind: 'native.event',
+    payload: {
+      native: {
+        method: 'turn/plan/updated',
+        params: {
+          explanation: 'Plan',
+          plan: [
+            { step: 'Inspect', status: 'inProgress' },
+            { step: 'Fix', status: 'pending' },
+          ],
+        },
+      },
+    },
+  });
+  await delay(20);
+  assert.deepEqual(liveStore.getState().sessionPlan, {
+    scope: 'turn',
+    title: 'Plan',
+    items: [
+      { id: 'Inspect', text: 'Inspect', status: 'in_progress' },
+      { id: 'Fix', text: 'Fix', status: 'pending' },
+    ],
+  });
+});
+
+test('TUI side questions actions list threads, create, follow up, cancel, delete and /side panel', async (t) => {
+  const { client, calls } = fixture();
+  const store = createTuiStore({ client, conversation: 'one' });
+  t.after(() => store.dispose());
+  await store.start();
+  await store.actions.refreshSideQuestions();
+  assert.deepEqual(store.getState().sideQuestions, []);
+  await store.actions.createSideQuestion('Why now?', 'quoted text');
+  assert.equal(
+    calls.find((c) => c.method === 'conversations.side_questions.create')?.params.quoted_text,
+    'quoted text',
+  );
+  assert.equal(
+    calls.find((c) => c.method === 'conversations.side_questions.send')?.params.text,
+    'Why now?',
+  );
+  const q = store.getState().sideQuestions![0]!;
+  assert.equal(q.title, 'Why now?');
+  assert.deepEqual(
+    q.messages.map((m) => [m.role, m.text]),
+    [
+      ['user', 'Why now?'],
+      ['assistant', 'side answer'],
+    ],
+  );
+  await store.actions.sendSideQuestion(q.id, 'Follow up');
+  assert.equal(
+    calls.filter((c) => c.method === 'conversations.side_questions.send').at(-1)?.params.text,
+    'Follow up',
+  );
+  await store.actions.cancelSideQuestion(q.id);
+  assert.equal(store.getState().sideQuestions?.[0]?.status, 'cancelled');
+  await store.actions.deleteSideQuestion(q.id);
+  assert.equal(store.getState().sideQuestions?.length, 0);
+  await store.actions.runCommand('side', '');
+  assert.equal(store.getState().overlay, 'side_questions');
+  const listCalls = calls.filter((c) => c.method === 'conversations.side_questions.list').length;
+  const createCalls = calls.filter((c) => c.method === 'conversations.side_questions.create').length;
+  await store.actions.runCommand('side', 'quick question');
+  assert.equal(
+    calls.filter((c) => c.method === 'conversations.side_questions.create').length,
+    createCalls + 1,
+  );
+  assert.ok(
+    calls.filter((c) => c.method === 'conversations.side_questions.list').length > listCalls,
+  );
+  assert.equal(store.getState().overlay, 'command_report');
+});
+
+test('TUI plugin actions refresh market, toggle, reload, install, remove and update overlay state', async (t) => {
+  const { client, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/solo' });
+  t.after(() => store.dispose());
+  await store.start();
+  await store.actions.refreshPlugins(true);
+  assert.equal(store.getState().plugins?.[0]?.id, 'demo-plugin');
+  assert.equal(store.getState().plugins?.[0]?.enabled, true);
+  assert.deepEqual(
+    store.getState().marketPlugins?.map((p) => [p.id, p.installed]),
+    [
+      ['demo-plugin', true],
+      ['new-plugin', false],
+    ],
+  );
+  assert.ok(calls.some((c) => c.method === 'plugins.market.list'));
+  await store.actions.setPluginEnabled('demo-plugin', false);
+  assert.deepEqual(calls.find((c) => c.method === 'plugins.set_enabled')?.params, {
+    id: 'demo-plugin',
+    enabled: false,
+  });
+  assert.equal(store.getState().plugins?.[0]?.enabled, false);
+  await store.actions.reloadPlugin('demo-plugin');
+  assert.equal(calls.find((c) => c.method === 'plugins.reload')?.params.id, 'demo-plugin');
+  await store.actions.installPlugin('owner/new-plugin');
+  assert.equal(calls.find((c) => c.method === 'plugins.install')?.params.source, 'owner/new-plugin');
+  assert.ok(store.getState().plugins?.some((p) => p.id === 'new-plugin'));
+  assert.equal(
+    store.getState().marketPlugins?.find((p) => p.id === 'new-plugin')?.installed,
+    true,
+  );
+  await store.actions.removePlugin('new-plugin');
+  assert.equal(calls.find((c) => c.method === 'plugins.remove')?.params.id, 'new-plugin');
+  assert.ok(!store.getState().plugins?.some((p) => p.id === 'new-plugin'));
+  assert.equal(
+    store.getState().marketPlugins?.find((p) => p.id === 'new-plugin')?.installed,
+    false,
+  );
+});
+
+test('TUI archive actions list, restore, archive, clear with delete/purge and map authorized slots', async (t) => {
+  const { client, calls } = fixture();
+  const store = createTuiStore({ client, cwd: '/solo' });
+  t.after(() => store.dispose());
+  await store.start();
+  await store.actions.refreshArchivedConversations();
+  assert.deepEqual(store.getState().archivedConversations?.map((c) => c.id), ['old']);
+  await store.actions.restoreConversation('old');
+  assert.equal(
+    calls.filter((c) => c.method === 'conversations.archive').at(-1)?.params.archived,
+    false,
+  );
+  assert.equal(store.getState().archivedConversations?.length, 0);
+  assert.ok(store.getState().conversations.some((c) => c.id === 'old'));
+
+  await store.actions.archiveConversation('one');
+  assert.equal(
+    calls.filter((c) => c.method === 'conversations.archive').at(-1)?.params.archived,
+    true,
+  );
+  assert.ok(store.getState().archivedConversations?.some((c) => c.id === 'one'));
+  assert.ok(!store.getState().conversations.some((c) => c.id === 'one'));
+
+  const beforeClear = calls.length;
+  await store.actions.clearArchivedConversations();
+  assert.equal(store.getState().archivedConversations?.length, 0);
+  const clearCalls = calls.slice(beforeClear);
+  assert.ok(clearCalls.some((c) => c.method === 'conversations.delete'));
+  assert.ok(clearCalls.some((c) => c.method === 'conversations.purge'));
+  assert.ok(!clearCalls.some((c) => c.method === 'trash.clear'));
+
+  const { client: swarmClient } = fixture();
+  const swarmStore = createTuiStore({ client: swarmClient, conversation: 'two' });
+  t.after(() => swarmStore.dispose());
+  await swarmStore.start();
+  assert.deepEqual(swarmStore.getState().swarmSnapshot?.authorizedSlots, [
+    {
+      slotId: 'slot-1',
+      provider: 'claude',
+      model: 'claude-opus',
+      reasoningEffort: 'high',
+      displayLabel: 'Claude Opus',
+      spawnedCount: 2,
+    },
+  ]);
 });

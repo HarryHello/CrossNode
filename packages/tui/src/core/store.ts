@@ -1,4 +1,5 @@
 import { executeSessionCommand } from './session-commands.ts';
+import { sessionTaskPlanFromTurns, type SessionPlanEvent } from './session-tasks.ts';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type {
@@ -28,6 +29,11 @@ import type {
   TuiMemoryEntry,
   TuiTurnMessage,
   TuiToolCall,
+  TuiSessionTaskPlan,
+  TuiSideQuestion,
+  TuiSideQuestionMessage,
+  TuiPluginItem,
+  TuiMarketPluginItem,
 } from './types.ts';
 
 type Client = Pick<
@@ -192,7 +198,7 @@ function boardRow(m: Snapshot['recent_messages'][number]) {
   };
 }
 
-function snapshot({ swarm: s, members, member_summaries, recent_messages, landings }: Snapshot): TuiSwarmSnapshot {
+function snapshot({ swarm: s, members, member_summaries, recent_messages, landings, authorized_slots }: Snapshot): TuiSwarmSnapshot {
   return {
     id: s.id,
     title: s.title || s.id,
@@ -228,6 +234,16 @@ function snapshot({ swarm: s, members, member_summaries, recent_messages, landin
         : null,
     })),
     recentMessages: recent_messages.map(boardRow),
+    authorizedSlots: (Array.isArray(authorized_slots) ? authorized_slots : [])
+      .filter((slot) => !(slot.max_instances <= 0))
+      .map((slot, index) => ({
+        slotId: String(slot.slot_id || slot.agent_profile_id || `slot-${index}`),
+        provider: String(slot.provider || ''),
+        ...(slot.model ? { model: String(slot.model) } : {}),
+        ...(slot.reasoning_effort ? { reasoningEffort: String(slot.reasoning_effort) } : {}),
+        ...(slot.display_label ? { displayLabel: String(slot.display_label) } : {}),
+        spawnedCount: typeof slot.spawned_count === 'number' ? slot.spawned_count : 0,
+      })),
     landings: landings.map((l) => ({ ...l })),
   };
 }
@@ -243,6 +259,53 @@ function memory(m: MemoryEntryRecord): TuiMemoryEntry {
     updatedAt: m.updated_at,
     content: m.content,
   };
+}
+
+function pluginItem(p: RpcData<'plugins.list'>[number]): TuiPluginItem {
+  return {
+    id: p.id,
+    name: p.name || p.id,
+    ...(p.version ? { version: p.version } : {}),
+    ...(p.description ? { description: p.description } : {}),
+    enabled: p.enabled,
+    source: p.source,
+    ...(p.host && p.host !== 'none' ? { status: p.host } : {}),
+    error: p.error ?? null,
+  };
+}
+
+function marketPluginItem(
+  p: RpcData<'plugins.market.list'>['plugins'][number],
+  installed: ReadonlySet<string>,
+): TuiMarketPluginItem {
+  return {
+    id: p.id,
+    name: p.name || p.id,
+    ...(p.version ? { version: p.version } : {}),
+    ...(p.description ? { description: p.description } : {}),
+    source: p.install_source || p.id,
+    installed: installed.has(p.id),
+  };
+}
+
+function sideQuestionMessages(turns: ConversationTurn[]): TuiSideQuestionMessage[] {
+  const out: TuiSideQuestionMessage[] = [];
+  for (const turn of turns) {
+    if (turn.text)
+      out.push({ id: turn.id + ':user', role: 'user', text: turn.text, createdAt: turn.created_at });
+    const text =
+      turn.assistant_text ||
+      turn.assistant_output?.messages.map((message) => message.text).join('\n') ||
+      '';
+    if (text)
+      out.push({
+        id: turn.id + ':assistant',
+        role: 'assistant',
+        text,
+        createdAt: turn.updated_at,
+      });
+  }
+  return out;
 }
 
 async function listConversations(client: Client) {
@@ -494,6 +557,10 @@ const emptyChat = {
   activeSwarmId: null,
   swarmSnapshot: null,
   boardMessages: [],
+  sessionPlan: null as TuiSessionTaskPlan | null,
+  sessionPlanOpen: false,
+  sideQuestions: [] as TuiSideQuestion[],
+  sideQuestionsLoading: false,
   ...inspector,
 };
 
@@ -593,6 +660,11 @@ export function createTuiStore(options: Options = {}): TuiStore {
     historyHits: [],
     selectedHistory: null,
     memoryLoading: false,
+    plugins: [],
+    marketPlugins: [],
+    pluginsLoading: false,
+    archivedConversations: [],
+    archiveLoading: false,
   };
   const listeners = new Set<() => void>();
   const lifetime = new AbortController();
@@ -608,11 +680,16 @@ export function createTuiStore(options: Options = {}): TuiStore {
   // receipts scoped to their conversation when navigating away and back.
   const receipts = new Map<string, Map<string, ToolReceipt>>();
   let liveTurn: ConversationTurn | undefined;
+  let activeTurns: ConversationTurn[] = [];
+  const livePlanEvents = new Map<string, SessionPlanEvent[]>();
   let toastId = 0,
     generation = 0,
     navigation = 0,
     detail = 0,
-    swarmRequest = 0;
+    swarmRequest = 0,
+    sideQuestionsRequest = 0,
+    pluginsRequest = 0,
+    archiveRequest = 0;
   let refreshTimer: NodeJS.Timeout | undefined, poll: NodeJS.Timeout | undefined;
   let boardFilter: { sender?: string; limit?: number } = {};
   const subscriptions = new Map<string, AbortController>();
@@ -622,6 +699,12 @@ export function createTuiStore(options: Options = {}): TuiStore {
     if ('activeConversationId' in data) {
       data.controls = undefined;
       data.commandReport = undefined;
+      activeTurns = [];
+      livePlanEvents.clear();
+      data.sessionPlan = data.sessionPlan ?? null;
+      data.sessionPlanOpen = data.sessionPlanOpen ?? false;
+      data.sideQuestions = data.sideQuestions ?? [];
+      data.sideQuestionsLoading = data.sideQuestionsLoading ?? false;
       contextRequest++;
       contextTurn = undefined;
       liveTurn = undefined;
@@ -691,6 +774,18 @@ export function createTuiStore(options: Options = {}): TuiStore {
           text += delta;
           flushSoon();
           continue;
+        }
+        if (
+          kind === 'session' &&
+          event.kind !== 'message.delta' &&
+          payload.native &&
+          typeof payload.native === 'object'
+        ) {
+          const planEvents = livePlanEvents.get(id) ?? [];
+          planEvents.push({ sequence: event.sequence, payload });
+          if (planEvents.length > 2000) planEvents.splice(0, planEvents.length - 2000);
+          livePlanEvents.set(id, planEvents);
+          updateLivePlan(id);
         }
         if (kind === 'member') {
           recent.push(
@@ -860,6 +955,14 @@ export function createTuiStore(options: Options = {}): TuiStore {
     if (lifetime.signal.aborted) return;
     const live = turns.find((t) => t.session_id === c.activeSessionId);
     liveTurn = live;
+    activeTurns = turns;
+    const provider = c.provider ?? profiles.find((p) => p.id === c.agentProfileId)?.provider ?? '';
+    const sessionPlan = sessionTaskPlanFromTurns(turns, {
+      provider,
+      active: !!c.activeSessionId,
+      activeSessionId: c.activeSessionId,
+      liveEvents: c.activeSessionId ? (livePlanEvents.get(c.activeSessionId) ?? null) : null,
+    });
     const selected = state.swarms.find((s) => s.hostConversationId === c.id);
     const activeSwarmId = info.swarm_activity?.swarm_id ?? selected?.id ?? null;
     patch({
@@ -869,6 +972,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
       messages: messages(turns, c.activeSessionId, receipts.get(conversation_id)),
       streamingText: live ? state.streamingText || live.assistant_text : '',
       streamingActivity: live ? state.streamingActivity : null,
+      sessionPlan,
       interjections: queue
         .filter((q) => q.status !== 'accepted' && q.status !== 'cancelled')
         .map((q) => ({
@@ -892,6 +996,19 @@ export function createTuiStore(options: Options = {}): TuiStore {
       void actions.refreshContextUsage(conversation_id);
     }
     if (activeSwarmId) await actions.refreshSwarm(activeSwarmId);
+  }
+  function updateLivePlan(sessionId: string) {
+    const chat = state.conversations.find((c) => c.id === state.activeConversationId);
+    if (!chat || chat.activeSessionId !== sessionId) return;
+    const provider = chat.provider ?? profiles.find((p) => p.id === chat.agentProfileId)?.provider ?? '';
+    patch({
+      sessionPlan: sessionTaskPlanFromTurns(activeTurns, {
+        provider,
+        active: true,
+        activeSessionId: sessionId,
+        liveEvents: livePlanEvents.get(sessionId) ?? null,
+      }),
+    });
   }
   async function navigate(
     projectId: string,
@@ -1422,6 +1539,11 @@ export function createTuiStore(options: Options = {}): TuiStore {
         actions.showToast('正在提交，请稍候', 'warn');
         return false;
       }
+      if (name === 'side' && !arg.trim()) {
+        patch({ overlay: 'side_questions' });
+        await actions.refreshSideQuestions?.(id).catch(report);
+        return true;
+      }
       patch({ isSending: true, overlay: null });
       try {
         const result = await executeSessionCommand(
@@ -1435,6 +1557,9 @@ export function createTuiStore(options: Options = {}): TuiStore {
           files?.length ? projectId => upload(projectId, files) : undefined,
         );
         if (state.activeConversationId !== id) return true;
+        if (name === 'side') {
+          await actions.refreshSideQuestions?.(id).catch(report);
+        }
         if (result) {
           patch({ commandReport: result, overlay: 'command_report' });
           return !result.swarmTask;
@@ -1817,6 +1942,290 @@ export function createTuiStore(options: Options = {}): TuiStore {
         },
       });
     },
+    toggleSessionPlan() {
+      patch({ sessionPlanOpen: !state.sessionPlanOpen });
+    },
+    async refreshSideQuestions(conversationId = state.activeConversationId ?? undefined) {
+      if (!conversationId) return;
+      const request = ++sideQuestionsRequest;
+      patch({ sideQuestionsLoading: true });
+      try {
+        const { items } = await client.call('conversations.side_questions.list', {
+          conversation_id: conversationId,
+        });
+        const sideQuestions = await Promise.all(
+          (items ?? []).map(async (item): Promise<TuiSideQuestion> => {
+            let turns: ConversationTurn[] = [];
+            if (item.sidecar_conversation_id) {
+              turns = await client
+                .call('conversations.messages', {
+                  conversation_id: item.sidecar_conversation_id,
+                  limit: 50,
+                })
+                .catch(() => []);
+            }
+            return {
+              id: item.id,
+              conversationId: item.host_conversation_id || conversationId,
+              title: item.title || '旁路提问',
+              status: item.status || 'empty',
+              ...(item.updated_at ? { updatedAt: item.updated_at } : {}),
+              messages: sideQuestionMessages(Array.isArray(turns) ? turns : []),
+            };
+          }),
+        );
+        if (
+          request !== sideQuestionsRequest ||
+          (state.activeConversationId && state.activeConversationId !== conversationId)
+        )
+          return;
+        patch({ sideQuestions });
+      } finally {
+        if (request === sideQuestionsRequest) patch({ sideQuestionsLoading: false });
+      }
+    },
+    async createSideQuestion(prompt, quoteText) {
+      const conversation_id = active().id;
+      const text = prompt.trim();
+      if (!text) return;
+      const quoted_text = quoteText?.trim() ?? '';
+      const created = await client.call('conversations.side_questions.create', {
+        conversation_id,
+        id: 'sq-' + randomUUID(),
+        quoted_text,
+      });
+      await client.call('conversations.side_questions.send', {
+        conversation_id,
+        side_question_id: created.id,
+        id: 'turn-' + randomUUID(),
+        idempotency_key: randomUUID(),
+        text,
+        ...(quoted_text ? { quoted_text } : {}),
+      });
+      await actions.refreshSideQuestions?.(conversation_id);
+    },
+    async sendSideQuestion(sideQuestionId, prompt) {
+      const conversation_id = active().id;
+      const text = prompt.trim();
+      if (!text) return;
+      await client.call('conversations.side_questions.send', {
+        conversation_id,
+        side_question_id: sideQuestionId,
+        id: 'turn-' + randomUUID(),
+        idempotency_key: randomUUID(),
+        text,
+      });
+      await actions.refreshSideQuestions?.(conversation_id);
+    },
+    async cancelSideQuestion(sideQuestionId) {
+      const conversation_id = active().id;
+      await client.call('conversations.side_questions.cancel', {
+        conversation_id,
+        side_question_id: sideQuestionId,
+      });
+      await actions.refreshSideQuestions?.(conversation_id);
+    },
+    async deleteSideQuestion(sideQuestionId) {
+      const conversation_id = active().id;
+      await client.call('conversations.side_questions.delete', {
+        conversation_id,
+        side_question_id: sideQuestionId,
+      });
+      await actions.refreshSideQuestions?.(conversation_id);
+    },
+    async refreshPlugins(includeMarket = true) {
+      const request = ++pluginsRequest;
+      patch({ pluginsLoading: true });
+      try {
+        const [plugins, market] = await Promise.all([
+          client.call('plugins.list', {}),
+          includeMarket
+            ? client
+                .call('plugins.market.list', {})
+                .catch((error) => {
+                  report(error);
+                  return null;
+                })
+            : Promise.resolve(null),
+        ]);
+        if (request !== pluginsRequest) return;
+        const installed = (Array.isArray(plugins) ? plugins : []).map(pluginItem);
+        const installedIds = new Set(installed.map((p) => p.id));
+        patch({
+          plugins: installed,
+          ...(market && Array.isArray(market.plugins)
+            ? { marketPlugins: market.plugins.map((p) => marketPluginItem(p, installedIds)) }
+            : {}),
+        });
+      } finally {
+        if (request === pluginsRequest) patch({ pluginsLoading: false });
+      }
+    },
+    async setPluginEnabled(id, enabled) {
+      const updated = pluginItem(await client.call('plugins.set_enabled', { id, enabled }));
+      const list = state.plugins ?? [];
+      patch({
+        plugins: list.some((p) => p.id === updated.id)
+          ? list.map((p) => (p.id === updated.id ? updated : p))
+          : [...list, updated],
+      });
+    },
+    async reloadPlugin(id) {
+      const updated = pluginItem(await client.call('plugins.reload', { id }));
+      const list = state.plugins ?? [];
+      patch({
+        plugins: list.some((p) => p.id === updated.id)
+          ? list.map((p) => (p.id === updated.id ? updated : p))
+          : [...list, updated],
+      });
+    },
+    async installPlugin(source) {
+      const installed = pluginItem(await client.call('plugins.install', { source }));
+      const list = state.plugins ?? [];
+      patch({
+        plugins: [...list.filter((p) => p.id !== installed.id), installed],
+        marketPlugins: (state.marketPlugins ?? []).map((p) =>
+          p.id === installed.id ? { ...p, installed: true } : p,
+        ),
+      });
+    },
+    async removePlugin(id) {
+      await client.call('plugins.remove', { id });
+      patch({
+        plugins: (state.plugins ?? []).filter((p) => p.id !== id),
+        marketPlugins: (state.marketPlugins ?? []).map((p) =>
+          p.id === id ? { ...p, installed: false } : p,
+        ),
+      });
+    },
+    async refreshArchivedConversations() {
+      const request = ++archiveRequest;
+      patch({ archiveLoading: true });
+      try {
+        const rows = await client.call('conversations.list_archived', {
+          ...(state.activeProjectId ? { project_id: state.activeProjectId } : {}),
+        });
+        if (request !== archiveRequest) return;
+        patch({
+          archivedConversations: (Array.isArray(rows) ? rows : []).map(conversation),
+        });
+      } finally {
+        if (request === archiveRequest) patch({ archiveLoading: false });
+      }
+    },
+    async archiveConversation(conversationId) {
+      const known =
+        state.conversations.find((c) => c.id === conversationId) ??
+        state.allConversations.find((c) => c.id === conversationId) ??
+        state.archivedConversations?.find((c) => c.id === conversationId);
+      const revision =
+        known?.revision ??
+        (await client.call('conversations.get', { conversation_id: conversationId })).revision;
+      const result = await client.call('conversations.archive', {
+        conversation_id: conversationId,
+        expected_revision: revision,
+        archived: true,
+      });
+      const archived = conversation(result);
+      const remaining = state.conversations.filter((c) => c.id !== conversationId);
+      const remainingAll = state.allConversations.filter((c) => c.id !== conversationId);
+      const archivedConversations = [
+        archived,
+        ...(state.archivedConversations ?? []).filter((c) => c.id !== conversationId),
+      ];
+      if (activity)
+        activity.conversations = activity.conversations.filter((c) => c.id !== conversationId);
+      if (state.activeConversationId === conversationId) {
+        const next = remaining[0] ?? null;
+        patch({
+          ...emptyChat,
+          conversations: remaining,
+          allConversations: remainingAll,
+          archivedConversations,
+          activeConversationId: next?.id ?? null,
+          view: next ? 'chat' : 'launchpad',
+        });
+        if (next) await loadChat(next.id);
+        else syncStreams();
+      } else {
+        patch({ conversations: remaining, allConversations: remainingAll, archivedConversations });
+      }
+    },
+    async restoreConversation(conversationId) {
+      const known =
+        state.archivedConversations?.find((c) => c.id === conversationId) ??
+        state.conversations.find((c) => c.id === conversationId) ??
+        state.allConversations.find((c) => c.id === conversationId);
+      const revision =
+        known?.revision ??
+        (await client.call('conversations.get', { conversation_id: conversationId })).revision;
+      const result = await client.call('conversations.archive', {
+        conversation_id: conversationId,
+        expected_revision: revision,
+        archived: false,
+      });
+      const final =
+        result && typeof result.id === 'string' && result.archived !== true
+          ? result
+          : await client.call('conversations.restore', {
+              conversation_id: conversationId,
+              expected_revision:
+                typeof result?.revision === 'number' ? result.revision : revision,
+            });
+      const restored = conversation(final);
+      const archivedConversations = (state.archivedConversations ?? []).filter(
+        (c) => c.id !== conversationId,
+      );
+      const allConversations = [
+        restored,
+        ...state.allConversations.filter((c) => c.id !== conversationId),
+      ];
+      if (activity && !activity.conversations.some((c) => c.id === restored.id)) {
+        activity.conversations = [
+          { ...restored, pendingQuestionsCount: 0, pendingApprovalsCount: 0 },
+          ...activity.conversations,
+        ];
+      }
+      patch({
+        archivedConversations,
+        allConversations,
+        ...(restored.projectId === state.activeProjectId
+          ? {
+              conversations: [
+                restored,
+                ...state.conversations.filter((c) => c.id !== conversationId),
+              ],
+            }
+          : {}),
+      });
+    },
+    async clearArchivedConversations() {
+      const list = await client.call('conversations.list_archived', {
+        ...(state.activeProjectId ? { project_id: state.activeProjectId } : {}),
+      });
+      const items = Array.isArray(list) ? list : [];
+      const remaining: TuiConversation[] = [];
+      let cleared = 0;
+      for (const item of items) {
+        try {
+          const deleted = await client.call('conversations.delete', {
+            conversation_id: item.id,
+            expected_revision: item.revision,
+          });
+          await client.call('conversations.purge', {
+            conversation_id: item.id,
+            expected_revision:
+              typeof deleted?.revision === 'number' ? deleted.revision : item.revision + 1,
+          });
+          cleared++;
+        } catch {
+          remaining.push(conversation(item));
+        }
+      }
+      patch({ archivedConversations: remaining });
+      if (remaining.length)
+        throw new Error(`已清理 ${cleared} 个归档会话，${remaining.length} 个未能清理`);
+    },
   };
   function stopStreams() {
     for (const controller of subscriptions.values()) controller.abort();
@@ -1861,6 +2270,7 @@ export function createTuiStore(options: Options = {}): TuiStore {
       get(target, key: keyof TuiActions) {
         const action = target[key];
         return (...args: unknown[]) => {
+          if (typeof action !== 'function') return undefined;
           const result: unknown = Reflect.apply(action, target, args);
           if (result instanceof Promise) void result.catch(report);
           return result;

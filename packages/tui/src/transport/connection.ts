@@ -11,6 +11,9 @@ import { sanitizeSwarmMemberError } from '../../../swarm/src/member-error.ts';
 import { applicationDataDirectory } from '../../../platform/src/paths.ts';
 import {
   readDaemonEndpoint,
+  runtimeIdentity,
+  sameRuntime,
+  type RuntimeIdentity,
   isPidAlive,
   type DaemonEndpointRecord,
 } from '../../../workbench/daemon-endpoint.ts';
@@ -93,7 +96,23 @@ async function stateDirectory() {
   return path.join(base, 'state');
 }
 
-async function probe(record: DaemonEndpointRecord, signal?: AbortSignal): Promise<DaemonStatus> {
+function expectedRuntime(options: ConnectionOptions) {
+  const entry = options.workbenchScript ?? process.env.CROSSNODE_WORKBENCH_ENTRY;
+  if (!entry) return runtimeIdentity(root);
+  const dir = path.dirname(path.resolve(entry));
+  const base = path.basename(dir) === 'scripts' ? path.dirname(dir)
+    : path.basename(dir) === 'native' ? path.resolve(dir, '../..') : dir;
+  // Standalone launchers need not belong to a Crossnode runtime.
+  if (!existsSync(path.join(base, 'runtime-manifest.json')) && !existsSync(path.join(base, 'package.json')))
+    return null;
+  return runtimeIdentity(base);
+}
+
+async function probe(
+  record: DaemonEndpointRecord,
+  expected: RuntimeIdentity | null,
+  signal?: AbortSignal,
+): Promise<DaemonStatus> {
   const timeout = AbortSignal.timeout(1500);
   const response = await fetch(record.endpoint + '/api/v1/tui/status', {
     headers: { Authorization: 'Bearer ' + record.token, 'X-Crossnode-Control': '1' },
@@ -104,13 +123,35 @@ async function probe(record: DaemonEndpointRecord, signal?: AbortSignal): Promis
   const status = await response.json();
   if (status.pid !== record.pid || status.endpoint !== record.endpoint)
     throw new Error('Host 已切换');
+  const version = status.version ?? record.runtime_version ?? null;
+  const buildId = status.build_id ?? record.build_id ?? null;
+  const runtimeRoot = status.runtime_root ?? record.runtime_root ?? null;
+  // Older hosts omit some fields. Only compare values they actually published.
+  const runtimeMismatch = expected && !sameRuntime(expected, {
+    version: version ?? expected.version,
+    build_id: buildId ?? expected.build_id,
+    runtime_root: runtimeRoot ?? expected.runtime_root,
+  }) ? {
+    expectedVersion: expected.version, actualVersion: version,
+    expectedBuildId: expected.build_id, actualBuildId: buildId,
+    expectedRuntimeRoot: expected.runtime_root, actualRuntimeRoot: runtimeRoot,
+    reason: [
+      version && version !== expected.version && '版本',
+      buildId && buildId !== expected.build_id && '构建',
+      runtimeRoot && runtimeRoot !== expected.runtime_root && '运行目录',
+    ].filter(Boolean).join('、') + '不一致',
+  } : null;
   return {
     origin: record.endpoint,
     pid: record.pid,
-    headless: status.mode === 'headless',
+    headless: status.mode === 'headless' && record.mode === 'headless',
     activeClients: status.active_clients ?? status.active_ws_clients,
     hasActiveWork: status.active_work,
-    version: status.version ?? null,
+    version,
+    buildId,
+    runtimeRoot,
+    canStopIdle: status.can_stop_idle === true,
+    runtimeMismatch,
     idleExitMs: status.idle_exit_ms ?? null,
     idleDurationMs: status.idle_since ? Math.max(0, Date.now() - Date.parse(status.idle_since)) : 0,
   };
@@ -131,7 +172,8 @@ async function discover(options: ConnectionOptions) {
   options.signal?.throwIfAborted();
   const record = await readDaemonEndpoint(await configuredState(options));
   if (!record || !isPidAlive(record.pid)) return null;
-  const status = await probe(record, options.signal).catch(() => null);
+  const expected = expectedRuntime(options);
+  const status = await probe(record, expected, options.signal).catch(() => null);
   if (!status) return null;
   const endpoint = { origin: record.endpoint, tuiToken: record.token };
   const client = new CrossnodeClient(endpoint.origin + '/api/v1', {
@@ -144,7 +186,7 @@ async function discover(options: ConnectionOptions) {
     client,
     endpoint,
     status,
-    pollStatus: () => probe(record, options.signal),
+    pollStatus: () => probe(record, expected, options.signal),
     close: () => client.close(),
     reconnect: async (): Promise<DaemonConnection> => {
       client.close();
@@ -166,14 +208,49 @@ export function findDaemonConnection(options: ConnectionOptions = {}) {
   return discover(options);
 }
 
+async function stopIdleHost(connection: DaemonConnection, state: string, signal?: AbortSignal) {
+  const { origin, tuiToken } = connection.endpoint;
+  const timeout = AbortSignal.timeout(5000);
+  const response = await fetch(origin + '/api/v1/tui/stop-idle', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + tuiToken, 'X-Crossnode-Control': '1' },
+    redirect: 'error',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  }).catch(() => null);
+  signal?.throwIfAborted();
+  // The Host rechecks activity atomically. A new client may have won the race.
+  if (!response?.ok || !(await response.json().catch(() => null))?.stopping) return false;
+  const lock = path.join(state, 'workbench-runtime', 'host.lock');
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    await delay(50, undefined, { signal });
+    // Windows releases an exclusive handle but leaves the lock file on disk.
+    try {
+      const handle = await open(lock, 'r');
+      await handle.close();
+      if (process.platform === 'win32') return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return true;
+      if (process.platform !== 'win32' || (code !== 'EBUSY' && code !== 'EACCES')) throw error;
+    }
+    const current = await readDaemonEndpoint(state);
+    if (current && current.token !== tuiToken) return true;
+  }
+  throw new Error('旧 Host 尚未释放锁，请稍后重试。');
+}
+
 export async function ensureDaemonConnection(
   options: ConnectionOptions = {},
 ): Promise<DaemonConnection> {
   options.onPhase?.('connecting');
   const existing = await discover(options);
-  if (existing) return existing;
+  if (existing) {
+    const { status } = existing;
+    if (!status.runtimeMismatch || !status.headless || status.activeClients !== 0 ||
+        status.hasActiveWork !== false || !status.canStopIdle) return existing;
+  }
   options.signal?.throwIfAborted();
-  options.onPhase?.('spawning_daemon');
   const installed = installedRuntime();
   const packagedTree = existsSync(path.join(root, 'runtime-manifest.json'));
   const candidates = ['scripts/workbench.ts', 'runtime/scripts/workbench.ts'];
@@ -182,8 +259,10 @@ export async function ensureDaemonConnection(
     options.workbenchScript ??
     process.env.CROSSNODE_WORKBENCH_ENTRY ??
     candidates.map((file) => path.join(root, file)).find((file) => existsSync(file));
-  if (!script || !existsSync(script))
+  if (!script || !existsSync(script)) {
+    if (existing) return existing;
     throw new Error('找不到 CrossNode Host，请设置 CROSSNODE_WORKBENCH_ENTRY。');
+  }
   const env = { ...process.env };
   if (installed) {
     env.CROSSNODE_PACKAGED = '1';
@@ -202,6 +281,14 @@ export async function ensureDaemonConnection(
     await configuredState({ ...options, configPath });
     args.push('--config', path.resolve(configPath));
   }
+  // Resolve the replacement script and configuration before asking the old Host to exit.
+  if (existing) {
+    if (!(await stopIdleHost(existing, await configuredState(options), options.signal))) return existing;
+    existing.close();
+    const replacement = await discover(options);
+    if (replacement) return replacement;
+  }
+  options.onPhase?.('spawning_daemon');
   const log = await startupLog().catch(() => undefined);
   try {
     const child = spawn(process.execPath, args, {

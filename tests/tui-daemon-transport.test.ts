@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { buildDesktopHost } from '../scripts/desktop-host-build.ts';
-import { ensureDaemonConnection } from '../packages/tui/src/transport/connection.ts';
+import { ensureDaemonConnection, findDaemonConnection } from '../packages/tui/src/transport/connection.ts';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket as NodeWebSocket } from 'ws';
@@ -50,6 +50,73 @@ test('daemon discovery replaces private records and only removes its own', async
   assert.deepEqual(await readDaemonEndpoint(dir), record);
   await removeOwnedDaemonEndpoint(dir, process.pid, record.token);
   assert.equal(await readDaemonEndpoint(dir), null);
+});
+
+test('runtime mismatch is read-only for status, desktop, busy and legacy hosts', async t => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-mismatch-'));
+  const token = 'b'.repeat(64);
+  let stops = 0;
+  let fields: Record<string, unknown> = {};
+  const server = createServer((req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    assert.equal(req.headers['x-crossnode-control'], '1');
+    if (req.url === '/api/v1/tui/stop-idle') {
+      assert.equal(req.method, 'POST');
+      stops++;
+      res.writeHead(409).end();
+      return;
+    }
+    res.end(JSON.stringify({ endpoint, pid: process.pid, mode: 'headless',
+      active_clients: 0, active_work: false, can_stop_idle: true, ...fields }));
+  });
+  t.after(async () => {
+    server.close();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const endpoint = 'http://127.0.0.1:' + address.port;
+  const record = { version: 1, pid: process.pid, endpoint, mode: 'headless',
+    started_at: new Date().toISOString(), token } as const;
+  await writeDaemonEndpoint(stateDir, record);
+  const legacy = await ensureDaemonConnection({ stateDir });
+  assert.equal(legacy.status.runtimeMismatch, null);
+  legacy.close();
+  await writeDaemonEndpoint(stateDir, { ...record, runtime_version: 'old', build_id: 'previous' });
+  const found = await findDaemonConnection({ stateDir });
+  assert.ok(found);
+  const cliUrl = new URL('../packages/tui/src/cli.ts', import.meta.url).href;
+  const { formatStatus } = (await import(cliUrl)) as {
+    formatStatus: (status: unknown, runs: unknown[], asJson?: boolean) => string;
+  };
+  assert.match(formatStatus(found.status, []), /版本、构建不一致/);
+  const json = formatStatus(found.status, [], true);
+  assert.equal(JSON.parse(json).host.runtimeMismatch.actualBuildId, 'previous');
+  assert.ok(!json.includes(token));
+  found.close();
+  for (fields of [{ active_clients: 1 }, { active_work: true }, { mode: 'desktop' }, { can_stop_idle: false }]) {
+    const attached = await ensureDaemonConnection({ stateDir });
+    assert.equal(attached.status.pid, process.pid);
+    assert.equal(attached.status.runtimeMismatch?.actualVersion, 'old');
+    assert.deepEqual((await attached.pollStatus()).runtimeMismatch, attached.status.runtimeMismatch);
+    attached.close();
+  }
+  assert.equal(stops, 0);
+  fields = {};
+  const workbenchScript = path.join(stateDir, 'custom.mjs');
+  await fs.writeFile(workbenchScript, '');
+  const custom = await ensureDaemonConnection({ stateDir, workbenchScript });
+  assert.equal(custom.status.runtimeMismatch, null);
+  custom.close();
+  assert.equal(stops, 0);
+  const configPath = path.join(stateDir, 'host.json');
+  await fs.writeFile(configPath, JSON.stringify({ state_dir: stateDir }));
+  const raced = await ensureDaemonConnection({ stateDir, configPath });
+  assert.equal(stops, 1);
+  assert.ok(raced.status.runtimeMismatch);
+  raced.close();
 });
 
 test('local owner HTTP, WS and SSE share events while browser credentials remain isolated', { timeout: 20000 }, async (t) => {
@@ -258,14 +325,26 @@ test('installed TUI starts and shares the bundled Host without desktop environme
       contents: `
         import assert from 'node:assert/strict';
         import { ensureDaemonConnection } from './packages/tui/src/transport/connection.ts';
-        const first = await ensureDaemonConnection({ idleExitMs: 500 });
+        const first = await ensureDaemonConnection({ idleExitMs: 30000 });
         assert.equal(first.status.headless, true);
+        assert.equal(first.status.runtimeMismatch, null);
         const second = await ensureDaemonConnection();
         assert.equal(first.status.pid, second.status.pid);
         await second.client.call('projects.list', {});
         first.close();
         second.close();
-        console.log(first.status.pid);
+        for (let i = 0; i < 50 && (await first.pollStatus()).activeClients; i++) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        const { writeFile } = await import('node:fs/promises');
+        await writeFile(new URL('../../runtime-manifest.json', import.meta.url), '{"version":"new"}');
+        const next = await ensureDaemonConnection({ idleExitMs: 500 });
+        assert.notEqual(next.status.pid, first.status.pid);
+        assert.equal(next.status.version, 'new');
+        assert.equal(next.status.runtimeMismatch, null);
+        await next.client.call('projects.list', {});
+        next.close();
+        console.log(next.status.pid);
       `,
     },
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },

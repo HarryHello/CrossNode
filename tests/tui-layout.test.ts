@@ -581,6 +581,9 @@ const overlays = {
   memory_history: '记忆与历史',
   model_picker: '切换模型',
   node_picker: '执行节点',
+  side_questions: '旁路提问',
+  plugins: '插件与插件市场',
+  archive: '已归档会话',
   help: '快捷键与命令',
 };
 for (const columns of [80, 100, 124]) {
@@ -1002,4 +1005,58 @@ test('attachment-only submissions work after removing and undoing the last file'
 test('Tab completes files before queuing plain text', async () => {
   assert.deepEqual(await editKeys('@fi', ['tab']), {draft:'@file.ts ',sent:[]});
   assert.deepEqual((await editKeys('later', ['tab'])).sent, [['later','queue']]);
+});
+
+test('chat task strip collapses to one summary line and expands status symbols', () => {
+  const sessionPlan = {
+    scope: 'turn',
+    title: 'Plan title',
+    items: [
+      { id: '1', text: 'Inspect files', status: 'completed' },
+      { id: '2', text: 'Edit files', activeForm: 'Editing files', status: 'in_progress' },
+      { id: '3', text: 'Run tests', status: 'pending' },
+      { id: '4', text: 'Skip deploy', status: 'cancelled' },
+    ],
+  };
+  const collapsed = render(100, 'chat', null, 30, { sessionPlan });
+  checkBorders(collapsed);
+  const collapsedText = linesOf(collapsed);
+  assert.match(collapsedText, /Tasks 1\/4 · ▸ Editing files/);
+  assert.doesNotMatch(collapsedText, /Inspect files/);
+
+  const expanded = render(100, 'chat', null, 30, { sessionPlan, sessionPlanOpen: true });
+  checkBorders(expanded);
+  const expandedText = linesOf(expanded);
+  assert.match(expandedText, /✓ Inspect files/);
+  assert.match(expandedText, /▸ Editing files/);
+  assert.match(expandedText, /○ Run tests/);
+  assert.match(expandedText, /× Skip deploy/);
+});
+
+test('swarm overview renders authorized cross-vendor slots', () => {
+  const swarmSnapshot = {
+    id: 's',
+    title: '协作',
+    status: 'active',
+    goal: '检查布局',
+    decisions: [],
+    workstreams: [],
+    members: [{ name: 'worker', role: 'worker', provider: 'codex', state: 'working' }],
+    recentMessages: [],
+    authorizedSlots: [
+      {
+        slotId: 'slot-1',
+        provider: 'claude',
+        model: 'claude-opus',
+        reasoningEffort: 'high',
+        spawnedCount: 2,
+        displayLabel: 'Claude Opus',
+      },
+    ],
+  };
+  const frame = render(100, 'swarm_overview', null, 40, { swarmSnapshot });
+  checkBorders(frame);
+  const text = linesOf(frame);
+  assert.match(text, /已授权跨厂商槽位 \(1\)/);
+  assert.match(text, /Claude Opus · claude · claude-opus · high · spawned 2/);
 });

@@ -129,6 +129,9 @@ export function formatStatus(host: DaemonStatus | null, runs: TuiBackgroundRun[]
   );
   return [
     summary,
+    ...(host.runtimeMismatch ? [
+      `Host 与 TUI ${clean(host.runtimeMismatch.reason)}（Host ${clean(host.version)} / TUI ${clean(host.runtimeMismatch.expectedVersion)}）`,
+    ] : []),
     rows.length ? '项目\t类型\t名称\t状态\tID' : '没有活跃会话或 Swarm',
     ...rows,
   ].join('\n');

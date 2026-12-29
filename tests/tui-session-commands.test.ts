@@ -149,6 +149,31 @@ test('context, diff, rename and side question call dedicated APIs', async () => 
   assert.equal(f.last().p.side_question_id, 'q');
   assert.ok(!f.calls.some((c) => c.method === 'conversations.send'));
 });
+test('side command exposes panel entry and quick ask creates and sends a side question', async () => {
+  const f = fixture();
+  assert.ok(sessionCommands(f.caps).some((c) => c.name === 'side'));
+  const report = await f.run('side', 'why?');
+  const create = f.calls.find((c) => c.method === 'conversations.side_questions.create');
+  assert.equal(create?.p.conversation_id, 'c');
+  assert.equal(create?.p.quoted_text, '');
+  const send = f.calls.find((c) => c.method === 'conversations.side_questions.send');
+  assert.equal(send?.p.side_question_id, 'q');
+  assert.equal(send?.p.text, 'why?');
+  assert.equal(report?.sidecar, 'side');
+  assert.ok(!f.calls.some((c) => c.method === 'conversations.send'));
+});
+
+test('TUI registers task, side question, plugin and archive command entries', async () => {
+  const app = await readFile('packages/tui/src/ui/App.tsx', 'utf8');
+  for (const command of ['/side', '/tasks', '/plugins', '/archive']) {
+    assert.ok(app.includes(`cmd: '${command}'`), command);
+  }
+  const overlays = await readFile('packages/tui/src/ui/Overlays.tsx', 'utf8');
+  for (const overlay of ['side_questions', 'plugins', 'archive']) {
+    assert.ok(overlays.includes(`overlay === '${overlay}'`), overlay);
+  }
+});
+
 test('modes preserve permissions, required arguments cannot be dropped and Antigravity uses catalog', async () => {
   const f = fixture('codex');
   await f.run('fast', 'on');
