@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'preview/tui-*'
+      - 'preview/tui-layered'
 
 permissions:
   contents: write
@@ -31,6 +31,13 @@ jobs:
         run: |
           rustup default stable-x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/cache/restore@v4
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: win-tui-layered-cargo-${{ hashFiles('native/**/Cargo.lock') }}
       - name: 安装依赖
         run: npm ci --ignore-scripts
       - name: 类型检查与发布校验
@@ -41,10 +48,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run plugins:check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 构建 Windows 原生助手用于 Host 测试
+        run: |
+          npm run build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 守护进程 M0 测试
-        run: node --test tests/tui-daemon-m0.test.ts
+        run: |
+          node --test tests/tui-daemon-m0.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 构建 Windows 便携包
-        run: node scripts/build-portable-windows.ts --out dist/portable-assets
+        run: |
+          node scripts/build-portable-windows.ts --out dist/portable-assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/cache/save@v4
+        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: win-tui-layered-cargo-${{ hashFiles('native/**/Cargo.lock') }}
       - uses: actions/upload-artifact@v4
         with:
           name: tui-layered-windows-portable
@@ -57,20 +79,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Continue'
           $tag = 'tui-preview-layered'
-          gh release delete $tag --yes 2>$null
-          if ($LASTEXITCODE -ne 0) { Write-Host '没有可删除的旧预发布版本，继续创建。' }
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          $exists = $true
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release delete $tag --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $portable = Join-Path $PWD 'dist/portable-assets/Crossnode-TUI-Layered-windows-x64-portable.zip'
           $plugin = Join-Path $PWD 'dist/portable-assets/Crossnode-TUI-Plugin-only.zip'
           $report = Join-Path $PWD 'dist/portable-assets/build-report.json'
-          $notes = @'
-          CrossNode TUI 分层方案测试版（便携版）自动构建。
-
-          - 解压即用，无需安装；双击 Crossnode.exe 启动桌面版。
-          - 在命令提示符中运行 crossnode-tui.cmd 可直接启动终端工作台。
-          - 也可在桌面版「设置 → 插件 → 已安装」里安装包内 plugins\tui 目录体验分层插件界面。
-          - 仅用于测试；若本机已运行正式版 Crossnode，请先退出再测试。
-          '@
-          gh release create $tag $portable $plugin $report --prerelease --title "CrossNode TUI 分层方案测试版（便携版）" --notes $notes --target "$env:GITHUB_SHA"
+          $notes = @(
+            'CrossNode TUI 分层方案便携测试版（基于最新上游主干 + 最小 M0 守护进程核心 + `plugins/tui/` 市场插件，不含其他本地修改）。',
+            '',
+            "- 提交：``$sha``（分支：``preview/tui-layered``）",
+            "- 构建记录：$runUrl",
+            '- 使用方式：下载 `Crossnode-TUI-Layered-windows-x64-portable.zip`，解压后双击 `Crossnode.exe` 或在终端执行 `.\crossnode-tui.cmd` 即可体验，无需安装。',
+            '- 也可在桌面版「设置 → 插件」里直接安装包内 `plugins\tui` 目录体验分层插件界面。',
+            '- 若本机已运行正式版 CrossNode，建议先退出正式版再测试，避免单实例锁冲突。'
+          ) -join "`n"
+          gh release create $tag $portable $plugin $report --prerelease --title "CrossNode TUI 分层方案便携测试版 ($sha)" --notes $notes --target "$env:GITHUB_SHA"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
