@@ -1,0 +1,88 @@
+name: TUI Preview Portable Build (Built-in)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'preview/tui-builtin'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-portable:
+    if: github.repository == 'HarryHello/CrossNode'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - name: Install locked build dependencies
+        run: npm ci --ignore-scripts
+      - name: Select Rust MSVC
+        run: rustup default stable-x86_64-pc-windows-msvc
+      - uses: actions/cache/restore@v4
+        id: cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: win-tui-builtin-cargo-${{ hashFiles('native/**/Cargo.lock') }}
+      - name: Type check, lint TUI, and validate release metadata
+        run: |
+          npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run lint:tui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run validate:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run TUI and terminal PATH tests
+        run: |
+          node --test --test-concurrency=1 tests/tui-attachments.test.ts tests/tui-daemon-transport.test.ts tests/tui-editor.test.ts tests/tui-layout.test.ts tests/tui-session-commands.test.ts tests/tui-store-and-cli.test.ts tests/terminal-path.test.ts tests/terminal-path-api.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows x64 portable zip (Built-in TUI)
+        run: |
+          node scripts/build-portable-windows.ts --out dist/portable-assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/cache/save@v4
+        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: win-tui-builtin-cargo-${{ hashFiles('native/**/Cargo.lock') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tui-builtin-windows-portable
+          path: dist/portable-assets/*
+          if-no-files-found: error
+      - name: Publish pre-release test download on HarryHello/CrossNode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = 'tui-preview-builtin'
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          $notes = @(
+            'CrossNode 内置 TUI 方案便携测试版（基于最新上游主干 + 纯内置 TUI，不含其他本地修改）。',
+            '',
+            "- 提交：``$sha``（分支：``preview/tui-builtin``）",
+            "- 构建记录：$runUrl",
+            '- 使用方式：下载 `*-windows-x64-portable.zip`，解压后双击 `Crossnode.exe` 或在终端执行 `.\crossnode.cmd` 即可体验，无需安装。'
+          ) -join "`n"
+          $exists = $true
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release delete $tag --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $assets = Get-ChildItem -Path 'dist/portable-assets' -File | ForEach-Object { $_.FullName }
+          gh release create $tag @assets --prerelease --target $env:GITHUB_SHA --title "CrossNode TUI 内置方案便携测试版 ($sha)" --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

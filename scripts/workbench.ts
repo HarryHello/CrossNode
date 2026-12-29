@@ -28,12 +28,16 @@ import {
   isProtectedRuntime,
 } from '../packages/platform/src/protected-runtime.ts';
 
-// On macOS the shell owns this child and its pipes, never the pre-existing daemon.
-async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
+// The desktop shell owns this child and its pipes, never a pre-existing headless daemon.
+async function attachDesktop(stateDir: string, runtime: RuntimeIdentity) {
   const record = await readDaemonEndpoint(stateDir);
   if (!record || record.mode !== 'headless' || !isPidAlive(record.pid)) return false;
-  const lock = JSON.parse(await fs.readFile(path.join(stateDir, 'workbench-runtime', 'host.lock'), 'utf8'));
-  if (lock.pid !== record.pid) return false;
+  const lockPath = path.join(stateDir, 'workbench-runtime', 'host.lock');
+  // Windows holds an exclusive handle on host.lock, so another process cannot read it while locked.
+  if (process.platform !== 'win32') {
+    const lock = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    if (lock.pid !== record.pid) return false;
+  }
   const headers = { Authorization: 'Bearer ' + record.token, 'X-Crossnode-Control': '1' };
   const request = async (route: string, method: string) => {
     const result = await fetch(record.endpoint + '/api/v1/tui/' + route, {
@@ -57,7 +61,7 @@ async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
     } else {
       // Legacy Hosts have no atomic stop-idle API. Never signal an arbitrary
       // PID taken from a stale endpoint, or a manually started workbench.
-      if (status.can_stop_idle !== undefined) throw busy;
+      if (process.platform === 'win32' || status.can_stop_idle !== undefined) throw busy;
       const owner = await promisify(execFile)('/bin/ps',
         ['-ww', '-p', String(record.pid), '-o', 'uid=,command='], { timeout: 2000 })
         .then(({ stdout }) => stdout.trim(), () => '');
@@ -70,10 +74,14 @@ async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
     }
     const deadline = performance.now() + 5000;
     while (performance.now() < deadline) {
-      try { await fs.stat(path.join(stateDir, 'workbench-runtime', 'host.lock')); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw error;
+      try {
+        const handle = await fs.open(lockPath, 'r');
+        await handle.close();
+        if (process.platform === 'win32') return false;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') return false;
+        if (process.platform !== 'win32' || (code !== 'EBUSY' && code !== 'EACCES')) throw error;
       }
       await delay(50);
     }
@@ -152,9 +160,9 @@ let applicationLock: HostLock;
 try {
   applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
 } catch (error) {
-  if (!desktop || process.platform !== 'darwin' || isProtectedRuntime() ||
+  if (!desktop || isProtectedRuntime() ||
       !(error instanceof CrossnodeError) || error.code !== 'BUSY') throw error;
-  if (await attachMacDesktop(config.state_dir, runtime)) return;
+  if (await attachDesktop(config.state_dir, runtime)) return;
   applicationLock = await acquireDesktopLock(applicationState);
 }
 const appLockReady = performance.now();
