@@ -10,7 +10,7 @@ import { TerminalPathService } from '../packages/workbench/terminal-path.ts';
 import { CrossnodeClient } from '../packages/client/src/index.ts';
 
 test('terminal PATH is restricted to local owner sessions and accepts only the action', async (t) => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-path-api-'));
+  const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'crossnode-path-api-'));
   const fixture = await createFixture(path.join(directory, 'fixture'));
   const host = await Host.open(fixture.config);
   await host.listen();

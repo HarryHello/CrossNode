@@ -113,9 +113,12 @@ test('detect missing bundle, migrate an old runtime and diagnose shadowing', asy
   const result = await next.mutate('install');
   assert.equal(result.status.state, 'installed');
   assert.equal(result.status.existing_target_cli_path, path.join(moved, 'bin/crossnode.mjs'));
-  assert.equal(result.status.path_in_process_env, true);
-  assert.equal(result.status.host_path_first_hit, first);
-  assert.equal(result.status.shadowed_by_other, true);
+  // POSIX ':' PATH delimiter cannot split Windows drive-letter paths like C:\...
+  if (process.platform !== 'win32') {
+    assert.equal(result.status.path_in_process_env, true);
+    assert.equal(result.status.host_path_first_hit, first);
+    assert.equal(result.status.shadowed_by_other, true);
+  }
 });
 
 for (const kind of ['ExpandString', 'String'] as const) {
