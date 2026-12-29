@@ -21,8 +21,12 @@ import { createFixture } from '../scripts/fixture.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
+async function tempDirectory(prefix: string) {
+  return fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), prefix));
+}
+
 test('daemon endpoint records enforce privacy, ownership and runtime matching', async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-m0-endpoint-'));
+  const dir = await tempDirectory('tui-m0-endpoint-');
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
 
   const runtimeA = path.join(dir, 'runtime-a');
@@ -83,7 +87,7 @@ test('daemon endpoint records enforce privacy, ownership and runtime matching', 
 });
 
 test('TUI HTTP endpoints require bearer control auth and support launch-code, status and stop-idle', { timeout: 20000 }, async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-m0-http-'));
+  const dir = await tempDirectory('tui-m0-http-');
   const fixture = await createFixture(path.join(dir, 'fixture'));
   const host = await Host.open(fixture.config);
   let stops = 0;
@@ -162,7 +166,7 @@ test('TUI HTTP endpoints require bearer control auth and support launch-code, st
 });
 
 test('--headless-daemon publishes discovery, serves status and exits automatically when idle', { timeout: 30000 }, async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-m0-daemon-'));
+  const dir = await tempDirectory('tui-m0-daemon-');
   const fixture = await createFixture(path.join(dir, 'fixture'));
   const child = spawn(
     process.execPath,
