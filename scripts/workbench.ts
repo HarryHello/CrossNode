@@ -28,12 +28,24 @@ import {
   isProtectedRuntime,
 } from '../packages/platform/src/protected-runtime.ts';
 
-// On macOS the shell owns this child and its pipes, never the pre-existing daemon.
-async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
+// On supported desktop platforms the shell owns this child and its pipes, never
+// the pre-existing headless daemon. Attach when the daemon is idle or can be
+// replaced after an explicit authenticated stop; never take over a busy Host.
+async function attachDesktop(stateDir: string, runtime: RuntimeIdentity) {
   const record = await readDaemonEndpoint(stateDir);
   if (!record || record.mode !== 'headless' || !isPidAlive(record.pid)) return false;
-  const lock = JSON.parse(await fs.readFile(path.join(stateDir, 'workbench-runtime', 'host.lock'), 'utf8'));
-  if (lock.pid !== record.pid) return false;
+  // Windows holds host.lock through an exclusive native handle, so reading it can
+  // fail with EBUSY/EACCES. The authenticated status response is authoritative there.
+  if (process.platform !== 'win32') {
+    try {
+      const lock = JSON.parse(await fs.readFile(path.join(stateDir, 'workbench-runtime', 'host.lock'), 'utf8'));
+      if (lock.pid !== record.pid) return false;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'EBUSY' || code === 'EACCES') return false;
+      throw error;
+    }
+  }
   const headers = { Authorization: 'Bearer ' + record.token, 'X-Crossnode-Control': '1' };
   const request = async (route: string, method: string) => {
     const result = await fetch(record.endpoint + '/api/v1/tui/' + route, {
@@ -57,7 +69,8 @@ async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
     } else {
       // Legacy Hosts have no atomic stop-idle API. Never signal an arbitrary
       // PID taken from a stale endpoint, or a manually started workbench.
-      if (status.can_stop_idle !== undefined) throw busy;
+      // Windows never invokes /bin/ps and has no POSIX signal safe fallback.
+      if (status.can_stop_idle !== undefined || process.platform === 'win32') throw busy;
       const owner = await promisify(execFile)('/bin/ps',
         ['-ww', '-p', String(record.pid), '-o', 'uid=,command='], { timeout: 2000 })
         .then(({ stdout }) => stdout.trim(), () => '');
@@ -69,12 +82,30 @@ async function attachMacDesktop(stateDir: string, runtime: RuntimeIdentity) {
       process.kill(record.pid, 'SIGTERM');
     }
     const deadline = performance.now() + 5000;
-    while (performance.now() < deadline) {
-      try { await fs.stat(path.join(stateDir, 'workbench-runtime', 'host.lock')); }
+    const lockFile = path.join(stateDir, 'workbench-runtime', 'host.lock');
+    const lockGone = async () => {
+      if (process.platform === 'win32') {
+        // Windows releases the exclusive OS handle but may leave host.lock on disk;
+        // being able to open it again (or ENOENT) proves the old Host let go.
+        try {
+          const handle = await fs.open(lockFile, 'r');
+          await handle.close();
+          return true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') return true;
+          if (code === 'EBUSY' || code === 'EACCES') return false;
+          throw error;
+        }
+      }
+      try { await fs.stat(lockFile); return false; }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
         throw error;
       }
+    };
+    while (performance.now() < deadline) {
+      if (await lockGone()) return false;
       await delay(50);
     }
     throw new Error(mismatch + '旧 Host 尚未释放锁，请稍后重试。');
@@ -152,9 +183,10 @@ let applicationLock: HostLock;
 try {
   applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
 } catch (error) {
-  if (!desktop || process.platform !== 'darwin' || isProtectedRuntime() ||
+  if (!desktop || isProtectedRuntime() ||
+      !['darwin', 'linux', 'win32'].includes(process.platform) ||
       !(error instanceof CrossnodeError) || error.code !== 'BUSY') throw error;
-  if (await attachMacDesktop(config.state_dir, runtime)) return;
+  if (await attachDesktop(config.state_dir, runtime)) return;
   applicationLock = await acquireDesktopLock(applicationState);
 }
 const appLockReady = performance.now();

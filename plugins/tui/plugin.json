@@ -1,0 +1,16 @@
+{
+  "id": "tui",
+  "name": "终端工作台 (TUI)",
+  "version": "0.1.0",
+  "description": "在桌面版中提供终端工作台入口，可查看运行状态、把命令行入口加入或移出环境变量，并复制免安装启动命令。",
+  "author": "HarryHello",
+  "homepage": "https://github.com/HarryHello/CrossNode/tree/preview/tui-layered/plugins/tui",
+  "icon": "terminal",
+  "tags": [
+    "终端",
+    "TUI",
+    "命令行"
+  ],
+  "preview": "PREVIEW.md",
+  "min_crossnode": "0.6.2"
+}

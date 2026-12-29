@@ -16,6 +16,7 @@
 | 插件 | 版本 | 简介 | 作者 | 安装地址 |
 | --- | --- | --- | --- | --- |
 | [Agent 额度](./quota/PREVIEW.md) | `2.0.0` | 点顶栏左侧的图标，用表盘查看所有已接入 Agent 的额度：用了多少、是不是用得太快、什么时候重置。包括远端节点上的。 | ATtacK030130 | `ATtacK030130/CrossNode/plugins/quota` |
+| [终端工作台 (TUI)](./tui/PREVIEW.md) | `0.1.0` | 在桌面版中提供终端工作台入口，可查看运行状态、把命令行入口加入或移出环境变量，并复制免安装启动命令。 | HarryHello | `ATtacK030130/CrossNode/plugins/tui` |
 <!-- PLUGINS_TABLE_END -->
 
 ---

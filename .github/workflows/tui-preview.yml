@@ -1,0 +1,76 @@
+name: TUI 分层方案测试版（便携版）
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'preview/tui-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tui-preview-layered
+  cancel-in-progress: true
+
+jobs:
+  windows-portable:
+    if: github.repository == 'HarryHello/CrossNode'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - name: 选择 Rust 工具链
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 安装依赖
+        run: npm ci --ignore-scripts
+      - name: 类型检查与发布校验
+        run: |
+          npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run validate:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run plugins:check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 守护进程 M0 测试
+        run: node --test tests/tui-daemon-m0.test.ts
+      - name: 构建 Windows 便携包
+        run: node scripts/build-portable-windows.ts --out dist/portable-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tui-layered-windows-portable
+          path: |
+            dist/portable-assets/Crossnode-TUI-Layered-windows-x64-portable.zip
+            dist/portable-assets/Crossnode-TUI-Plugin-only.zip
+            dist/portable-assets/build-report.json
+          if-no-files-found: error
+      - name: 发布或更新预发布版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = 'tui-preview-layered'
+          gh release delete $tag --yes 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host '没有可删除的旧预发布版本，继续创建。' }
+          $portable = Join-Path $PWD 'dist/portable-assets/Crossnode-TUI-Layered-windows-x64-portable.zip'
+          $plugin = Join-Path $PWD 'dist/portable-assets/Crossnode-TUI-Plugin-only.zip'
+          $report = Join-Path $PWD 'dist/portable-assets/build-report.json'
+          $notes = @'
+          CrossNode TUI 分层方案测试版（便携版）自动构建。
+
+          - 解压即用，无需安装；双击 Crossnode.exe 启动桌面版。
+          - 在命令提示符中运行 crossnode-tui.cmd 可直接启动终端工作台。
+          - 也可在桌面版「设置 → 插件 → 已安装」里安装包内 plugins\tui 目录体验分层插件界面。
+          - 仅用于测试；若本机已运行正式版 Crossnode，请先退出再测试。
+          '@
+          gh release create $tag $portable $plugin $report --prerelease --title "CrossNode TUI 分层方案测试版（便携版）" --notes $notes --target "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,125 @@
+.tui-plugin-page {
+  max-width: 920px;
+}
+
+.tui-plugin {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--ink);
+}
+
+.tui-plugin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tui-plugin-title {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.tui-plugin-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.tui-plugin-badge[data-ok='1'] {
+  border-color: currentColor;
+}
+
+.tui-plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.tui-plugin-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.tui-plugin-fact-label {
+  font-size: 11px;
+  color: color-mix(in srgb, var(--ink) 60%, transparent);
+}
+
+.tui-plugin-fact-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.tui-plugin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tui-plugin-tip {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 3%, var(--paper));
+}
+
+.tui-plugin-command {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tui-plugin-command-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tui-plugin-command-label {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.tui-plugin-code {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+.tui-plugin-compact {
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .tui-plugin-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
