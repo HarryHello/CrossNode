@@ -42,6 +42,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run validate:release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build native Windows helpers for Host tests
+        run: |
+          npm run build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run TUI and terminal PATH tests
         run: |
           node --test --test-concurrency=1 tests/tui-attachments.test.ts tests/tui-daemon-transport.test.ts tests/tui-editor.test.ts tests/tui-layout.test.ts tests/tui-session-commands.test.ts tests/tui-store-and-cli.test.ts tests/terminal-path.test.ts tests/terminal-path-api.test.ts

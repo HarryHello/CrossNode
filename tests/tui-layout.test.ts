@@ -675,7 +675,7 @@ test('home command menu leaves space for quick links and a separate footer', () 
     checkBorders(frame);
     assert.match(linesOf(frame), /cmd0[\s\S]*新建会话[\s\S]*crossnode v/);
     const footer = frame.slice(-2).map(row => row.join('')).join('\n');
-    assert.match(footer, /\/demo/);
+    assert.match(footer, /[\\/]demo/);
     assert.doesNotMatch(footer, /Tips|直接输入/);
   }
 });
@@ -695,7 +695,7 @@ test('launchpad hero at 36 rows keeps a 4-line draft and footer visible', () => 
   const text = linesOf(frame);
   assert.match(text, /END▌/);
   const footer = frame.slice(-2).map(row => row.join('')).join('\n');
-  assert.match(footer, /\/demo/);
+  assert.match(footer, /[\\/]demo/);
   assert.match(footer, /crossnode v/);
 });
 

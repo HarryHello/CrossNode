@@ -22,8 +22,12 @@ import {
 } from '../packages/workbench/daemon-endpoint.ts';
 import { createFixture } from '../scripts/fixture.ts';
 
+async function tempDir(prefix: string) {
+  return fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), prefix));
+}
+
 test('daemon discovery replaces private records and only removes its own', async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-record-'));
+  const dir = await tempDir('tui-record-');
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const file = daemonEndpointPath(dir);
   const record = {
@@ -53,7 +57,7 @@ test('daemon discovery replaces private records and only removes its own', async
 });
 
 test('runtime mismatch is read-only for status, desktop, busy and legacy hosts', async t => {
-  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-mismatch-'));
+  const stateDir = await tempDir('tui-mismatch-');
   const token = 'b'.repeat(64);
   let stops = 0;
   let fields: Record<string, unknown> = {};
@@ -120,7 +124,7 @@ test('runtime mismatch is read-only for status, desktop, busy and legacy hosts',
 });
 
 test('local owner HTTP, WS and SSE share events while browser credentials remain isolated', { timeout: 20000 }, async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-host-'));
+  const dir = await tempDir('tui-host-');
   const fixture = await createFixture(path.join(dir, 'fixture'));
   const host = await Host.open(fixture.config);
   const server = new WorkbenchServer(host, { connectionServiceDirectory: path.join(dir, 'service'), allowQuotaReads: false });
@@ -215,7 +219,7 @@ test('local owner HTTP, WS and SSE share events while browser credentials remain
 });
 
 test('headless idle ignores settled members and idle prewarms but protects queued and running work', async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-standby-'));
+  const dir = await tempDir('tui-standby-');
   const fixture = await createFixture(path.join(dir, 'fixture'));
   const host = await Host.open(fixture.config);
   const server = new WorkbenchServer(host, {
@@ -259,7 +263,7 @@ test('headless idle ignores settled members and idle prewarms but protects queue
 });
 
 test('headless host stays up for a client then exits and releases discovery and lock', { timeout: 30000 }, async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-process-'));
+  const dir = await tempDir('tui-process-');
   const fixture = await createFixture(path.join(dir, 'fixture'));
   const child = spawn(process.execPath, [
     'scripts/workbench.ts', '--config', fixture.hostFile, '--headless-daemon', '--idle-exit-ms', '100',
@@ -298,7 +302,7 @@ test('headless host stays up for a client then exits and releases discovery and 
 });
 
 test('startup reports the Host error without stack frames or credentials', async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-error-'));
+  const dir = await tempDir('tui-error-');
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const workbenchScript = path.join(dir, 'host.mjs');
   const stateDir = path.join(dir, 'state');
@@ -318,6 +322,15 @@ test('installed TUI starts and shares the bundled Host without desktop environme
   const runtime = path.join(dir, 'Resources', 'runtime');
   const entry = path.join(runtime, 'dist/tui/connect.mjs');
   await buildDesktopHost(path.join(runtime, 'dist/native/workbench-host.mjs'), { installed: true });
+  if (process.platform === 'win32') {
+    const nativeSrc = path.resolve('dist/native');
+    const nativeDst = path.join(runtime, 'dist/native');
+    for (const name of await fs.readdir(nativeSrc).catch(() => [] as string[])) {
+      if (name.startsWith('crossnode-') && (name.endsWith('.exe') || name.endsWith('.json'))) {
+        await fs.copyFile(path.join(nativeSrc, name), path.join(nativeDst, name));
+      }
+    }
+  }
   await fs.writeFile(path.join(runtime, 'runtime-manifest.json'), '{}');
   await build({
     stdin: {
@@ -364,7 +377,7 @@ test('installed TUI starts and shares the bundled Host without desktop environme
 test('macOS desktop attaches to a TUI Host and detaches without taking its lock', {
   skip: process.platform !== 'darwin', timeout: 30000,
 }, async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tui-desktop-'));
+  const dir = await tempDir('tui-desktop-');
   const fixture = await createFixture(path.join(dir, 'fixture'));
   const runtime = await fs.mkdtemp(path.resolve('tests/tui-handoff-'));
   t.after(() => fs.rm(runtime, { recursive: true, force: true }));
